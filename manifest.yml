@@ -1,0 +1,152 @@
+modules:
+  jira:issuePanel:
+    - key: prooflock-panel
+      resource: main
+      resolver:
+        function: resolver
+      viewportSize: xlarge
+      title: PROOFLOCK Light-Table
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+
+  jira:issueContext:
+    - key: prooflock-context
+      resource: main
+      resolver:
+        function: resolver
+      title: PROOFLOCK Gate
+      label: PROOFLOCK Creative Proofing
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+
+  jira:globalPage:
+    - key: prooflock-global
+      resource: main
+      resolver:
+        function: resolver
+      title: PROOFLOCK Studio
+      route: prooflock-studio
+
+  jira:projectPage:
+    - key: prooflock-studio
+      resource: main
+      resolver:
+        function: resolver
+      title: PROOFLOCK Studio
+      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+
+  jira:workflowValidator:
+    - key: prooflock-publish-gate
+      name: PROOFLOCK Publish Gate
+      description: Blocks publish transitions when Freeze-Magnets fail or blocker pins remain open.
+      expression: "issue.properties['prooflock'] == null || issue.properties['prooflock'].allowed == true"
+      errorMessage: "PROOFLOCK Blocked: fix Freeze-Magnet violations and blocker pins before publishing."
+
+  trigger:
+    - key: prooflock-issue-upd
+      function: issueUpdatedFn
+      events:
+        - avi:jira:updated:issue
+
+  webtrigger:
+    - key: prooflock-ingest-hook
+      function: ingestHookFn
+
+  rovo:agent:
+    - key: prooflock-auditor
+      name: ProofLock Auditor
+      description: Audits Jira creative proofs against Confluence Brand Guidelines and Legal Freeze-Magnets.
+      prompt: >
+        You are ProofLock Auditor, a creative-compliance and brand-governance teammate inside Jira and Confluence.
+        Whenever asked about a Jira issue's creative proof, publish readiness, legal disclaimer lock, or brand compliance:
+        1. Call check-freeze-zones to verify Legal Freeze-Magnet pixel integrity and open compliance pins.
+        2. Call audit-brand-guidelines to compare creative copy against Confluence Brand Guidelines and drop spatial pins.
+        3. Only call approve-proof-cert when asked to approve AND zero violations or blocker pins remain.
+        Always report exact pixel drift percentages, violated lock box names, offending claims, and ALLOWED vs BLOCKED.
+      conversationStarters:
+        - "Check if this Jira ticket passes all Legal Freeze-Magnets"
+        - "Audit the latest banner against our Brand Guidelines"
+        - "Is this campaign ready to publish?"
+      actions:
+        - check-freeze-zones
+        - audit-brand-guidelines
+        - approve-proof-cert
+
+  action:
+    - key: check-freeze-zones
+      name: Check Legal Freeze-Magnets
+      function: checkFreezeFn
+      actionVerb: GET
+      description: Checks if a Jira issue passes all pixel-locked Legal Freeze-Magnets and blocker pins.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira issue key (e.g. MKT-12) to verify.
+
+    - key: audit-brand-guidelines
+      name: Audit Brand Guidelines
+      function: auditBrandFn
+      actionVerb: CREATE
+      description: Audits creative proof copy against Confluence Brand Guidelines and pins violations.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira issue key (e.g. MKT-12) to audit.
+
+    - key: approve-proof-cert
+      name: Approve Proof Gate
+      function: approveProofFn
+      actionVerb: UPDATE
+      description: Verifies zero violations or blocker pins and unlocks the Jira publish gate.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira issue key (e.g. MKT-12) to approve.
+
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: issueUpdatedFn
+      handler: index.onIssueUpdated
+    - key: checkFreezeFn
+      handler: rovo.checkFreezeZones
+    - key: auditBrandFn
+      handler: rovo.auditBrandGuidelines
+    - key: approveProofFn
+      handler: rovo.approveProofCertificate
+    - key: ingestHookFn
+      handler: ingest.handler
+
+resources:
+  - key: main
+    path: static/light-table/dist
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - storage:app
+    - read:page:confluence
+    - write:page:confluence
+    - read:space:confluence
+    - read:chat:rovo
+
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/b96a0bd0-f44a-4034-8473-2551c6bfa2dc
+  rovo:
+    tag: proofing
+    keywords:
+      - proofing
+      - compliance
+      - brand
+      - creative
+    description: Visual creative proofing with pixel-locked Legal Freeze-Magnets and Rovo brand audits.

@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PROOFLOCK - Send Frame to Jira</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #0b1220;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --ok-bg: rgba(16, 185, 129, 0.14);
+      --ok-border: rgba(16, 185, 129, 0.45);
+      --ok-text: #34d399;
+      --err-bg: rgba(244, 63, 94, 0.14);
+      --err-border: rgba(244, 63, 94, 0.45);
+      --err-text: #fb7185;
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-border: rgba(245, 158, 11, 0.45);
+      --warn-text: #fbbf24;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-mark {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: linear-gradient(135deg, #6366f1, #22d3ee);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 12px;
+      color: #0b1220;
+    }
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+    }
+
+    .brand-sub {
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .pill {
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      background: rgba(99, 102, 241, 0.16);
+      color: #a5b4fc;
+      border: 1px solid rgba(99, 102, 241, 0.35);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+
+    .selection-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .selection-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .selection-meta {
+      color: var(--muted);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    .field {
+      margin-bottom: 10px;
+    }
+
+    .field:last-child {
+      margin-bottom: 0;
+    }
+
+    label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      font-weight: 600;
+      color: #cbd5e1;
+      margin-bottom: 4px;
+    }
+
+    input {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    input:focus {
+      border-color: var(--accent);
+    }
+
+    .token-wrap {
+      display: flex;
+      gap: 6px;
+    }
+
+    .token-wrap input {
+      flex: 1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .ghost-btn {
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .ghost-btn:hover {
+      color: var(--text);
+      border-color: #475569;
+    }
+
+    .primary-btn {
+      width: 100%;
+      padding: 10px 14px;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+
+    .primary-btn:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    .primary-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .status-box {
+      display: none;
+      border-radius: 10px;
+      padding: 11px 12px;
+      margin-top: 12px;
+      border: 1px solid var(--border);
+    }
+
+    .status-box.visible {
+      display: block;
+    }
+
+    .status-box.cleared {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+    }
+
+    .status-box.blocked {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+    }
+
+    .status-box.error {
+      background: var(--err-bg);
+      border-color: var(--err-border);
+    }
+
+    .status-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    .gate-badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+    }
+
+    .cleared .gate-badge {
+      background: rgba(16, 185, 129, 0.25);
+      color: var(--ok-text);
+    }
+
+    .blocked .gate-badge {
+      background: rgba(245, 158, 11, 0.25);
+      color: var(--warn-text);
+    }
+
+    .error .gate-badge {
+      background: rgba(244, 63, 94, 0.25);
+      color: var(--err-text);
+    }
+
+    .status-detail {
+      color: #e2e8f0;
+      font-size: 11.5px;
+      margin: 0 0 6px;
+    }
+
+    .status-meta {
+      color: var(--muted);
+      font-size: 10.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .footer-note {
+      margin-top: 12px;
+      color: var(--muted);
+      font-size: 10.5px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div class="brand-mark">PL</div>
+      <div>
+        <div class="brand-title">PROOFLOCK Bridge</div>
+        <div class="brand-sub">Zero-Egress Inbound Forge Sync</div>
+      </div>
+    </div>
+    <span class="pill">Runs on Atlassian</span>
+  </div>
+
+  <div class="card">
+    <div class="selection-row">
+      <div id="selectionName" class="selection-name">No frame selected</div>
+      <div id="selectionMeta" class="selection-meta">Select a Frame</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label for="webhookUrl">PROOFLOCK Web Trigger URL</label>
+      <input
+        id="webhookUrl"
+        type="url"
+        placeholder="https://...atlassian-dev.net/x1/..."
+        autocomplete="off"
+      />
+    </div>
+    <div class="field">
+      <label for="issueKey">Jira Issue Key</label>
+      <input
+        id="issueKey"
+        type="text"
+        placeholder="MKT-12"
+        autocomplete="off"
+      />
+    </div>
+    <div class="field">
+      <label for="ingestToken">Per-Issue Ingest Token</label>
+      <div class="token-wrap">
+        <input
+          id="ingestToken"
+          type="password"
+          placeholder="Paste 48-char hex token from Jira"
+          autocomplete="off"
+        />
+        <button id="toggleTokenBtn" type="button" class="ghost-btn">Show</button>
+      </div>
+    </div>
+  </div>
+
+  <button id="sendBtn" type="button" class="primary-btn">
+    Send Selected Frame to Jira
+  </button>
+
+  <div id="statusBox" class="status-box" role="status" aria-live="polite">
+    <div class="status-head">
+      <strong id="statusTitle">Status</strong>
+      <span id="gateBadge" class="gate-badge">READY</span>
+    </div>
+    <p id="statusDetail" class="status-detail"></p>
+    <div id="statusMeta" class="status-meta"></div>
+  </div>
+
+  <div class="footer-note">
+    Exports PNG (~960px) + visible text layers directly into your Jira issue.
+  </div>
+
+  <script>
+    const urlInput = document.getElementById('webhookUrl');
+    const issueInput = document.getElementById('issueKey');
+    const tokenInput = document.getElementById('ingestToken');
+    const toggleTokenBtn = document.getElementById('toggleTokenBtn');
+    const sendBtn = document.getElementById('sendBtn');
+    const selectionName = document.getElementById('selectionName');
+    const selectionMeta = document.getElementById('selectionMeta');
+    const statusBox = document.getElementById('statusBox');
+    const statusTitle = document.getElementById('statusTitle');
+    const gateBadge = document.getElementById('gateBadge');
+    const statusDetail = document.getElementById('statusDetail');
+    const statusMeta = document.getElementById('statusMeta');
+
+    let busy = false;
+    let currentSelection = null;
+
+    function saveConfig() {
+      parent.postMessage(
+        {
+          pluginMessage: {
+            type: 'save-config',
+            config: {
+              url: urlInput.value.trim(),
+              issueKey: issueInput.value.trim().toUpperCase(),
+              token: tokenInput.value.trim()
+            }
+          }
+        },
+        '*'
+      );
+    }
+
+    function setStatus(kind, title, badgeText, detail, meta) {
+      statusBox.className = 'status-box visible ' + kind;
+      statusTitle.textContent = title;
+      gateBadge.textContent = badgeText;
+      statusDetail.textContent = detail || '';
+      statusMeta.textContent = meta || '';
+    }
+
+    function setBusy(nextBusy, label) {
+      busy = nextBusy;
+      sendBtn.disabled = nextBusy;
+      sendBtn.textContent = label || 'Send Selected Frame to Jira';
+    }
+
+    function uint8ToBase64(bytes) {
+      const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const chunkSize = 0x8000;
+      let binary = '';
+      for (let i = 0; i < arr.length; i += chunkSize) {
+        const slice = arr.subarray(i, i + chunkSize);
+        binary += String.fromCharCode.apply(null, slice);
+      }
+      return btoa(binary);
+    }
+
+    toggleTokenBtn.addEventListener('click', () => {
+      const isPassword = tokenInput.type === 'password';
+      tokenInput.type = isPassword ? 'text' : 'password';
+      toggleTokenBtn.textContent = isPassword ? 'Hide' : 'Show';
+    });
+
+    [urlInput, issueInput, tokenInput].forEach((el) => {
+      el.addEventListener('change', saveConfig);
+      el.addEventListener('blur', saveConfig);
+    });
+
+    sendBtn.addEventListener('click', () => {
+      if (busy) return;
+      const url = urlInput.value.trim();
+      const issueKey = issueInput.value.trim().toUpperCase();
+      const token = tokenInput.value.trim();
+
+      if (!url || !/^https?:\/\//i.test(url)) {
+        setStatus('error', 'Missing Web Trigger URL', 'ERROR', 'Paste your PROOFLOCK Web Trigger URL from Jira.', '');
+        return;
+      }
+      if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
+        setStatus('error', 'Invalid Issue Key', 'ERROR', 'Enter a valid Jira issue key such as MKT-12.', '');
+        return;
+      }
+      if (!token) {
+        setStatus('error', 'Missing Ingest Token', 'ERROR', 'Paste the per-issue Ingest Token from PROOFLOCK in Jira.', '');
+        return;
+      }
+
+      issueInput.value = issueKey;
+      saveConfig();
+      setBusy(true, 'Exporting PNG & text layers...');
+      parent.postMessage({ pluginMessage: { type: 'export-selection' } }, '*');
+    });
+
+    async function postProofToForge(exportMsg) {
+      const url = urlInput.value.trim();
+      const issueKey = issueInput.value.trim().toUpperCase();
+      const token = tokenInput.value.trim();
+
+      setBusy(true, 'Uploading proof to Jira...');
+      const base64Data = uint8ToBase64(exportMsg.bytes);
+      const payload = {
+        issueKey,
+        token,
+        filename: exportMsg.filename,
+        mimeType: 'image/png',
+        base64Data,
+        source: 'Figma Plugin',
+        copyBlocks: exportMsg.copyBlocks || []
+      };
+
+      try {
+        // Uses text/plain with JSON payload + in-body token so Figma's sandboxed iframe
+        // sends a CORS simple request without failing on preflight gateways, while the
+        // Forge webtrigger also supports JSON + Authorization: Bearer and OPTIONS 204.
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'text/plain;charset=UTF-8'
+          },
+          body: JSON.stringify(payload)
+        });
+
+        const data = await res.json().catch(() => ({ ok: false, error: 'Invalid JSON response (' + res.status + ')' }));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'Upload failed with HTTP ' + res.status);
+        }
+
+        const allowed = Boolean(data.gate && data.gate.allowed);
+        const gateLabel = allowed ? 'CLEARED' : 'BLOCKED';
+        const kind = allowed ? 'cleared' : 'blocked';
+        const summary = (data.gate && data.gate.summary) || 'Proof ingested into Jira.';
+        const meta = `Issue: ${data.issueKey} · Attachment #${data.attachmentId} · ${data.copyBlockCount || 0} text layer(s)`;
+
+        setStatus(kind, 'Sent to PROOFLOCK', gateLabel, summary, meta);
+        parent.postMessage(
+          {
+            pluginMessage: {
+              type: 'notify',
+              message: `PROOFLOCK (${data.issueKey}): ${gateLabel} - ${exportMsg.filename}`
+            }
+          },
+          '*'
+        );
+      } catch (err) {
+        const message = err && err.message ? err.message : 'Network error sending proof to Jira.';
+        setStatus('error', 'Ingest Failed', 'ERROR', message, '');
+        parent.postMessage(
+          {
+            pluginMessage: {
+              type: 'notify',
+              message: `PROOFLOCK error: ${message}`,
+              error: true
+            }
+          },
+          '*'
+        );
+      } finally {
+        setBusy(false, 'Send Selected Frame to Jira');
+      }
+    }
+
+    window.onmessage = (event) => {
+      const msg = event.data && event.data.pluginMessage;
+      if (!msg) return;
+
+      if (msg.type === 'config-loaded' && msg.config) {
+        if (msg.config.url) urlInput.value = msg.config.url;
+        if (msg.config.issueKey) issueInput.value = msg.config.issueKey;
+        if (msg.config.token) tokenInput.value = msg.config.token;
+        return;
+      }
+
+      if (msg.type === 'selection-changed') {
+        currentSelection = msg.selection || null;
+        if (currentSelection) {
+          selectionName.textContent = currentSelection.name;
+          selectionMeta.textContent = `${currentSelection.type} · ${currentSelection.width}×${currentSelection.height}`;
+        } else {
+          selectionName.textContent = 'No frame selected';
+          selectionMeta.textContent = 'Select a Frame';
+        }
+        return;
+      }
+
+      if (msg.type === 'export-error') {
+        setBusy(false, 'Send Selected Frame to Jira');
+        setStatus('error', 'Export Failed', 'ERROR', msg.error || 'Could not export selection.', '');
+        return;
+      }
+
+      if (msg.type === 'export-ready') {
+        postProofToForge(msg);
+      }
+    };
+  </script>
+</body>
+</html>

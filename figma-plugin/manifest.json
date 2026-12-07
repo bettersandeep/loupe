@@ -1,0 +1,11 @@
+{
+  "name": "PROOFLOCK - Send Frame to Jira",
+  "id": "prooflock-send-frame-to-jira",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma"],
+  "networkAccess": {
+    "allowedDomains": ["https://*.atlassian-dev.net"]
+  }
+}
