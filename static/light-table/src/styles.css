@@ -150,19 +150,26 @@ body,
 }
 
 .brand-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  background: #0c66e4;
-  color: #fff;
+  width: 20px;
+  height: 20px;
+  color: var(--text-strong);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+}
+
+.brand-mark-seal {
+  fill: #e0462e;
+}
+
+:root[data-theme='light'] .brand-mark-seal {
+  fill: #c9372c;
 }
 
 .sidebar .brand-mark {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
 }
 
 .brand-name {

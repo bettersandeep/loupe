@@ -174,12 +174,17 @@ function GateBadge({ allowed, children }: { allowed: boolean; children: ReactNod
   );
 }
 
-/** Product mark: a flat Atlassian-blue tile with a lock glyph (no gradients). */
+/** Bespoke ProofLock mark: two interlocking crop-frame clamps locking a center registration pixel. */
 function BrandMark({ compact = false }: { compact?: boolean }) {
+  const px = compact ? 18 : 20;
   return (
     <span className="brand">
       <span className="brand-mark" aria-hidden>
-        <Lock size={compact ? 11 : 12} strokeWidth={2.25} />
+        <svg width={px} height={px} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M3 13V4.5A1.5 1.5 0 0 1 4.5 3H15v3.5H6.5V13H3Z" fill="currentColor" />
+          <path d="M21 11v8.5a1.5 1.5 0 0 1-1.5 1.5H9v-3.5h8.5V11H21Z" fill="currentColor" />
+          <rect x="9.5" y="9.5" width="5" height="5" rx="0.75" className="brand-mark-seal" />
+        </svg>
       </span>
       <span className="brand-name">ProofLock</span>
     </span>
