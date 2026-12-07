@@ -628,7 +628,12 @@ export default function ConnectToolsModal({
           <span className="modal-title-meta">{issueKey}</span>
         </span>
       }
-      classNames={{ content: 'studio-modal', header: 'studio-modal-header', body: 'studio-modal-body' }}
+      classNames={{
+        root: 'connect-modal-root',
+        content: 'studio-modal',
+        header: 'studio-modal-header',
+        body: 'studio-modal-body'
+      }}
     >
       <Tabs value={tab} onChange={setTab} classNames={{ list: 'connect-tabs', tab: 'connect-tab' }}>
         <Tabs.List>

@@ -1402,6 +1402,10 @@ body,
 }
 
 /* Connect tools */
+.connect-modal-root {
+  --modal-size: 720px !important;
+}
+
 .connect-tabs {
   margin-bottom: 4px;
   flex-wrap: nowrap;
