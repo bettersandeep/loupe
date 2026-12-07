@@ -11,6 +11,6 @@ Zero-egress inbound creative proofing bridge for **PROOFLOCK**. Designers push a
 
 ## What Happens on Send
 
-- Exports the selected frame as PNG (`SCALE: 1`, or capped to `WIDTH: 960` for large frames to stay well under the 4.5 MB limit).
+- Exports the selected frame as PNG (`SCALE: 1`, or capped to `WIDTH: 960` for large frames to stay well under the 3 MB limit).
 - Walks all visible child `TEXT` layers and extracts `{ text, fontSize, xPct, yPct }` relative to the frame bounding box so **ProofLock Rovo Auditor** can immediately run brand compliance checks.
 - Displays the live Jira Publish Gate status (**`CLEARED`** or **`BLOCKED`**) inside Figma.

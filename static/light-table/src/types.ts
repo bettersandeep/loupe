@@ -133,3 +133,22 @@ export interface SeedConfluenceResponse {
   fallback?: boolean;
   error?: string;
 }
+
+/** Display-safe webhook settings returned by getWebhookConfig / saveWebhookConfig. */
+export interface WebhookConfigResponse {
+  ok?: boolean;
+  projectKey?: string;
+  configured: boolean;
+  enabled: boolean;
+  provider: 'slack' | 'teams' | null;
+  maskedUrl: string | null;
+  error?: string;
+}
+
+/** Result of sendTestWebhook. */
+export interface WebhookTestResponse {
+  ok: boolean;
+  status: number;
+  provider: 'slack' | 'teams' | null;
+  error?: string;
+}

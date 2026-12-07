@@ -20,8 +20,10 @@ import {
   collectLinkedIssueKeys,
   mapLinkedIssuesResponse,
   isGatedTransition,
-  buildAdfDescription
+  buildAdfDescription,
+  gateViolationSignature
 } from './proofHelpers';
+import { getWebhookSettings, saveWebhookSettings, dispatchAlert } from './notify';
 
 export { extractAddedAttachmentNames, isProofAttachment };
 
@@ -223,8 +225,113 @@ resolver.define('saveProofMutations', async (req) => {
     record.approvedBy = null;
   }
 
+  // Webhook alert bookkeeping. `sig` fingerprints the current violations ('' when clean).
+  // We alert only when a NEW fingerprint appears (clean -> blocked, or a different set of
+  // violations), and remember it in record.lastNotifiedSig so the same problem never spams.
+  const projectKey = issueKey.split('-')[0];
+  const sig = gateViolationSignature(record);
+  let shouldAlert = false;
+  if (!sig) {
+    record.lastNotifiedSig = null;
+  } else if (sig !== record.lastNotifiedSig) {
+    try {
+      const settings = await getWebhookSettings(projectKey);
+      shouldAlert = settings.configured && settings.enabled;
+    } catch (err) {
+      console.warn(`Webhook settings lookup failed for ${projectKey}:`, err.message);
+    }
+    if (shouldAlert) record.lastNotifiedSig = sig;
+  }
+
   const saved = await saveProofRecord(issueKey, record);
+
+  // Best effort, AFTER the save: a slow or failing webhook must never block or undo saving.
+  // dispatchAlert never throws, the try/catch is only a last safety net.
+  if (shouldAlert) {
+    try {
+      // Read the issue summary from Jira (not from the client) for the alert text.
+      const summaryRes = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}?fields=summary`);
+      const summary = summaryRes.ok ? (await summaryRes.json())?.fields?.summary || '' : '';
+      const result = await dispatchAlert(projectKey, {
+        issueKey,
+        summary,
+        gate: saved.gate,
+        violatedZones: (saved.freezeZones || []).filter((z) => z.violated),
+        siteUrl: req.context?.siteUrl
+      });
+      if (!result.ok) console.warn(`Webhook alert for ${issueKey} failed:`, result.error);
+    } catch (err) {
+      console.warn(`Webhook alert for ${issueKey} failed:`, err.message);
+    }
+  }
   return { ok: true, record: saved };
+});
+
+// ---------------------------------------------------------------------------
+// Slack / Teams webhook configuration (per Jira project)
+// ---------------------------------------------------------------------------
+
+// Resolves the project key from the payload, the module context, or the issue key prefix.
+function resolveWebhookProjectKey(req) {
+  const issueKey = String(req.payload?.issueKey || req.context?.extension?.issue?.key || '');
+  const projectKey = String(
+    req.payload?.projectKey || req.context?.extension?.project?.key || issueKey.split('-')[0] || ''
+  )
+    .trim()
+    .toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]*$/.test(projectKey)) {
+    throw new Error('A valid projectKey or issueKey is required.');
+  }
+  return projectKey;
+}
+
+// The webhook secret and the outbound call are handled with app permissions, so we check the
+// CURRENT USER's real Jira permissions first: only people who can edit issues or administer
+// the project may change the webhook or fire test alerts.
+async function assertCanConfigureWebhook(projectKey) {
+  const res = await api.asUser().requestJira(
+    route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=EDIT_ISSUES,ADMINISTER_PROJECTS`
+  );
+  if (!res.ok) {
+    throw new Error(`Cannot verify your access to project ${projectKey} (${res.status}).`);
+  }
+  const perms = (await res.json())?.permissions || {};
+  if (!perms.EDIT_ISSUES?.havePermission && !perms.ADMINISTER_PROJECTS?.havePermission) {
+    throw new Error(`You need Edit Issues or Administer Projects permission in ${projectKey} to manage webhooks.`);
+  }
+}
+
+resolver.define('getWebhookConfig', async (req) => {
+  const projectKey = resolveWebhookProjectKey(req);
+  return { projectKey, ...(await getWebhookSettings(projectKey)) };
+});
+
+resolver.define('saveWebhookConfig', async (req) => {
+  const projectKey = resolveWebhookProjectKey(req);
+  await assertCanConfigureWebhook(projectKey);
+  const { url, enabled } = req.payload || {};
+  if (url !== undefined && typeof url !== 'string') {
+    return { ok: false, error: 'url must be a string.' };
+  }
+  return { projectKey, ...(await saveWebhookSettings(projectKey, { url, enabled })) };
+});
+
+resolver.define('sendTestWebhook', async (req) => {
+  const projectKey = resolveWebhookProjectKey(req);
+  await assertCanConfigureWebhook(projectKey);
+  const issueKey = String(req.payload?.issueKey || req.context?.extension?.issue?.key || `${projectKey}-0`);
+  return dispatchAlert(projectKey, {
+    issueKey,
+    summary: 'Test alert from PROOFLOCK. Your webhook is connected.',
+    gate: {
+      allowed: false,
+      blockerPinCount: 0,
+      summary: 'Blocked: 1 Lock Box violation(s): FDIC Disclaimer (4.2% drift). This is a test message.'
+    },
+    violatedZones: [{ label: 'FDIC Disclaimer', driftPct: 4.2 }],
+    siteUrl: req.context?.siteUrl,
+    isTest: true
+  });
 });
 
 resolver.define('saveCopyLayers', async (req) => {

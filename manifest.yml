@@ -36,9 +36,12 @@ modules:
   jira:workflowValidator:
     - key: prooflock-publish-gate
       name: PROOFLOCK Publish Gate
-      description: Blocks publish transitions when Freeze-Magnets fail or blocker pins remain open.
-      expression: "issue.properties['prooflock'] == null || issue.properties['prooflock'].allowed == true"
-      errorMessage: "PROOFLOCK Blocked: fix Freeze-Magnet violations and blocker pins before publishing."
+      description: Blocks publish transitions when Freeze-Magnets fail or blocker pins
+        remain open.
+      expression: "issue.properties['prooflock'] == null ||
+        issue.properties['prooflock'].allowed == true"
+      errorMessage: "PROOFLOCK Blocked: fix Freeze-Magnet violations and blocker pins
+        before publishing."
 
   trigger:
     - key: prooflock-issue-upd
@@ -53,14 +56,19 @@ modules:
   rovo:agent:
     - key: prooflock-auditor
       name: ProofLock Auditor
-      description: Audits Jira creative proofs against Confluence Brand Guidelines and Legal Freeze-Magnets.
+      description: Audits Jira creative proofs against Confluence Brand Guidelines and
+        Legal Freeze-Magnets.
       prompt: >
-        You are ProofLock Auditor, a creative-compliance and brand-governance teammate inside Jira and Confluence.
-        Whenever asked about a Jira issue's creative proof, publish readiness, legal disclaimer lock, or brand compliance:
-        1. Call check-freeze-zones to verify Legal Freeze-Magnet pixel integrity and open compliance pins.
-        2. Call audit-brand-guidelines to compare creative copy against Confluence Brand Guidelines and drop spatial pins.
-        3. Only call approve-proof-cert when asked to approve AND zero violations or blocker pins remain.
-        Always report exact pixel drift percentages, violated lock box names, offending claims, and ALLOWED vs BLOCKED.
+        You are ProofLock Auditor, a creative-compliance and brand-governance
+        teammate inside Jira and Confluence. Whenever asked about a Jira issue's
+        creative proof, publish readiness, legal disclaimer lock, or brand
+        compliance: 1. Call check-freeze-zones to verify Legal Freeze-Magnet
+        pixel integrity and open compliance pins. 2. Call audit-brand-guidelines
+        to compare creative copy against Confluence Brand Guidelines and drop
+        spatial pins. 3. Only call approve-proof-cert when asked to approve AND
+        zero violations or blocker pins remain. Always report exact pixel drift
+        percentages, violated lock box names, offending claims, and ALLOWED vs
+        BLOCKED.
       conversationStarters:
         - "Check if this Jira ticket passes all Legal Freeze-Magnets"
         - "Audit the latest banner against our Brand Guidelines"
@@ -75,7 +83,8 @@ modules:
       name: Check Legal Freeze-Magnets
       function: checkFreezeFn
       actionVerb: GET
-      description: Checks if a Jira issue passes all pixel-locked Legal Freeze-Magnets and blocker pins.
+      description: Checks if a Jira issue passes all pixel-locked Legal Freeze-Magnets
+        and blocker pins.
       inputs:
         issueKey:
           title: Jira Issue Key
@@ -87,7 +96,8 @@ modules:
       name: Audit Brand Guidelines
       function: auditBrandFn
       actionVerb: CREATE
-      description: Audits creative proof copy against Confluence Brand Guidelines and pins violations.
+      description: Audits creative proof copy against Confluence Brand Guidelines and
+        pins violations.
       inputs:
         issueKey:
           title: Jira Issue Key
@@ -99,7 +109,8 @@ modules:
       name: Approve Proof Gate
       function: approveProofFn
       actionVerb: UPDATE
-      description: Verifies zero violations or blocker pins and unlocks the Jira publish gate.
+      description: Verifies zero violations or blocker pins and unlocks the Jira
+        publish gate.
       inputs:
         issueKey:
           title: Jira Issue Key
@@ -135,6 +146,12 @@ permissions:
     - write:page:confluence
     - read:space:confluence
     - read:chat:rovo
+  external:
+    fetch:
+      backend:
+        - address: https://hooks.slack.com
+        - address: https://*.webhook.office.com
+        - address: https://*.logic.azure.com
 
 app:
   runtime:
@@ -149,4 +166,5 @@ app:
       - compliance
       - brand
       - creative
-    description: Visual creative proofing with pixel-locked Legal Freeze-Magnets and Rovo brand audits.
+    description: Visual creative proofing with pixel-locked Legal Freeze-Magnets and
+      Rovo brand audits.

@@ -1430,6 +1430,72 @@ body,
   color: var(--text-muted);
 }
 
+.webhook-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.webhook-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.webhook-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.webhook-note {
+  margin: -4px 0 0;
+}
+
+.webhook-input {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.webhook-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.webhook-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Labelled horizontal rule between the webhook section and the Automation recipe. */
+.connect-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.connect-divider::before,
+.connect-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
 .cred-stack {
   display: flex;
   flex-direction: column;

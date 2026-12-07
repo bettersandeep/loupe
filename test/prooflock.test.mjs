@@ -22,7 +22,11 @@ import {
   parseIngestAuth,
   verifyIngestToken,
   findUndersizedDisclaimers,
-  MAX_INGEST_BYTES
+  MAX_INGEST_BYTES,
+  validateWebhookUrl,
+  maskWebhookUrl,
+  buildAlertPayload,
+  gateViolationSignature
 } from '../src/proofHelpers.js';
 
 // Pure test mirror of computeGate & brand-rule audit (zero Forge runtime dependency)
@@ -590,14 +594,16 @@ test('validateIngestPayload rejects missing, invalid, and oversized base64Data',
     assert.equal(res.status, 400);
   }
 
+  assert.equal(MAX_INGEST_BYTES, 3 * 1024 * 1024, 'raw cap is 3 MB');
   const atLimit = Buffer.alloc(MAX_INGEST_BYTES, 1).toString('base64');
-  assert.equal(validateIngestPayload(ingestBody({ base64Data: atLimit }), '').ok, true, 'exactly 4.5 MB is allowed');
+  assert.ok(atLimit.length < 4.1 * 1024 * 1024, 'base64 of 3 MB stays near 4 MB, under the 5 MB Forge payload limit');
+  assert.equal(validateIngestPayload(ingestBody({ base64Data: atLimit }), '').ok, true, 'exactly 3 MB is allowed');
 
   const overLimit = Buffer.alloc(MAX_INGEST_BYTES + 1, 1).toString('base64');
   const res = validateIngestPayload(ingestBody({ base64Data: overLimit }), '');
   assert.equal(res.ok, false);
   assert.equal(res.status, 413);
-  assert.match(res.error, /4\.5 MB/);
+  assert.match(res.error, /3 MB/);
 });
 
 test('validateIngestPayload normalizes copyBlocks (trim, drop empty, clamp, keep 0 edge, cap at 300)', () => {
@@ -670,6 +676,7 @@ async function importWithForgeMocks(t, entry) {
       });
       export const route = (strings, ...vals) => strings.reduce((acc, s, i) => acc + s + (i < vals.length ? vals[i] : ''), '');
       export const webTrigger = { getUrl: async () => 'https://example.test/hook' };
+      export const fetch = (...a) => globalThis.__forgeMock.fetch(...a);
       export default { asApp: client, asUser: client };`,
     '@forge/resolver': `
       export default class Resolver {
@@ -680,7 +687,11 @@ async function importWithForgeMocks(t, entry) {
     '@forge/kvs': `
       export const kvs = {
         get: async (k) => globalThis.__forgeMock.kvs.get(k),
-        set: async (k, v) => { globalThis.__forgeMock.kvs.set(k, v); }
+        set: async (k, v) => { globalThis.__forgeMock.kvs.set(k, v); },
+        delete: async (k) => { globalThis.__forgeMock.kvs.delete(k); },
+        getSecret: async (k) => globalThis.__forgeMock.kvs.get('secret:' + k),
+        setSecret: async (k, v) => { globalThis.__forgeMock.kvs.set('secret:' + k, v); },
+        deleteSecret: async (k) => { globalThis.__forgeMock.kvs.delete('secret:' + k); }
       };`
   };
   const bundle = await esbuild.build({
@@ -956,4 +967,186 @@ test('Rovo actions: key normalization, 0-attachment issue, missing key, and no u
   const broken = await rovo.checkFreezeZones({ issueKey: 'MKT-9' });
   assert.equal(broken.ok, false);
   assert.match(broken.error, /KVS unavailable/);
+});
+
+// ---------------------------------------------------------------------------
+// Slack / Microsoft Teams webhook alerts
+// ---------------------------------------------------------------------------
+
+const SLACK_URL = 'https://hooks.slack.com/services/T0001ABCD/B0002EFGH/abcdefSECRET123';
+const TEAMS_URL = 'https://contoso.webhook.office.com/webhookb2/1111-aaaa@2222-bbbb/IncomingWebhook/3333cccc/4444-dddd/SIGSECRET';
+const LOGIC_URL = 'https://prod-01.westus.logic.azure.com:443/workflows/abc123/triggers/manual/paths/invoke?api-version=2016-06-01&sig=SECRETSIG';
+
+test('validateWebhookUrl accepts only Slack and Teams webhook hosts', () => {
+  assert.deepEqual(validateWebhookUrl(`  ${SLACK_URL}  `), { ok: true, provider: 'slack', url: SLACK_URL });
+  assert.equal(validateWebhookUrl(TEAMS_URL).provider, 'teams');
+  const logic = validateWebhookUrl(LOGIC_URL);
+  assert.equal(logic.ok, true, 'explicit default port 443 is normalized away');
+  assert.equal(logic.provider, 'teams');
+  assert.doesNotMatch(logic.url, /:443/);
+
+  for (const bad of [
+    undefined, null, 42, '', '   ', 'not a url',
+    'http://hooks.slack.com/services/T/B/X',               // plain http
+    'https://hooks.slack.com/',                            // no /services/ path
+    'https://hooks.slack.com/api/chat.postMessage',        // wrong Slack path
+    'https://hooks.slack.com.evil.com/services/T/B/X',     // suffix trick
+    'https://evil.com/services/T/B/X#hooks.slack.com',     // fragment trick
+    'https://hooks.slack.com@evil.com/services/T/B/X',     // userinfo trick (host = evil.com)
+    'https://user:pw@hooks.slack.com/services/T/B/X',      // credentials
+    'https://hooks.slack.com:8443/services/T/B/X',         // custom port
+    'https://webhook.office.com/webhookb2/x',              // no tenant subdomain
+    'https://evilwebhook.office.com/x',                    // not a real subdomain boundary
+    'https://contoso.webhook.office.com.evil.com/x',
+    'https://contoso.webhook.office.com/',                 // missing path
+    'https://localhost/services/T/B/X',
+    'https://127.0.0.1/services/T/B/X',
+    'https://169.254.169.254/latest/meta-data',
+    'https://10.0.0.5/services/T/B/X',
+    'https://[::1]/services/T/B/X',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    `${SLACK_URL}${'a'.repeat(2100)}`
+  ]) {
+    const res = validateWebhookUrl(bad);
+    assert.equal(res.ok, false, `${String(bad).slice(0, 80)} must be rejected`);
+    assert.equal(typeof res.error, 'string');
+    assert.equal(res.url, undefined);
+  }
+});
+
+test('maskWebhookUrl hides the secret path segment and query string', () => {
+  assert.equal(maskWebhookUrl(SLACK_URL), 'https://hooks.slack.com/services/T00.../B00.../****');
+  const teams = maskWebhookUrl(TEAMS_URL);
+  assert.match(teams, /^https:\/\/contoso\.webhook\.office\.com\/webhookb2\//);
+  assert.ok(teams.endsWith('/****'));
+  assert.doesNotMatch(teams, /SIGSECRET|1111-aaaa/);
+  const logic = maskWebhookUrl(LOGIC_URL);
+  assert.ok(logic.endsWith('?****'));
+  assert.doesNotMatch(logic, /SECRETSIG/);
+  assert.equal(maskWebhookUrl('junk'), '');
+  assert.equal(maskWebhookUrl(undefined), '');
+});
+
+test('buildAlertPayload emits Slack Block Kit and a Teams Adaptive Card', () => {
+  const input = {
+    issueKey: 'MKT-12',
+    summary: 'Spring <promo> & banner',
+    gate: { allowed: false, blockerPinCount: 2, summary: 'Blocked: 1 Lock Box violation(s).' },
+    violatedZones: [{ label: 'FDIC Disclaimer', driftPct: 4.25 }],
+    siteUrl: 'https://acme.atlassian.net/'
+  };
+
+  const slack = buildAlertPayload({ ...input, provider: 'slack' });
+  assert.match(slack.text, /PROOFLOCK Blocked: MKT-12/);
+  assert.equal(slack.blocks[0].type, 'header');
+  assert.equal(slack.blocks[0].text.type, 'plain_text');
+  assert.equal(slack.blocks[0].text.text, 'PROOFLOCK Blocked: MKT-12');
+  const fields = slack.blocks[1].fields.map((f) => f.text).join('\n');
+  assert.match(fields, /<https:\/\/acme\.atlassian\.net\/browse\/MKT-12\|MKT-12>/);
+  assert.match(fields, /\*Open blocker pins\*\n2/);
+  const all = JSON.stringify(slack.blocks);
+  assert.match(all, /Spring &lt;promo&gt; &amp; banner/, 'mrkdwn is escaped');
+  assert.match(all, /FDIC Disclaimer \(4\.3% drift\)/);
+  assert.equal(slack.blocks.at(-1).type, 'context');
+
+  const teams = buildAlertPayload({ ...input, provider: 'teams', isTest: true });
+  assert.equal(teams.type, 'message');
+  assert.equal(teams.attachments.length, 1);
+  assert.equal(teams.attachments[0].contentType, 'application/vnd.microsoft.card.adaptive');
+  const card = teams.attachments[0].content;
+  assert.equal(card.type, 'AdaptiveCard');
+  assert.equal(card.version, '1.4');
+  assert.equal(card.body[0].text, '[Test] PROOFLOCK Blocked: MKT-12');
+  assert.equal(card.body[0].color, 'Attention');
+  assert.deepEqual(card.body[1].facts.find((f) => f.title === 'Open blocker pins'), { title: 'Open blocker pins', value: '2' });
+  assert.match(JSON.stringify(card.body), /FDIC Disclaimer \(4\.3% drift\)/);
+  assert.deepEqual(card.actions, [{ type: 'Action.OpenUrl', title: 'Open in Jira', url: 'https://acme.atlassian.net/browse/MKT-12' }]);
+
+  const noSite = buildAlertPayload({ ...input, provider: 'teams', siteUrl: 'javascript:alert(1)' });
+  assert.equal(noSite.attachments[0].content.actions, undefined, 'non-https siteUrl is never linked');
+  assert.throws(() => buildAlertPayload({ ...input, provider: 'discord' }), /Unsupported webhook provider/);
+});
+
+test('gateViolationSignature fingerprints violated zones and open blocker pins only', () => {
+  assert.equal(gateViolationSignature({}), '');
+  assert.equal(
+    gateViolationSignature({
+      freezeZones: [{ id: 'z2', violated: true }, { id: 'z1', violated: false }],
+      pins: [{ id: 'p1', severity: 'blocker' }, { id: 'p2', severity: 'blocker', resolved: true }, { id: 'p3', severity: 'info' }]
+    }),
+    'pin:p1|zone:z2'
+  );
+});
+
+test('webhook resolvers enforce permissions, never return the raw URL, and saveProofMutations alerts once per new violation (real index.js)', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([['proof:MKT-1', { issueKey: 'MKT-1', freezeZones: [{ id: 'z1', label: 'FDIC', violated: false }], pins: [] }]]);
+  const posts = [];
+  let canEdit = false;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (url.startsWith('/rest/api/3/mypermissions')) {
+        assert.match(url, /projectKey=MKT&permissions=EDIT_ISSUES,ADMINISTER_PROJECTS/);
+        return jsonRes(200, { permissions: { EDIT_ISSUES: { havePermission: canEdit }, ADMINISTER_PROJECTS: { havePermission: false } } });
+      }
+      if (url.startsWith('/rest/api/3/issue/MKT-1?fields=summary')) return jsonRes(200, { fields: { summary: 'Spring banner' } });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404),
+    fetch: async (url, init) => { posts.push({ url, body: JSON.parse(init.body) }); return jsonRes(200); }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+  const ctx = { context: { siteUrl: 'https://acme.atlassian.net' } };
+
+  // No permission -> cannot configure or test.
+  await assert.rejects(handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: SLACK_URL } }), /Edit Issues or Administer Projects/);
+  await assert.rejects(handler.sendTestWebhook({ ...ctx, payload: { issueKey: 'MKT-1' } }), /Edit Issues or Administer Projects/);
+  canEdit = true;
+
+  const bad = await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: 'https://evil.com/x' } });
+  assert.equal(bad.ok, false);
+  const saved = await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: SLACK_URL } });
+  assert.deepEqual(saved, { projectKey: 'MKT', ok: true, configured: true, enabled: true, provider: 'slack', maskedUrl: 'https://hooks.slack.com/services/T00.../B00.../****' });
+  assert.equal(kvsMap.get('secret:webhook_url:MKT'), SLACK_URL);
+  const read = await handler.getWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1' } });
+  assert.doesNotMatch(JSON.stringify([saved, read]), /SECRET123/, 'raw URL never reaches the browser');
+
+  // Clean save -> no alert. Violation -> one alert. Same violation again -> no duplicate.
+  const violate = { ...ctx, payload: { issueKey: 'MKT-1', freezeZones: [{ id: 'z1', label: 'FDIC', violated: true, driftPct: 4.2 }] } };
+  await handler.saveProofMutations({ ...ctx, payload: { issueKey: 'MKT-1', freezeZones: [{ id: 'z1', label: 'FDIC', violated: false }] } });
+  assert.equal(posts.length, 0);
+  await handler.saveProofMutations(violate);
+  await handler.saveProofMutations(violate);
+  assert.equal(posts.length, 1, 'same violation signature alerts only once');
+  assert.equal(posts[0].url, SLACK_URL);
+  assert.match(JSON.stringify(posts[0].body), /PROOFLOCK Blocked: MKT-1.*Spring banner.*FDIC \(4\.2% drift\)/);
+  assert.equal(kvsMap.get('proof:MKT-1').lastNotifiedSig, 'zone:z1');
+
+  // Cleared -> signature reset, so a re-violation alerts again.
+  await handler.saveProofMutations({ ...ctx, payload: { issueKey: 'MKT-1', freezeZones: [{ id: 'z1', label: 'FDIC', violated: false }] } });
+  assert.equal(kvsMap.get('proof:MKT-1').lastNotifiedSig, null);
+  await handler.saveProofMutations(violate);
+  assert.equal(posts.length, 2);
+
+  // Disabled -> no alert, but a test alert still goes out. Webhook failure never blocks saving.
+  await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', enabled: false } });
+  await handler.saveProofMutations({ ...ctx, payload: { issueKey: 'MKT-1', pins: [{ id: 'p9', severity: 'blocker' }] } });
+  assert.equal(posts.length, 2);
+  const test1 = await handler.sendTestWebhook({ ...ctx, payload: { issueKey: 'MKT-1' } });
+  assert.deepEqual(test1, { ok: true, status: 200, provider: 'slack' });
+  assert.match(posts[2].body.blocks[0].text.text, /^\[Test\]/);
+
+  await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', enabled: true } });
+  globalThis.__forgeMock.fetch = async () => { throw new Error('network down'); };
+  const res = await handler.saveProofMutations({ ...ctx, payload: { issueKey: 'MKT-1', pins: [{ id: 'p10', severity: 'blocker' }] } });
+  assert.equal(res.ok, true, 'save succeeds even when the webhook throws');
+  const failedTest = await handler.sendTestWebhook({ ...ctx, payload: { issueKey: 'MKT-1' } });
+  assert.deepEqual(failedTest, { ok: false, status: 0, provider: 'slack', error: 'network down' });
+
+  // Remove clears both the secret and the metadata.
+  const removed = await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: '' } });
+  assert.equal(removed.configured, false);
+  assert.equal(kvsMap.has('secret:webhook_url:MKT'), false);
 });
