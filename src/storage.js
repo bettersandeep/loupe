@@ -5,6 +5,9 @@ import { findUndersizedDisclaimers } from './proofHelpers';
 const PROOF_KEY = (issueKey) => `proof:${issueKey}`;
 const PROJECT_INDEX_KEY = (projectKey) => `project_index:${projectKey}`;
 
+// Label shown whenever Confluence is absent, unreachable, or has no brand guide page.
+export const BUILT_IN_RULES_SOURCE = 'Built-in NovaCard Brand & Compliance Rules';
+
 export const DEFAULT_BRAND_RULES = [
   {
     id: 'rule-no-guaranteed',
@@ -156,14 +159,14 @@ export async function fetchConfluenceBrandGuidelines(useApp = false) {
       route`/wiki/api/v2/pages?limit=10&body-format=storage`
     );
     if (!res.ok) {
-      return { source: 'Built-in NovaCard Brand & Compliance Rules', pages: [], rules: DEFAULT_BRAND_RULES };
+      return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
     }
     const data = await res.json();
     const pages = (data.results || []).filter((p) =>
       /brand|guideline|compliance|marketing|legal|policy/i.test(p.title || '')
     );
     if (pages.length === 0) {
-      return { source: 'Built-in NovaCard Brand & Compliance Rules', pages: [], rules: DEFAULT_BRAND_RULES };
+      return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
     }
     const primary = pages[0];
     const html = primary.body?.storage?.value || '';
@@ -196,7 +199,7 @@ export async function fetchConfluenceBrandGuidelines(useApp = false) {
     };
   } catch (err) {
     console.warn('Confluence lookup skipped:', err.message);
-    return { source: 'Built-in NovaCard Brand & Compliance Rules', pages: [], rules: DEFAULT_BRAND_RULES };
+    return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
   }
 }
 
@@ -215,7 +218,9 @@ export async function runDeterministicBrandAudit(issueKey, { useApp = false } = 
     return {
       issueKey,
       guidelineSource: guideline.source,
+      findingCount: 0,
       findings: [],
+      audited: false,
       message: 'No creative copy layers found on this proof yet. Upload a proof or seed the Golden Demo.'
     };
   }

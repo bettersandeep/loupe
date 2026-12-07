@@ -804,6 +804,11 @@ export default function App() {
         setState((prev) => (prev ? { ...prev, record: res.record } : prev));
       }
       const count = res?.result?.findingCount ?? 0;
+      // No copy layers yet: nothing was audited, so do not report a false "passed".
+      if (res?.result?.audited === false) {
+        showToast(res.result.message, 'info');
+        return;
+      }
       showToast(
         count > 0
           ? `Rovo audit pinned ${count} brand or compliance finding(s).`
@@ -2674,6 +2679,14 @@ export default function App() {
                 Attach to Jira issue
               </Button>
             </div>
+            {/*
+              Jira hosts this UI in a sandboxed iframe, and some browsers block <a download>
+              there with no visible error. This note tells users how to get the file anyway,
+              so a blocked download never looks like a silent failure.
+            */}
+            <p className="panel-note" style={{ textAlign: 'right' }}>
+              If Jira's iframe blocks direct downloads, right-click the preview image to save or use Attach to Jira issue.
+            </p>
           </div>
         )}
       </Modal>

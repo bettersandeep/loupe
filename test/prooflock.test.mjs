@@ -86,7 +86,7 @@ test('Brand audit flags v2 banned claim & missing FDIC disclosure, passes v1 and
 
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
-test('Real PDF proof: Chrome prints a PDF, production pdfEngine.ts renders it to PNG and extracts its copy', async (t) => {
+test('Real PDF proof: Chrome prints a PDF, production pdfEngine.ts renders it to PNG and extracts its copy (Web Worker and CSP main-thread fallback)', async (t) => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const lightTable = path.join(repoRoot, 'static/light-table');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prooflock-pdf-'));
@@ -152,47 +152,75 @@ test('Real PDF proof: Chrome prints a PDF, production pdfEngine.ts renders it to
       let dark = 0;
       for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] < 200) dark++;
       await send({ ok: true, pageCount: res.pageCount, width: res.width, height: res.height,
-        pngPrefix: res.imageDataUri.slice(0, 22), pngLength: res.imageDataUri.length, dark, blocks: res.blocks });
+        pngPrefix: res.imageDataUri.slice(0, 22), pngLength: res.imageDataUri.length, dark, blocks: res.blocks,
+        mainThread: Boolean(globalThis.pdfjsWorker) });
     } catch (err) {
       await send({ ok: false, error: String(err && err.stack || err) });
     }
   </script></body></html>`;
 
-  let resolveResult;
-  const resultPromise = new Promise((resolve) => { resolveResult = resolve; });
+  // Each Chrome run POSTs one result; resolvers are queued so runs can go one after another.
+  const pendingResults = [];
   const server = http.createServer((req, res) => {
     if (req.method === 'POST' && req.url === '/result') {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
-      req.on('end', () => { res.end('ok'); resolveResult(JSON.parse(body)); });
+      req.on('end', () => { res.end('ok'); pendingResults.shift()?.(JSON.parse(body)); });
       return;
     }
     const routes = {
       '/': ['text/html', page],
+      // Same page under a Jira-like strict CSP that forbids Web Workers: pdfEngine must fall back to the main thread.
+      '/csp': ['text/html', page],
       '/engine.js': ['text/javascript', engineJs],
       '/pdf.worker.min.mjs': ['text/javascript', workerJs]
     };
     const route = routes[req.url];
     if (!route) { res.statusCode = 404; res.end(); return; }
+    if (req.url === '/csp') res.setHeader('Content-Security-Policy', "worker-src 'none'; script-src 'self' 'unsafe-inline'");
     res.setHeader('Content-Type', route[0]);
     res.end(route[1]);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => server.close());
+  t.after(() => { server.closeAllConnections(); server.close(); });
 
-  const chrome = spawn(CHROME, [
-    '--headless=new',
-    '--disable-gpu',
-    `--user-data-dir=${path.join(tmp, 'render-profile')}`,
-    `http://127.0.0.1:${server.address().port}/`
-  ], { stdio: 'ignore' });
-  t.after(() => chrome.kill());
+  const renderInChrome = async (urlPath) => {
+    const resultPromise = new Promise((resolve) => { pendingResults.push(resolve); });
+    const chrome = spawn(CHROME, [
+      '--headless=new',
+      '--disable-gpu',
+      `--user-data-dir=${path.join(tmp, `render-profile${urlPath.replace('/', '-')}`)}`,
+      `http://127.0.0.1:${server.address().port}${urlPath}`
+    ], { stdio: 'ignore' });
+    let timer;
+    try {
+      return await Promise.race([
+        resultPromise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`pdfEngine did not report within 30s on ${urlPath}`)), 30000); })
+      ]);
+    } finally {
+      clearTimeout(timer);
+      // Wait for Chrome to really exit, so it stops writing its profile before the temp dir is removed.
+      if (chrome.exitCode === null && chrome.signalCode === null) {
+        const exited = new Promise((resolve) => chrome.once('exit', resolve));
+        chrome.kill();
+        await exited;
+      }
+    }
+  };
 
-  let timer;
-  const result = await Promise.race([
-    resultPromise,
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('pdfEngine did not report within 30s')), 30000); })
-  ]).finally(() => clearTimeout(timer));
+  const result = await renderInChrome('/');
+  const cspResult = await renderInChrome('/csp');
+
+  assert.equal(cspResult.ok, true, `pdfEngine threw under worker-blocking CSP: ${cspResult.error}`);
+  assert.equal(result.mainThread, false, 'without CSP, pdf.js must run in a real Web Worker');
+  assert.equal(cspResult.mainThread, true, 'under worker-blocking CSP, pdf.js must run on the main thread');
+  assert.deepEqual(
+    { ...cspResult, pngLength: undefined, dark: undefined, mainThread: undefined },
+    { ...result, pngLength: undefined, dark: undefined, mainThread: undefined },
+    'main-thread fallback must produce the same page size and text blocks as the Web Worker path'
+  );
+  assert.ok(cspResult.dark > 500, `fallback PNG must contain painted glyphs (dark pixels: ${cspResult.dark})`);
 
   assert.equal(result.ok, true, `pdfEngine threw: ${result.error}`);
   console.log('PDF render:', JSON.stringify({ ...result, blocks: result.blocks.map((b) => b.text) }));
@@ -641,7 +669,14 @@ async function importWithForgeMocks(t, entry) {
         requestConfluence: (...a) => globalThis.__forgeMock.requestConfluence(...a)
       });
       export const route = (strings, ...vals) => strings.reduce((acc, s, i) => acc + s + (i < vals.length ? vals[i] : ''), '');
+      export const webTrigger = { getUrl: async () => 'https://example.test/hook' };
       export default { asApp: client, asUser: client };`,
+    '@forge/resolver': `
+      export default class Resolver {
+        constructor() { this.defs = {}; }
+        define(name, fn) { this.defs[name] = fn; }
+        getDefinitions() { return this.defs; }
+      }`,
     '@forge/kvs': `
       export const kvs = {
         get: async (k) => globalThis.__forgeMock.kvs.get(k),
@@ -658,7 +693,7 @@ async function importWithForgeMocks(t, entry) {
     plugins: [{
       name: 'forge-mocks',
       setup(build) {
-        build.onResolve({ filter: /^@forge\/(api|kvs)$/ }, (args) => ({ path: args.path, namespace: 'forge-mock' }));
+        build.onResolve({ filter: /^@forge\/(api|kvs|resolver)$/ }, (args) => ({ path: args.path, namespace: 'forge-mock' }));
         build.onLoad({ filter: /.*/, namespace: 'forge-mock' }, (args) => ({ contents: mocks[args.path], loader: 'js' }));
       }
     }]
@@ -802,4 +837,123 @@ test('runDeterministicBrandAudit pins a Compliance Blocker on an 8.5px disclaime
   assert.equal(pin.severity, 'blocker');
   assert.equal(result.gate.allowed, false);
   assert.equal(result.gate.blockerPinCount, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Clean-room judge edge cases: empty site, no Confluence, Rovo robustness
+// ---------------------------------------------------------------------------
+
+test('listProjectProofs on a 0-issue site discovers a creatable project via /project/search (real index.js)', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const calls = [];
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async (url) => {
+      calls.push(url);
+      if (url.startsWith('/rest/api/3/search/jql')) return jsonRes(200, { issues: [] });
+      if (url.startsWith('/rest/api/3/project/search')) {
+        return jsonRes(200, { values: [{ key: 'HELP', projectTypeKey: 'service_desk' }, { key: 'TMP', projectTypeKey: 'software' }] });
+      }
+      return jsonRes(404);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const res = await handler.listProjectProofs({ payload: {}, context: {} });
+  assert.equal(res.projectKey, 'TMP', 'non-service-desk project preferred');
+  assert.deepEqual(res.items, []);
+  const jql = decodeURIComponent(calls.find((u) => u.startsWith('/rest/api/3/search/jql')));
+  assert.match(jql, /jql=updated >= -3650d ORDER BY/, 'site-wide JQL must be bounded for /search/jql');
+  assert.match(calls.find((u) => u.startsWith('/rest/api/3/project/search')), /action=create/);
+});
+
+test('listProjectProofs returns projectKey null (no throw) when JQL and project search both fail', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async (url) => {
+      if (url.startsWith('/rest/api/3/project/search')) throw new Error('network down');
+      return jsonRes(400, { errorMessages: ['Unbounded JQL'] });
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+  const res = await handler.listProjectProofs({ payload: {}, context: {} });
+  assert.deepEqual(res, { projectKey: null, items: [] });
+});
+
+test('seedConfluenceBrandGuide never throws when Confluence is absent (404 / 401 / thrown) and names the built-in rules', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  t.after(() => { delete globalThis.__forgeMock; });
+  for (const confluence of [async () => jsonRes(404), async () => jsonRes(401), async () => { throw new Error('No Confluence'); }]) {
+    globalThis.__forgeMock = { kvs: new Map(), requestJira: async () => jsonRes(204), requestConfluence: confluence };
+    const res = await handler.seedConfluenceBrandGuide({ payload: {}, context: {} });
+    assert.equal(res.ok, false);
+    assert.equal(res.fallback, true);
+    assert.match(res.error, /Using Built-in NovaCard Brand & Compliance Rules/);
+  }
+});
+
+test('runBrandAudit without Confluence falls back to built-in rules and still flags v2 copy (real index.js)', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([['proof:MKT-3', {
+    issueKey: 'MKT-3',
+    activeAttachmentId: 'a2',
+    copyLayers: { a2: DEMO_COPY_LAYERS['novacard_banner_v2_agency.png'] }
+  }]]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async () => jsonRes(204),
+    requestConfluence: async () => { throw new Error('Confluence not installed'); }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+  const res = await handler.runBrandAudit({ payload: { issueKey: 'MKT-3' }, context: {} });
+  assert.equal(res.ok, true);
+  assert.equal(res.result.guidelineSource, 'Built-in NovaCard Brand & Compliance Rules');
+  assert.ok(res.result.findingCount > 0);
+  assert.equal(res.record.gate.allowed, false);
+});
+
+test('Rovo actions: key normalization, 0-attachment issue, missing key, and no unhandled throws (real rovo.js)', async (t) => {
+  const rovo = await importWithForgeMocks(t, 'src/rovo.js');
+  const kvsMap = new Map();
+  globalThis.__forgeMock = { kvs: kvsMap, requestJira: async () => jsonRes(204), requestConfluence: async () => jsonRes(404) };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Key extraction from every payload shape, normalized to upper case.
+  assert.equal(rovo.extractIssueKey({ issueKey: ' mkt-1 ' }), 'MKT-1');
+  assert.equal(rovo.extractIssueKey({ inputs: { issueKey: 'MKT-2' } }), 'MKT-2');
+  assert.equal(rovo.extractIssueKey({ context: { jira: { issueKey: 'MKT-3' } } }), 'MKT-3');
+  assert.equal(rovo.extractIssueKey({ issueKey: 'not a key' }), null);
+
+  for (const action of ['checkFreezeZones', 'auditBrandGuidelines', 'approveProofCertificate']) {
+    const missing = await rovo[action]({});
+    assert.equal(missing.ok, false);
+    assert.match(missing.error, /issueKey/);
+  }
+
+  // Issue with no KVS record and no attachments.
+  const check = await rovo.checkFreezeZones({ issueKey: 'mkt-9' });
+  assert.equal(check.ok, true);
+  assert.equal(check.issueKey, 'MKT-9');
+  assert.equal(check.freezeZoneCount, 0);
+  assert.deepEqual(check.openBlockerPins, []);
+
+  const audit = await rovo.auditBrandGuidelines({ issueKey: 'MKT-9' });
+  assert.equal(audit.ok, true);
+  assert.equal(audit.findingCount, 0);
+  assert.equal(audit.audited, false);
+  assert.match(audit.message, /No creative copy layers/);
+
+  const approve = await rovo.approveProofCertificate({ issueKey: 'MKT-9' });
+  assert.equal(approve.ok, false, 'an issue with no proof must not be certified');
+  assert.match(approve.error, /No proof found on MKT-9/);
+  assert.equal(kvsMap.has('proof:MKT-9'), false, 'read-only paths do not create records');
+
+  // Storage failure surfaces as a JSON error, not a throw.
+  globalThis.__forgeMock.kvs = { get: () => { throw new Error('KVS unavailable'); }, set: () => {} };
+  const broken = await rovo.checkFreezeZones({ issueKey: 'MKT-9' });
+  assert.equal(broken.ok, false);
+  assert.match(broken.error, /KVS unavailable/);
 });

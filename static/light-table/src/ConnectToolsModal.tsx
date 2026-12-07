@@ -499,10 +499,12 @@ export default function ConnectToolsModal({
                 </div>
               </div>
             ) : (
-              <div className="callout danger">
+              <div className={`callout ${seedResult.fallback ? 'warning' : 'danger'}`}>
                 <AlertTriangle size={16} strokeWidth={1.75} />
                 <div>
-                  <strong>Could not create the brand guide.</strong>
+                  <strong>
+                    {seedResult.fallback ? 'Confluence is not available.' : 'Could not create the brand guide.'}
+                  </strong>
                   <div>{seedResult.error}</div>
                 </div>
               </div>

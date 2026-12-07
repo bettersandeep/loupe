@@ -1,8 +1,61 @@
-import { GlobalWorkerOptions, Util, getDocument } from 'pdfjs-dist';
+import { GlobalWorkerOptions, PDFWorker, Util, getDocument } from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { CopyBlock } from './types';
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+// How long a Web Worker gets to boot and post pdf.js's "ready" message before we give up on it.
+const WORKER_BOOT_TIMEOUT_MS = 10000;
+
+/**
+ * Starts the pdf.js Web Worker and resolves once it posts its "ready" message.
+ * Rejects if the browser refuses the Worker (Jira's iframe CSP may block `worker-src`),
+ * if the worker script errors, or if it never answers.
+ */
+function bootWebWorker(): Promise<Worker> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(pdfWorkerUrl, { type: 'module' });
+    const fail = (reason: string) => {
+      clearTimeout(timer);
+      worker.terminate();
+      reject(new Error(reason));
+    };
+    const timer = setTimeout(() => fail('pdf.js worker did not start in time'), WORKER_BOOT_TIMEOUT_MS);
+    worker.addEventListener('error', () => fail('pdf.js worker failed to load'), { once: true });
+    worker.addEventListener('messageerror', () => fail('pdf.js worker message error'), { once: true });
+    worker.addEventListener('message', (event) => {
+      if (event.data?.action !== 'ready') return;
+      clearTimeout(timer);
+      resolve(worker);
+    });
+  });
+}
+
+let pdfWorkerPromise: Promise<PDFWorker | undefined> | null = null;
+
+/**
+ * Picks the pdf.js execution mode once per page load:
+ * - Web Worker when the browser allows it (fast, keeps the UI responsive).
+ * - Main thread otherwise.
+ *
+ * Why not rely on pdf.js's built-in fallback? On worker failure pdf.js does
+ * `import(workerSrc)` and caches that promise forever. If that import is blocked
+ * too, every later render fails. Here the fallback loads the worker code as a
+ * normal bundled chunk (loaded like the rest of the app, so `script-src 'self'`
+ * is enough) and sets `globalThis.pdfjsWorker` BEFORE pdf.js reaches that import,
+ * so pdf.js skips it and runs on the main thread.
+ */
+function getPdfWorker(): Promise<PDFWorker | undefined> {
+  pdfWorkerPromise ??= bootWebWorker()
+    .then((port) => PDFWorker.create({ port }))
+    .catch(async (err: unknown) => {
+      console.warn('[pdfEngine] Web Worker unavailable, parsing PDFs on the main thread:', err);
+      (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = await import('pdfjs-dist/build/pdf.worker.min.mjs');
+      // undefined = let getDocument create its own (fake, main-thread) worker per document.
+      return undefined;
+    });
+  return pdfWorkerPromise;
+}
 
 export interface PdfRenderResult {
   imageDataUri: string;
@@ -123,7 +176,10 @@ export async function renderPdfAttachment(
   const bytes = decodeDataUriToUint8Array(dataUri);
   const loadingTask = getDocument({
     data: bytes,
-    useSystemFonts: true
+    useSystemFonts: true,
+    // Shared real worker, or undefined for main-thread mode. A worker we pass in is
+    // NOT destroyed by loadingTask.destroy(), so it is reused across renders.
+    worker: await getPdfWorker()
   });
   const pdf = await loadingTask.promise;
 

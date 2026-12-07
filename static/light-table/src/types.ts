@@ -129,5 +129,7 @@ export interface SeedConfluenceResponse {
     title: string;
   };
   source?: string;
+  /** true when Confluence is unavailable and the built-in rules stay in effect */
+  fallback?: boolean;
   error?: string;
 }

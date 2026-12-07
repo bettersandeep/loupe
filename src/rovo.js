@@ -4,24 +4,38 @@ import {
   runDeterministicBrandAudit
 } from './storage';
 
-function extractIssueKey(payload) {
-  return (
+const ISSUE_KEY_RX = /^[A-Z][A-Z0-9_]*-\d+$/;
+const MISSING_KEY = { ok: false, error: 'Missing or invalid issueKey. Provide a Jira issue key such as MKT-1.' };
+
+// Rovo can pass the key as a top-level input, nested under inputs, or via the Jira context.
+// LLMs often send "mkt-1" or " MKT-1 ", so normalize before using it as a KVS key.
+export function extractIssueKey(payload) {
+  const raw =
     payload?.issueKey ||
     payload?.inputs?.issueKey ||
     payload?.context?.jira?.issueKey ||
     payload?.context?.extension?.issue?.key ||
-    null
-  );
+    '';
+  const key = String(raw).trim().toUpperCase();
+  return ISSUE_KEY_RX.test(key) ? key : null;
 }
 
-export async function checkFreezeZones(payload) {
-  const issueKey = extractIssueKey(payload);
-  if (!issueKey) {
-    return {
-      ok: false,
-      error: 'Missing issueKey. Provide a Jira issue key such as MKT-1.'
-    };
-  }
+// Wraps an action so the Rovo agent always gets a JSON object, never an unhandled throw
+// (for example a KVS outage or a Jira network error while syncing the issue property).
+function safeAction(name, fn) {
+  return async (payload) => {
+    const issueKey = extractIssueKey(payload);
+    if (!issueKey) return MISSING_KEY;
+    try {
+      return await fn(issueKey);
+    } catch (err) {
+      console.error(`Rovo action ${name} failed for ${issueKey}:`, err);
+      return { ok: false, issueKey, error: `Could not complete ${name} for ${issueKey}: ${err?.message || err}` };
+    }
+  };
+}
+
+export const checkFreezeZones = safeAction('checkFreezeZones', async (issueKey) => {
   const record = await loadProofRecord(issueKey);
   const zones = (record.freezeZones || []).map((z) => ({
     id: z.id,
@@ -51,32 +65,28 @@ export async function checkFreezeZones(payload) {
     openBlockerPins: openBlockers,
     approvedAt: record.approvedAt
   };
-}
+});
 
-export async function auditBrandGuidelines(payload) {
-  const issueKey = extractIssueKey(payload);
-  if (!issueKey) {
-    return {
-      ok: false,
-      error: 'Missing issueKey. Provide a Jira issue key such as MKT-1.'
-    };
-  }
+export const auditBrandGuidelines = safeAction('auditBrandGuidelines', async (issueKey) => {
   const result = await runDeterministicBrandAudit(issueKey, { useApp: false });
   return {
     ok: true,
     ...result
   };
-}
+});
 
-export async function approveProofCertificate(payload) {
-  const issueKey = extractIssueKey(payload);
-  if (!issueKey) {
+export const approveProofCertificate = safeAction('approveProofCertificate', async (issueKey) => {
+  const record = await loadProofRecord(issueKey);
+  // An issue with no proof at all (no attachment tracked, no Lock Boxes) has nothing to
+  // certify. Refuse instead of stamping an empty "Approved" certificate.
+  if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
     return {
       ok: false,
-      error: 'Missing issueKey. Provide a Jira issue key such as MKT-1.'
+      issueKey,
+      publishAllowed: false,
+      error: `No proof found on ${issueKey} yet. Open PROOFLOCK on the issue to upload a proof or seed the demo first.`
     };
   }
-  const record = await loadProofRecord(issueKey);
   if (!record.gate.allowed) {
     return {
       ok: false,
@@ -107,4 +117,4 @@ export async function approveProofCertificate(payload) {
     approvedAt: record.approvedAt,
     summary: `Approved! ${record.gate.summary}`
   };
-}
+});

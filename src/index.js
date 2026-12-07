@@ -7,7 +7,8 @@ import {
   saveProofRecord,
   loadProjectIndex,
   fetchConfluenceBrandGuidelines,
-  runDeterministicBrandAudit
+  runDeterministicBrandAudit,
+  BUILT_IN_RULES_SOURCE
 } from './storage';
 import { DEMO_BANNERS, DEMO_COPY_LAYERS } from './demoAssets';
 import {
@@ -680,7 +681,7 @@ resolver.define('seedGoldenDemo', async (req) => {
       action: 'CONFLUENCE_BRAND_GUIDE',
       detail:
         confluenceBrandGuide.status === 'unavailable'
-          ? 'Confluence Brand Guide not available; using built-in NovaCard Brand & Compliance Rules.'
+          ? `Confluence Brand Guide not available; using ${BUILT_IN_RULES_SOURCE}.`
           : `${confluenceBrandGuide.status === 'created' ? 'Created' : 'Linked'} Confluence Brand Guide "${confluenceBrandGuide.page?.title}".`
     },
     {
@@ -760,6 +761,28 @@ resolver.define('attachCertificate', async (req) => {
   return { ok: true, attachment: uploaded, record: saved };
 });
 
+// Returns the key of a project the current user can create issues in, or null.
+// action=create filters to projects with the CREATE_ISSUES permission (works for both
+// company-managed and team-managed projects). Service desk projects are the last choice
+// because their request types make a plain "Task" demo issue less likely to succeed.
+async function findCreatableProjectKey() {
+  try {
+    const res = await api.asUser().requestJira(
+      route`/rest/api/3/project/search?action=create&maxResults=50&orderBy=-lastIssueUpdatedTime`
+    );
+    if (!res.ok) {
+      console.warn(`findCreatableProjectKey failed (${res.status})`);
+      return null;
+    }
+    const projects = (await res.json()).values || [];
+    const best = projects.find((p) => p.projectTypeKey !== 'service_desk') || projects[0];
+    return best?.key || null;
+  } catch (err) {
+    console.warn('findCreatableProjectKey error:', err.message);
+    return null;
+  }
+}
+
 resolver.define('listProjectProofs', async (req) => {
   const projectKey = req.payload?.projectKey || req.context?.extension?.project?.key;
   const indexed = projectKey ? await loadProjectIndex(projectKey) : {};
@@ -768,9 +791,11 @@ resolver.define('listProjectProofs', async (req) => {
   let jiraIssues = [];
   let defaultProjectKey = projectKey || null;
   try {
+    // The enhanced /search/jql endpoint rejects unbounded JQL (a bare "ORDER BY ...") with
+    // a 400, so the site-wide query needs a restriction. Ten years covers any real site.
     const jql = projectKey
       ? `project = "${projectKey}" ORDER BY updated DESC`
-      : 'ORDER BY updated DESC';
+      : 'updated >= -3650d ORDER BY updated DESC';
     const res = await api.asUser().requestJira(
       route`/rest/api/3/search/jql?jql=${jql}&maxResults=15&fields=summary,status,project,attachment`
     );
@@ -795,6 +820,12 @@ resolver.define('listProjectProofs', async (req) => {
     }
   } catch (err) {
     console.warn('listProjectProofs JQL search failed:', err.message);
+  }
+
+  // Brand-new site (0 issues) or a failed search: still discover a project so the
+  // "Create & Seed NovaCard Pro Demo" button has somewhere to create its issue.
+  if (!defaultProjectKey) {
+    defaultProjectKey = await findCreatableProjectKey();
   }
 
   // Enrich with KVS proof state for the top issues so gate pills are always fresh
@@ -957,7 +988,21 @@ async function ensureConfluenceBrandGuide() {
   };
 }
 
-resolver.define('seedConfluenceBrandGuide', async () => ensureConfluenceBrandGuide());
+// Never throws: when Confluence is not installed (or the user has no access), the UI gets
+// a clear message instead of a raw HTTP error, and the audit keeps using the built-in rules.
+resolver.define('seedConfluenceBrandGuide', async () => {
+  try {
+    return await ensureConfluenceBrandGuide();
+  } catch (err) {
+    console.warn('seedConfluenceBrandGuide: Confluence unavailable:', err?.message);
+    return {
+      ok: false,
+      fallback: true,
+      source: BUILT_IN_RULES_SOURCE,
+      error: `Confluence is not available on this site or you do not have access to it. Using ${BUILT_IN_RULES_SOURCE}.`
+    };
+  }
+});
 
 export const handler = resolver.getDefinitions();
 
