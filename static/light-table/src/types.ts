@@ -134,13 +134,16 @@ export interface SeedConfluenceResponse {
   error?: string;
 }
 
+/** Chat providers supported by live webhook alerts. */
+export type WebhookProvider = 'slack' | 'teams' | 'gchat';
+
 /** Display-safe webhook settings returned by getWebhookConfig / saveWebhookConfig. */
 export interface WebhookConfigResponse {
   ok?: boolean;
   projectKey?: string;
   configured: boolean;
   enabled: boolean;
-  provider: 'slack' | 'teams' | null;
+  provider: WebhookProvider | null;
   maskedUrl: string | null;
   error?: string;
 }
@@ -149,6 +152,6 @@ export interface WebhookConfigResponse {
 export interface WebhookTestResponse {
   ok: boolean;
   status: number;
-  provider: 'slack' | 'teams' | null;
+  provider: WebhookProvider | null;
   error?: string;
 }

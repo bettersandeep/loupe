@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { invoke } from '@forge/bridge';
-import { ActionIcon, Badge, Button, Loader, Modal, Switch, Tabs, TextInput, Tooltip } from '@mantine/core';
+import {
+  ActionIcon,
+  Badge,
+  Button,
+  Loader,
+  Modal,
+  SegmentedControl,
+  Switch,
+  Tabs,
+  TextInput,
+  Tooltip
+} from '@mantine/core';
 import {
   AlertTriangle,
   BookOpen,
   Check,
   CheckCircle2,
+  Cloud,
   Copy,
   Eye,
   EyeOff,
@@ -140,15 +152,101 @@ function Snippet({
 function buildCurl(url: string, token: string, issueKey: string): string {
   return [
     'FILE=./banner.png   # any .png, .jpg, .webp or .pdf up to 3 MB',
+    `COPY_BLOCKS='[]'    # optional: '[{"text":"Only $59/mo","xPct":12,"yPct":80}]'`,
     '',
-    `printf '{"issueKey":"%s","filename":"%s","source":"Agency CLI","base64Data":"%s"}' \\`,
-    `  "${issueKey}" "$(basename "$FILE")" "$(base64 < "$FILE" | tr -d '\\n')" \\`,
+    `printf '{"issueKey":"%s","filename":"%s","source":"Agency CLI","copyBlocks":%s,"base64Data":"%s"}' \\`,
+    `  "${issueKey}" "$(basename "$FILE")" "$COPY_BLOCKS" "$(base64 < "$FILE" | tr -d '\\n')" \\`,
     `| curl -sS -X POST "${url}" \\`,
     `    -H "Authorization: Bearer ${token}" \\`,
     `    -H "Content-Type: application/json" \\`,
     '    --data-binary @-'
   ].join('\n');
 }
+
+/** One-line raw binary upload: the file bytes are the body, metadata travels in headers. */
+function buildBinaryCurl(url: string, token: string, issueKey: string): string {
+  return (
+    `curl -sS -X POST "${url}" -H "Authorization: Bearer ${token}" -H "X-ProofLock-Issue: ${issueKey}" ` +
+    `-H "X-ProofLock-Filename: banner_v2.png" -H "X-ProofLock-Source: cli" -H "Content-Type: image/png" ` +
+    '--data-binary @banner_v2.png'
+  );
+}
+
+/** HTTP request settings to paste into Zapier, Make, n8n, Power Automate or a CI step. */
+function buildHttpConfig(url: string, token: string, issueKey: string): string {
+  return [
+    'Method   POST',
+    `URL      ${url}`,
+    'Headers',
+    `  Authorization: Bearer ${token}`,
+    `  X-ProofLock-Issue: ${issueKey}`,
+    '  X-ProofLock-Filename: banner_v2.png',
+    '  X-ProofLock-Source: zapier',
+    '  Content-Type: image/png   (or application/pdf)',
+    'Body     Raw file bytes, up to 3 MB'
+  ].join('\n');
+}
+
+const CLOUD_CONNECTORS = [
+  'Dropbox',
+  'Box',
+  'Google Drive',
+  'SharePoint',
+  'Canva',
+  'Zapier',
+  'Make',
+  'n8n',
+  'Power Automate',
+  'GitHub Actions'
+];
+
+// Rule format the Rovo auditor parses from the Confluence brand guide.
+const BRAND_RULES = [
+  'BANNED: guaranteed, zero risk, 0% forever, risk-free, free forever',
+  'MANDATORY: Member FDIC and variable APR disclosure footer on every asset',
+  'PRICING: NovaCard Pro is $59/mo (retired: $49/mo, $39/mo)',
+  'LEGIBILITY: disclaimer text below 11px is a Compliance Blocker'
+].join('\n');
+
+const DESIGN_PLUGINS = {
+  figma: {
+    manifest: 'figma-plugin/manifest.json',
+    extracts: 'the selected frame, its text layers, and any disclaimer text set below 11px',
+    steps: [
+      <>
+        <strong>Load the plugin.</strong> In Figma Desktop, open <em>Plugins → Development → Import plugin from
+        manifest…</em> and select <code className="inline-code">figma-plugin/manifest.json</code>.
+      </>,
+      <>
+        <strong>Paste the credentials.</strong> Select a frame, run <em>PROOFLOCK - Send Frame to Jira</em>, and
+        paste the URL, issue key, and token above. The plugin remembers them.
+      </>,
+      <>
+        <strong>Send.</strong> Click <em>Send Selected Frame to Jira</em>. The frame appears here as a new version
+        and every Freeze-Magnet is checked again.
+      </>
+    ]
+  },
+  uxp: {
+    manifest: 'adobe-uxp-plugin/manifest.json',
+    extracts: 'the active artboard as PNG, its Photoshop text layers, and any disclaimer text set below 11px',
+    steps: [
+      <>
+        <strong>Load the plugin.</strong> In the Adobe UXP Developer Tool, click <em>Add Plugin</em>, select{' '}
+        <code className="inline-code">adobe-uxp-plugin/manifest.json</code>, then click <em>Load</em> with
+        Photoshop open.
+      </>,
+      <>
+        <strong>Paste the credentials.</strong> Open <em>Plugins → PROOFLOCK</em> in Photoshop and paste the URL,
+        issue key, and token above. The panel remembers them.
+      </>,
+      <>
+        <strong>Send.</strong> Click <em>Send Active Artboard to Jira</em>. The artboard appears here as a new
+        version and every Freeze-Magnet is checked again.
+      </>
+    ]
+  }
+} as const;
 
 // Real Jira Cloud Automation component names (Project settings -> Automation).
 // There is no "issue property updated" trigger, so the rule fires when a proof is attached,
@@ -167,13 +265,13 @@ const RECIPE_FULL = [
   '   (Alternative: "Work item transitioned" to alert on gated transitions)',
   `2. Then: ${RECIPE_REFETCH}`,
   `3. If: Smart values condition: ${RECIPE_CONDITION_VALUE} equals false`,
-  '4. Then: Send Slack message / Send Microsoft Teams message',
+  '4. Then: Send Slack message / Send Microsoft Teams message / Send web request (Google Chat)',
   `   Message = ${RECIPE_MESSAGE}`
 ].join('\n');
 
 type Feedback = { tone: 'success' | 'danger' | 'warning'; text: string } | null;
 
-const PROVIDER_LABEL = { slack: 'Slack', teams: 'Teams' } as const;
+const PROVIDER_LABEL = { slack: 'Slack', teams: 'Teams', gchat: 'Google Chat' } as const;
 
 /**
  * "Live Webhook Alerts" section.
@@ -194,7 +292,7 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
     setEnabled(res.configured ? res.enabled : true);
   };
 
-  // Load once, the first time the Slack & Teams tab becomes visible.
+  // Load once, the first time the Chat alerts tab becomes visible.
   useEffect(() => {
     if (!active || settings || loadError) return;
     (invoke('getWebhookConfig', { issueKey }) as Promise<WebhookConfigResponse>)
@@ -291,8 +389,8 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
         )}
       </div>
       <p className="panel-note webhook-note">
-        Post to a Slack or Microsoft Teams channel when a proof in this project becomes blocked. Each new set of
-        violations sends one alert.
+        Post to a Slack, Microsoft Teams, or Google Chat space when a proof in this project becomes blocked. Each
+        new set of violations sends one alert.
       </p>
 
       {!settings && !loadError && (
@@ -329,7 +427,7 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
           <TextInput
             size="sm"
             label={configured ? 'Replace webhook URL' : 'Webhook URL'}
-            placeholder="https://hooks.slack.com/services/... or https://....webhook.office.com/..."
+            placeholder="https://hooks.slack.com/services/..., https://....webhook.office.com/... or https://chat.googleapis.com/v1/spaces/..."
             value={urlInput}
             onChange={(e) => setUrlInput(e.currentTarget.value)}
             autoComplete="off"
@@ -414,12 +512,13 @@ export default function ConnectToolsModal({
   issueKey: string;
   notify: Notify;
 }) {
-  const [tab, setTab] = useState<string | null>('figma');
+  const [tab, setTab] = useState<string | null>('design');
+  const [plugin, setPlugin] = useState<keyof typeof DESIGN_PLUGINS>('figma');
   const [config, setConfig] = useState<IngestConfigResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revealToken, setRevealToken] = useState(false);
-  // Rotating breaks every existing Figma plugin / CLI setup, so it needs a second click.
+  // Rotating breaks every existing plugin / automation / CLI setup, so it needs a second click.
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -466,7 +565,7 @@ export default function ConnectToolsModal({
     setRotating(true);
     const ok = await loadConfig(true);
     setRotating(false);
-    if (ok) notify('Ingest token rotated. Update the Figma plugin and any scripts.', 'success');
+    if (ok) notify('Ingest token rotated. Update the design plugins, automations, and scripts.', 'success');
   };
 
   // Calls the `seedConfluenceBrandGuide` resolver (no payload).
@@ -518,7 +617,7 @@ export default function ConnectToolsModal({
     <Modal
       opened={opened}
       onClose={onClose}
-      size={640}
+      size={760}
       centered
       radius="lg"
       title={
@@ -532,26 +631,29 @@ export default function ConnectToolsModal({
     >
       <Tabs value={tab} onChange={setTab} classNames={{ list: 'connect-tabs' }}>
         <Tabs.List grow>
-          <Tabs.Tab value="figma" leftSection={<Frame size={14} strokeWidth={1.75} />}>
-            Figma plugin
+          <Tabs.Tab value="design" leftSection={<Frame size={14} strokeWidth={1.75} />}>
+            Design plugins
+          </Tabs.Tab>
+          <Tabs.Tab value="cloud" leftSection={<Cloud size={14} strokeWidth={1.75} />}>
+            Cloud &amp; automation
           </Tabs.Tab>
           <Tabs.Tab value="alerts" leftSection={<MessageSquare size={14} strokeWidth={1.75} />}>
-            Slack &amp; Teams
+            Chat alerts
           </Tabs.Tab>
           <Tabs.Tab value="cli" leftSection={<Terminal size={14} strokeWidth={1.75} />}>
-            Agency / CLI
+            Agency drop-in
           </Tabs.Tab>
           <Tabs.Tab value="confluence" leftSection={<BookOpen size={14} strokeWidth={1.75} />}>
             Brand guide
           </Tabs.Tab>
         </Tabs.List>
 
-        {/* Tab 1: Figma plugin. Designers push frames in; the app makes no outbound calls. */}
-        <Tabs.Panel value="figma" className="connect-panel">
+        {/* Tab 1: design plugins. Designers push frames / artboards in; the app makes no outbound calls. */}
+        <Tabs.Panel value="design" className="connect-panel">
           <p className="panel-lead">
             <span className="tag-neutral">Inbound only</span>
-            Designers push frames from Figma into this work item. The plugin posts to the app's inbound web
-            trigger, so no outbound connection is needed.
+            Designers push work from Figma or Photoshop into this work item. Both plugins post to the app's
+            inbound web trigger, so no outbound connection is needed.
           </p>
           {credentialGate}
           {ready && (
@@ -591,23 +693,65 @@ export default function ConnectToolsModal({
               />
             </div>
           )}
+          <SegmentedControl
+            fullWidth
+            size="sm"
+            value={plugin}
+            onChange={(v) => setPlugin(v as keyof typeof DESIGN_PLUGINS)}
+            data={[
+              { value: 'figma', label: 'Figma Plugin' },
+              { value: 'uxp', label: 'Adobe Photoshop UXP' }
+            ]}
+          />
+          <p className="panel-note">
+            Sends {DESIGN_PLUGINS[plugin].extracts}. Manifest:{' '}
+            <code className="inline-code">{DESIGN_PLUGINS[plugin].manifest}</code>
+          </p>
           <ol className="steps">
-            <li>
-              <strong>Load the plugin.</strong> In Figma Desktop, open <em>Plugins → Development → Import plugin
-              from manifest…</em> and select <code className="inline-code">figma-plugin/manifest.json</code>.
-            </li>
-            <li>
-              <strong>Paste the credentials.</strong> Select a frame, run <em>PROOFLOCK – Send Frame to Jira</em>,
-              and paste the URL, issue key, and token above. The plugin remembers them.
-            </li>
-            <li>
-              <strong>Send.</strong> Click <em>Send Selected Frame to Jira</em>. The frame appears here as a new
-              version and every Freeze-Magnet is checked again.
-            </li>
+            {DESIGN_PLUGINS[plugin].steps.map((step, i) => (
+              <li key={i}>{step}</li>
+            ))}
           </ol>
         </Tabs.Panel>
 
-        {/* Tab 2: live webhook alerts, then the native Jira Automation recipe (no webhook needed). */}
+        {/* Tab 2: cloud storage and automation tools push raw file bytes, no OAuth needed. */}
+        <Tabs.Panel value="cloud" className="connect-panel">
+          <p className="panel-lead">
+            <span className="tag-neutral">Zero OAuth</span>
+            These tools push files straight into {issueKey} with one Raw Binary HTTP POST. Point any HTTP or
+            webhook step at the request below.
+          </p>
+          <div className="connector-strip">
+            {CLOUD_CONNECTORS.map((name) => (
+              <Badge key={name} variant="default" radius="sm" tt="none" fw={500}>
+                {name}
+              </Badge>
+            ))}
+          </div>
+          {credentialGate}
+          {ready && (
+            <>
+              <Snippet
+                title="HTTP request configuration"
+                display={buildHttpConfig(url, tokenDisplay, issueKey)}
+                value={buildHttpConfig(url, token, issueKey)}
+                notify={notify}
+              />
+              <Snippet
+                title="Binary curl"
+                display={buildBinaryCurl(url, tokenDisplay, issueKey)}
+                value={buildBinaryCurl(url, token, issueKey)}
+                notify={notify}
+              />
+              <p className="panel-note">
+                No base64 step. Set <code className="inline-code">Content-Type</code> to match the file. Copied
+                values contain the real token. Treat it like a password.
+              </p>
+            </>
+          )}
+        </Tabs.Panel>
+
+        {/* Tab 3: live webhook alerts, then the native Jira Automation recipe (no webhook needed). */}
         <Tabs.Panel value="alerts" className="connect-panel">
           <WebhookAlerts issueKey={issueKey} active={opened && tab === 'alerts'} />
           <div className="connect-divider">
@@ -671,7 +815,7 @@ export default function ConnectToolsModal({
                 <span className="recipe-heading">Then</span>
                 <div className="recipe-kv">
                   <span>Action</span>
-                  <span className="recipe-value">Send Slack message or Send Microsoft Teams message</span>
+                  <span className="recipe-value">Send Slack message, Send Microsoft Teams message, or Send web request (Google Chat)</span>
                 </div>
                 <div className="recipe-kv">
                   <span>Message</span>
@@ -686,11 +830,13 @@ export default function ConnectToolsModal({
           <Snippet title="Full recipe" display={RECIPE_FULL} value={RECIPE_FULL} notify={notify} />
         </Tabs.Panel>
 
-        {/* Tab 3: curl snippet so agencies or Canva exports can push files without a Jira seat. */}
+        {/* Tab 4: curl snippet so external agencies can push files without a Jira seat. */}
         <Tabs.Panel value="cli" className="connect-panel">
           <p className="panel-lead">
-            Agencies, Canva exports, and build scripts can push a PNG, JPG, WebP, or PDF into {issueKey} without a
-            Jira seat. The file type comes from the file extension.
+            <span className="tag-neutral">Zero seats</span>
+            External agencies and build scripts can push a PNG, JPG, WebP, or PDF into {issueKey} without a Jira
+            seat. The file type comes from the file extension. Add copy text to{' '}
+            <code className="inline-code">COPY_BLOCKS</code> to audit it with the file.
           </p>
           {credentialGate}
           {ready && (
@@ -702,13 +848,15 @@ export default function ConnectToolsModal({
                 notify={notify}
               />
               <p className="panel-note">
-                The token in the copied command is the real token. Treat it like a password.
+                Raw binary also works: send the file bytes with <code className="inline-code">--data-binary</code>,
+                up to 3 MB, as shown in Cloud &amp; automation. The copied command contains the real token. Treat it
+                like a password.
               </p>
             </>
           )}
         </Tabs.Panel>
 
-        {/* Tab 4: Confluence brand guide that the Rovo auditor reads. */}
+        {/* Tab 5: Confluence brand guide that the Rovo auditor reads. */}
         <Tabs.Panel value="confluence" className="connect-panel">
           <p className="panel-lead">
             The Rovo brand audit reads its rules from a Confluence page. Create the NovaCard Brand &amp;
@@ -749,6 +897,7 @@ export default function ConnectToolsModal({
                 </div>
               </div>
             ))}
+          <Snippet title="Confluence rule format" display={BRAND_RULES} value={BRAND_RULES} notify={notify} />
         </Tabs.Panel>
       </Tabs>
     </Modal>

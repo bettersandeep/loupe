@@ -1965,7 +1965,13 @@ export default function App() {
               <div className="hint-bar">
                 <span>Double-click to pin</span>
                 <span className="dot" />
-                <span>Drag the divider to compare</span>
+                <span>
+                  {compareMode === 'split'
+                    ? 'Drag the divider to compare'
+                    : compareMode === 'onion'
+                      ? 'Adjust opacity slider to inspect shifts'
+                      : 'Changed pixels highlight in crimson'}
+                </span>
                 <span className="dot" />
                 <span>Select a lock box to move or resize it</span>
                 <span className="dot" />
