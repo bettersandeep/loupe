@@ -197,7 +197,8 @@ const CLOUD_CONNECTORS = [
   'Make',
   'n8n',
   'Power Automate',
-  'GitHub Actions'
+  'GitHub Actions',
+  'Bitbucket Pipelines'
 ];
 
 // Rule format the Rovo auditor parses from the Confluence brand guide.
@@ -229,7 +230,7 @@ const DESIGN_PLUGINS = {
   },
   uxp: {
     manifest: 'adobe-uxp-plugin/manifest.json',
-    extracts: 'the active artboard as PNG, its Photoshop text layers, and any disclaimer text set below 11px',
+    extracts: 'the active document as PNG, its Photoshop text layers, and any disclaimer text set below 11px',
     steps: [
       <>
         <strong>Load the plugin.</strong> In the Adobe UXP Developer Tool, click <em>Add Plugin</em>, select{' '}
@@ -241,7 +242,7 @@ const DESIGN_PLUGINS = {
         issue key, and token above. The panel remembers them.
       </>,
       <>
-        <strong>Send.</strong> Click <em>Send Active Artboard to Jira</em>. The artboard appears here as a new
+        <strong>Send.</strong> Click <em>Send Active Document to Jira</em>. The document appears here as a new
         version and every Freeze-Magnet is checked again.
       </>
     ]
@@ -629,8 +630,8 @@ export default function ConnectToolsModal({
       }
       classNames={{ content: 'studio-modal', header: 'studio-modal-header', body: 'studio-modal-body' }}
     >
-      <Tabs value={tab} onChange={setTab} classNames={{ list: 'connect-tabs' }}>
-        <Tabs.List grow>
+      <Tabs value={tab} onChange={setTab} classNames={{ list: 'connect-tabs', tab: 'connect-tab' }}>
+        <Tabs.List>
           <Tabs.Tab value="design" leftSection={<Frame size={14} strokeWidth={1.75} />}>
             Design plugins
           </Tabs.Tab>

@@ -1404,6 +1404,20 @@ body,
 /* Connect tools */
 .connect-tabs {
   margin-bottom: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.connect-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.connect-tab {
+  flex: 1 0 auto;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
 }
 
 .connector-strip {
