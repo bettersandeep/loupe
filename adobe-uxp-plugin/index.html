@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PROOFLOCK - Send to Jira</title>
+  <style>
+    :root {
+      --surface: #1d2125;
+      --surface-raised: #22272b;
+      --surface-sunken: #161a1d;
+      --border: #38414a;
+      --text: #c7d1db;
+      --text-strong: #dee4ea;
+      --text-muted: #8c9bab;
+      --blue: #579dff;
+      --blue-hover: #85b8ff;
+      --green: #4bce97;
+      --red: #f87168;
+      --amber: #f5cd47;
+    }
+
+    body {
+      margin: 0;
+      padding: 14px;
+      background: var(--surface);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12px;
+    }
+
+    .brand-title {
+      color: var(--text-strong);
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .brand-sub {
+      color: var(--text-muted);
+      font-size: 11px;
+      margin-top: 2px;
+      margin-bottom: 12px;
+    }
+
+    .card {
+      background: var(--surface-raised);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+
+    .doc-row {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .doc-name {
+      color: var(--text-strong);
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .doc-meta {
+      color: var(--text-muted);
+      font-size: 11px;
+      margin-top: 2px;
+    }
+
+    .field {
+      margin-bottom: 10px;
+    }
+
+    .field:last-child {
+      margin-bottom: 0;
+    }
+
+    label {
+      display: block;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    input {
+      width: 100%;
+      padding: 7px 9px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface-sunken);
+      color: var(--text-strong);
+      font-size: 12px;
+    }
+
+    input:focus {
+      border-color: var(--blue);
+    }
+
+    .ghost-btn {
+      padding: 4px 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: transparent;
+      color: var(--text);
+      font-size: 11px;
+    }
+
+    .primary-btn {
+      width: 100%;
+      padding: 9px 12px;
+      border: none;
+      border-radius: 4px;
+      background: var(--blue);
+      color: var(--surface);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .primary-btn:hover {
+      background: var(--blue-hover);
+    }
+
+    .primary-btn:disabled {
+      opacity: 0.5;
+    }
+
+    .status-box {
+      display: none;
+      margin-top: 12px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-left-width: 3px;
+      border-radius: 4px;
+      background: var(--surface-raised);
+    }
+
+    .status-box.visible {
+      display: block;
+    }
+
+    .status-box.cleared {
+      border-left-color: var(--green);
+    }
+
+    .status-box.blocked {
+      border-left-color: var(--amber);
+    }
+
+    .status-box.error {
+      border-left-color: var(--red);
+    }
+
+    .status-head {
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+      color: var(--text-strong);
+    }
+
+    .gate-badge {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+    }
+
+    .cleared .gate-badge {
+      color: var(--green);
+    }
+
+    .blocked .gate-badge {
+      color: var(--amber);
+    }
+
+    .error .gate-badge {
+      color: var(--red);
+    }
+
+    .status-detail {
+      margin: 0 0 6px;
+      color: var(--text);
+    }
+
+    .status-meta {
+      color: var(--text-muted);
+      font-size: 10.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .footer-note {
+      margin-top: 12px;
+      color: var(--text-muted);
+      font-size: 10.5px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="brand-title">PROOFLOCK</div>
+  <div class="brand-sub">Send the active Photoshop document to a Jira issue</div>
+
+  <div class="card">
+    <div class="doc-row">
+      <div>
+        <div id="docName" class="doc-name">No document open</div>
+        <div id="docMeta" class="doc-meta">Open a document</div>
+      </div>
+      <button id="refreshBtn" type="button" class="ghost-btn">Refresh</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label for="webhookUrl">Web Trigger URL</label>
+      <input id="webhookUrl" type="text" placeholder="https://...atlassian-dev.net/x1/..." />
+    </div>
+    <div class="field">
+      <label for="issueKey">Issue Key</label>
+      <input id="issueKey" type="text" placeholder="MKT-12" />
+    </div>
+    <div class="field">
+      <label for="ingestToken">Ingest Token</label>
+      <input id="ingestToken" type="password" placeholder="Paste the per-issue token from Jira" />
+    </div>
+  </div>
+
+  <button id="sendBtn" type="button" class="primary-btn">Send Active Document to Jira</button>
+
+  <div id="statusBox" class="status-box" role="status" aria-live="polite">
+    <div class="status-head">
+      <strong id="statusTitle">Status</strong>
+      <span id="gateBadge" class="gate-badge">READY</span>
+    </div>
+    <p id="statusDetail" class="status-detail"></p>
+    <div id="statusMeta" class="status-meta"></div>
+  </div>
+
+  <div class="footer-note">Exports a PNG (max 960px wide) and all visible text layers.</div>
+
+  <script src="main.js"></script>
+</body>
+</html>

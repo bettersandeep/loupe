@@ -1,0 +1,23 @@
+{
+  "id": "com.prooflock.send-to-jira",
+  "name": "PROOFLOCK - Send to Jira",
+  "version": "1.0.0",
+  "main": "index.html",
+  "manifestVersion": 5,
+  "host": [{ "app": "PS", "minVersion": "24.0.0" }],
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "prooflockPanel",
+      "label": { "default": "PROOFLOCK - Send to Jira" },
+      "minimumSize": { "width": 300, "height": 420 },
+      "maximumSize": { "width": 600, "height": 1200 },
+      "preferredDockedSize": { "width": 340, "height": 560 },
+      "preferredFloatingSize": { "width": 360, "height": 580 }
+    }
+  ],
+  "requiredPermissions": {
+    "network": { "domains": ["https://*.atlassian-dev.net"] },
+    "localFileSystem": "plugin"
+  }
+}
