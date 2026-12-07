@@ -1406,6 +1406,12 @@ body,
   margin-bottom: 4px;
 }
 
+.connector-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .connect-panel {
   display: flex;
   flex-direction: column;
