@@ -152,6 +152,7 @@ permissions:
         - address: https://hooks.slack.com
         - address: https://*.webhook.office.com
         - address: https://*.logic.azure.com
+        - address: https://chat.googleapis.com
 
 app:
   runtime:

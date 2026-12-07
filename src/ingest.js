@@ -1,11 +1,20 @@
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { loadProofRecord, saveProofRecord } from './storage';
-import { parseIngestAuth, validateIngestFile, verifyIngestToken } from './proofHelpers';
+import {
+  getRawIngestMime,
+  parseIngestAuth,
+  parseRawIngestAuth,
+  validateIngestFile,
+  validateRawIngestFile,
+  verifyIngestToken
+} from './proofHelpers';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': ['*'],
-  'Access-Control-Allow-Headers': ['Content-Type, Authorization'],
+  'Access-Control-Allow-Headers': [
+    'Content-Type, Authorization, X-ProofLock-Token, X-ProofLock-Issue, X-ProofLock-Filename, X-ProofLock-Source'
+  ],
   'Access-Control-Allow-Methods': ['POST, OPTIONS']
 };
 
@@ -83,11 +92,24 @@ export async function handler(req) {
   }
 
   try {
-    // 1. Authenticate FIRST. Parse the body only far enough to read issueKey + token, then
-    //    compare the token with the one stored in KVS for that issue. Any failure here is a
-    //    401, so an unauthenticated caller never learns which file fields would be invalid.
-    const authHeader = getHeader(req?.headers, 'authorization');
-    const auth = parseIngestAuth(req?.body, authHeader);
+    // Two request shapes share one flow:
+    //   - JSON (default): { issueKey, token?, filename, mimeType?, base64Data, source?, copyBlocks? }
+    //   - Raw binary: Content-Type image/* or application/pdf, file bytes as the body,
+    //     metadata in Authorization / X-ProofLock-* headers.
+    const headers = req?.headers;
+    const rawMime = getRawIngestMime(getHeader(headers, 'content-type'));
+    const authHeader = getHeader(headers, 'authorization');
+
+    // 1. Authenticate FIRST. Read only issueKey + token (JSON body or headers), then compare
+    //    the token with the one stored in KVS for that issue. Any failure here is a 401, so an
+    //    unauthenticated caller never learns which file fields would be invalid or oversized.
+    const auth = rawMime
+      ? parseRawIngestAuth({
+          authorization: authHeader,
+          tokenHeader: getHeader(headers, 'x-prooflock-token'),
+          issueHeader: getHeader(headers, 'x-prooflock-issue')
+        })
+      : parseIngestAuth(req?.body, authHeader);
     if (!auth.ok) {
       return jsonResponse(
         auth.status,
@@ -106,8 +128,16 @@ export async function handler(req) {
       );
     }
 
-    // 2. Only an authenticated caller gets here: now validate filename, mime, base64 and size.
-    const validation = validateIngestFile(parsed);
+    // 2. Only an authenticated caller gets here: now validate filename, mime, bytes and size.
+    const validation = rawMime
+      ? validateRawIngestFile({
+          body: req?.body,
+          isBase64Encoded: Boolean(req?.isBase64Encoded),
+          mimeType: rawMime,
+          filename: getHeader(headers, 'x-prooflock-filename'),
+          source: getHeader(headers, 'x-prooflock-source')
+        })
+      : validateIngestFile(parsed);
     if (!validation.ok) {
       return jsonResponse(validation.status, { ok: false, error: validation.error });
     }

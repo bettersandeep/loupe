@@ -1,4 +1,4 @@
-// Outbound Slack / Microsoft Teams webhook alerts.
+// Outbound Slack / Microsoft Teams / Google Chat webhook alerts.
 //
 // Storage layout (per Jira project):
 //   - kvs secret  `webhook_url:<PROJECT>`  -> the raw webhook URL. Secrets are encrypted at rest
@@ -6,13 +6,14 @@
 //   - kvs value   `webhook_meta:<PROJECT>` -> { enabled, provider, maskedUrl } (safe to display).
 //
 // Outbound calls go through Forge's `fetch`, which only reaches hosts allowlisted under
-// permissions.external.fetch.backend in manifest.yml (Slack and Teams hosts only).
+// permissions.external.fetch.backend in manifest.yml (Slack, Teams, and Google Chat hosts only).
 import { fetch } from '@forge/api';
 import { kvs } from '@forge/kvs';
 import { validateWebhookUrl, maskWebhookUrl, buildAlertPayload } from './proofHelpers';
 
 const SECRET_KEY = (projectKey) => `webhook_url:${projectKey}`;
 const META_KEY = (projectKey) => `webhook_meta:${projectKey}`;
+const PROVIDER_NAMES = { slack: 'Slack', teams: 'Teams', gchat: 'Google Chat' };
 
 /** Display-safe webhook settings for a project. Never includes the raw URL. */
 export async function getWebhookSettings(projectKey) {
@@ -95,7 +96,7 @@ export async function dispatchAlert(
         ok: false,
         status: res.status,
         provider,
-        error: `${provider === 'slack' ? 'Slack' : 'Teams'} returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`
+        error: `${PROVIDER_NAMES[provider] || provider} returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`
       };
     }
     return { ok: true, status: res.status, provider };

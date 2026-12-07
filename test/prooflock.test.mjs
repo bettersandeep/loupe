@@ -20,6 +20,9 @@ import {
   buildAdfDescription,
   validateIngestPayload,
   parseIngestAuth,
+  parseRawIngestAuth,
+  validateRawIngestFile,
+  getRawIngestMime,
   verifyIngestToken,
   findUndersizedDisclaimers,
   MAX_INGEST_BYTES,
@@ -774,6 +777,174 @@ test('ingest webtrigger verifies the KVS token BEFORE filename/base64 validation
   assert.equal(jiraCalls.length, 0, 'no Jira upload is attempted for rejected requests');
 });
 
+test('getRawIngestMime detects raw binary Content-Types (ignoring params) and leaves JSON alone', () => {
+  assert.equal(getRawIngestMime('image/png'), 'image/png');
+  assert.equal(getRawIngestMime('IMAGE/JPG; charset=binary'), 'image/jpeg');
+  assert.equal(getRawIngestMime(['image/jpeg']), 'image/jpeg');
+  assert.equal(getRawIngestMime('image/webp'), 'image/webp');
+  assert.equal(getRawIngestMime('image/gif'), 'image/gif');
+  assert.equal(getRawIngestMime('application/pdf;foo=bar'), 'application/pdf');
+  for (const ct of ['application/json', 'text/plain', 'image/svg+xml', 'application/octet-stream', '', undefined]) {
+    assert.equal(getRawIngestMime(ct), '', `${ct} is not raw binary mode`);
+  }
+});
+
+test('parseRawIngestAuth reads Bearer or X-ProofLock-Token plus X-ProofLock-Issue, else 401', () => {
+  const ok = parseRawIngestAuth({ authorization: 'Bearer abc', tokenHeader: 'other', issueHeader: ' mkt-1 ' });
+  assert.deepEqual(ok, { ok: true, value: { issueKey: 'MKT-1', token: 'abc' } });
+  const viaHeader = parseRawIngestAuth({ authorization: 'Basic x', tokenHeader: ' tok ', issueHeader: 'MKT-1' });
+  assert.equal(viaHeader.value.token, 'tok');
+  for (const input of [
+    {},
+    { issueHeader: 'MKT-1' },
+    { authorization: 'Bearer   ', tokenHeader: '  ', issueHeader: 'MKT-1' },
+    { authorization: 'Bearer abc' },
+    { authorization: 'Bearer abc', issueHeader: 'not-a-key' }
+  ]) {
+    const res = parseRawIngestAuth(input);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 401);
+  }
+});
+
+test('validateRawIngestFile decodes Buffer, Uint8Array, base64 and latin1 bodies, defaults filename and source', () => {
+  const png = Buffer.from(PNG_B64, 'base64');
+  for (const [label, body, isBase64Encoded] of [
+    ['Buffer', png, false],
+    ['Uint8Array view', new Uint8Array([0, ...png, 0]).subarray(1, png.length + 1), false],
+    ['ArrayBuffer', png.buffer.slice(png.byteOffset, png.byteOffset + png.length), false],
+    ['base64 string', PNG_B64, true],
+    ['latin1 string', png.toString('latin1'), false]
+  ]) {
+    const res = validateRawIngestFile({ body, isBase64Encoded, mimeType: 'image/png' });
+    assert.equal(res.ok, true, label);
+    assert.deepEqual(res.value.buffer, png, `${label} keeps exact bytes`);
+    assert.equal(res.value.filename, 'proof_upload.png');
+    assert.equal(res.value.source, 'binary-webhook');
+    assert.equal(res.value.copyBlocks, null);
+  }
+
+  const pdf = validateRawIngestFile({
+    body: PDF_B64, isBase64Encoded: true, mimeType: 'application/pdf',
+    filename: '../../x/bro"chure\r\n.pdf', source: '  zapier  '
+  });
+  assert.equal(pdf.value.filename, 'bro_chure__.pdf');
+  assert.equal(pdf.value.source, 'zapier');
+  assert.equal(validateRawIngestFile({ body: png, mimeType: 'image/gif' }).value.filename, 'proof_upload.gif');
+  assert.equal(validateRawIngestFile({ body: png, mimeType: 'image/jpeg', filename: 'hero.JPEG' }).value.filename, 'hero.JPEG');
+  assert.equal(validateRawIngestFile({ body: png, mimeType: 'image/png', filename: 'campaign_v2' }).value.filename, 'campaign_v2.png');
+
+  const mismatch = validateRawIngestFile({ body: png, mimeType: 'image/png', filename: 'deck.pdf' });
+  assert.equal(mismatch.status, 400);
+  assert.match(mismatch.error, /does not match/);
+  for (const body of [undefined, null, '', Buffer.alloc(0), {}]) {
+    assert.equal(validateRawIngestFile({ body, mimeType: 'image/png' }).status, 400);
+  }
+  assert.equal(validateRawIngestFile({ body: png, mimeType: 'text/html' }).status, 400);
+  assert.equal(validateRawIngestFile({ body: Buffer.alloc(MAX_INGEST_BYTES), mimeType: 'image/png' }).ok, true, 'exactly 3 MB is allowed');
+  const big = validateRawIngestFile({ body: Buffer.alloc(MAX_INGEST_BYTES + 1), mimeType: 'image/png' });
+  assert.equal(big.status, 413);
+});
+
+test('raw binary ingest: auth-first 401, 413 over 3 MB, exact bytes uploaded, source in auditLog (real handler)', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/ingest.js');
+  const uploads = [];
+  const kvsMap = new Map([['ingest_token:MKT-1', 'real-token']]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).endsWith('/attachments')) {
+        uploads.push({ url, opts });
+        return jsonRes(200, [{ id: `att-${uploads.length}` }]);
+      }
+      return jsonRes(200);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const png = Buffer.from(PNG_B64, 'base64');
+  const pdf = Buffer.from(PDF_B64, 'base64');
+  const tooBig = Buffer.alloc(MAX_INGEST_BYTES + 1, 1);
+  const post = (headers, body, extra = {}) => handler({ method: 'POST', headers, body, ...extra });
+
+  // OPTIONS advertises the raw binary headers.
+  const pre = await handler({ method: 'OPTIONS' });
+  assert.match(pre.headers['Access-Control-Allow-Headers'][0], /X-ProofLock-Token, X-ProofLock-Issue, X-ProofLock-Filename, X-ProofLock-Source/);
+
+  // Auth-first: no / wrong token or bad issue is 401, even with an empty or oversized body.
+  for (const [label, headers, body] of [
+    ['no token, empty body', { 'content-type': ['image/png'], 'x-prooflock-issue': ['MKT-1'] }, ''],
+    ['no token, oversized body', { 'content-type': ['image/png'], 'x-prooflock-issue': ['MKT-1'] }, tooBig],
+    ['wrong bearer, oversized', { 'content-type': ['image/png'], 'x-prooflock-issue': ['MKT-1'], authorization: ['Bearer guess'] }, tooBig],
+    ['wrong X-ProofLock-Token, empty', { 'Content-Type': 'application/pdf', 'X-ProofLock-Issue': 'MKT-1', 'X-ProofLock-Token': 'guess' }, undefined],
+    ['missing issue header', { 'content-type': ['image/png'], authorization: ['Bearer real-token'] }, png],
+    ['issue with no stored token', { 'content-type': ['image/png'], 'x-prooflock-issue': ['MKT-9'], authorization: ['Bearer real-token'] }, tooBig]
+  ]) {
+    const res = await post(headers, body);
+    assert.equal(res.statusCode, 401, `${label} must be 401, got ${res.statusCode}: ${res.body}`);
+  }
+  assert.equal(uploads.length, 0);
+
+  // Authenticated but oversized -> 413; authenticated but empty -> 400.
+  const authed = { 'content-type': ['image/png'], 'x-prooflock-issue': ['MKT-1'], authorization: ['Bearer real-token'] };
+  assert.equal((await post(authed, tooBig)).statusCode, 413);
+  assert.equal((await post(authed, tooBig.toString('base64'), { isBase64Encoded: true })).statusCode, 413);
+  assert.equal((await post(authed, '')).statusCode, 400);
+  assert.equal(uploads.length, 0);
+
+  // Valid PNG as a Buffer, PDF as a Forge isBase64Encoded string (token via X-ProofLock-Token).
+  const fileBytes = (opts) => {
+    const body = opts.body;
+    const start = body.indexOf('\r\n\r\n') + 4;
+    const end = body.lastIndexOf(Buffer.from('\r\n--'));
+    return body.subarray(start, end);
+  };
+  const cases = [
+    {
+      headers: { ...authed, 'x-prooflock-filename': ['campaign_v2.png'], 'x-prooflock-source': ['zapier'] },
+      body: png, extra: {}, bytes: png, filename: 'campaign_v2.png', mime: 'image/png', source: 'zapier'
+    },
+    {
+      headers: { 'Content-Type': 'application/pdf; charset=binary', 'X-ProofLock-Issue': 'mkt-1', 'X-ProofLock-Token': 'real-token' },
+      body: PDF_B64, extra: { isBase64Encoded: true }, bytes: pdf, filename: 'proof_upload.pdf', mime: 'application/pdf', source: 'binary-webhook'
+    },
+    {
+      headers: { ...authed, 'x-prooflock-filename': ['brochure.png'], 'x-prooflock-source': ['github'] },
+      body: PNG_B64, extra: { isBase64Encoded: true }, bytes: png, filename: 'brochure.png', mime: 'image/png', source: 'github'
+    }
+  ];
+  for (const [i, c] of cases.entries()) {
+    const res = await post(c.headers, c.body, c.extra);
+    assert.equal(res.statusCode, 200, res.body);
+    const out = JSON.parse(res.body);
+    assert.equal(out.issueKey, 'MKT-1');
+    assert.equal(out.filename, c.filename);
+    assert.equal(out.attachmentId, `att-${i + 1}`);
+    const up = uploads[i];
+    assert.match(String(up.url), /\/issue\/MKT-1\/attachments$/);
+    assert.deepEqual(fileBytes(up.opts), c.bytes, 'exact bytes reach Jira');
+    const head = up.opts.body.toString('latin1', 0, 300);
+    assert.match(head, new RegExp(`filename="${c.filename}"`));
+    assert.match(head, new RegExp(`Content-Type: ${c.mime}`));
+    const record = kvsMap.get('proof:MKT-1');
+    assert.equal(record.activeAttachmentId, `att-${i + 1}`);
+    assert.equal(record.auditLog[0].action, 'INGESTED_EXTERNAL');
+    assert.equal(record.auditLog[0].actor, c.source);
+    assert.match(record.auditLog[0].detail, new RegExp(`from ${c.source}`));
+  }
+  assert.equal(kvsMap.get('proof:MKT-1').baselineAttachmentId, 'att-1');
+
+  // JSON + base64 still works unchanged next to raw mode.
+  const json = await post(
+    { 'content-type': ['application/json'] },
+    JSON.stringify({ issueKey: 'MKT-1', token: 'real-token', filename: 'hero.png', base64Data: PNG_B64 })
+  );
+  assert.equal(json.statusCode, 200, json.body);
+  assert.deepEqual(fileBytes(uploads.at(-1).opts), png);
+  assert.equal(kvsMap.get('proof:MKT-1').auditLog[0].actor, 'External Agency');
+});
+
 test('normalizeCopyBlocks keeps positive numeric fontSize and drops non-numeric, zero, or negative values', () => {
   const out = normalizeCopyBlocks([
     { text: 'A', xPct: 1, yPct: 1, fontSize: 8.5 },
@@ -976,6 +1147,7 @@ test('Rovo actions: key normalization, 0-attachment issue, missing key, and no u
 const SLACK_URL = 'https://hooks.slack.com/services/T0001ABCD/B0002EFGH/abcdefSECRET123';
 const TEAMS_URL = 'https://contoso.webhook.office.com/webhookb2/1111-aaaa@2222-bbbb/IncomingWebhook/3333cccc/4444-dddd/SIGSECRET';
 const LOGIC_URL = 'https://prod-01.westus.logic.azure.com:443/workflows/abc123/triggers/manual/paths/invoke?api-version=2016-06-01&sig=SECRETSIG';
+const GCHAT_URL = 'https://chat.googleapis.com/v1/spaces/AAAAbCdEfGh/messages?key=AIzaSECRETKEY&token=SECRETTOKEN%3D';
 
 test('validateWebhookUrl accepts only Slack and Teams webhook hosts', () => {
   assert.deepEqual(validateWebhookUrl(`  ${SLACK_URL}  `), { ok: true, provider: 'slack', url: SLACK_URL });
@@ -1066,6 +1238,78 @@ test('buildAlertPayload emits Slack Block Kit and a Teams Adaptive Card', () => 
   const noSite = buildAlertPayload({ ...input, provider: 'teams', siteUrl: 'javascript:alert(1)' });
   assert.equal(noSite.attachments[0].content.actions, undefined, 'non-https siteUrl is never linked');
   assert.throws(() => buildAlertPayload({ ...input, provider: 'discord' }), /Unsupported webhook provider/);
+});
+
+test('validateWebhookUrl accepts Google Chat space webhooks and rejects lookalikes', () => {
+  assert.deepEqual(validateWebhookUrl(`  ${GCHAT_URL}  `), { ok: true, provider: 'gchat', url: GCHAT_URL });
+  const threaded = validateWebhookUrl(`${GCHAT_URL}&messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`);
+  assert.equal(threaded.provider, 'gchat');
+  assert.equal(validateWebhookUrl(GCHAT_URL.replace('chat.googleapis.com', 'chat.googleapis.com:443')).ok, true);
+
+  for (const bad of [
+    GCHAT_URL.replace('https:', 'http:'),
+    'https://chat.googleapis.com/v1/spaces/AAAA/members?key=k&token=t',
+    'https://chat.googleapis.com/v1/spaces/AAAA/messages/extra?key=k&token=t',
+    'https://chat.googleapis.com/v1/spaces//messages?key=k&token=t',
+    'https://chat.googleapis.com/v2/spaces/AAAA/messages?key=k&token=t',
+    'https://chat.googleapis.com/?key=k&token=t',
+    'https://chat.googleapis.com/v1/spaces/AAAA/messages',
+    'https://chat.googleapis.com/v1/spaces/AAAA/messages?key=k',
+    'https://chat.googleapis.com/v1/spaces/AAAA/messages?token=t',
+    'https://chat.googleapis.com:8443/v1/spaces/AAAA/messages?key=k&token=t',
+    'https://user:pw@chat.googleapis.com/v1/spaces/AAAA/messages?key=k&token=t',
+    'https://chat.googleapis.com@evil.com/v1/spaces/AAAA/messages?key=k&token=t',
+    'https://chat.googleapis.com.evil.com/v1/spaces/AAAA/messages?key=k&token=t',
+    'https://evil.chat.googleapis.com/v1/spaces/AAAA/messages?key=k&token=t',
+    'https://www.googleapis.com/v1/spaces/AAAA/messages?key=k&token=t',
+    'https://evil.com/v1/spaces/AAAA/messages?key=k&token=t#chat.googleapis.com',
+    'https://localhost/v1/spaces/AAAA/messages?key=k&token=t',
+    'https://169.254.169.254/v1/spaces/AAAA/messages?key=k&token=t'
+  ]) {
+    const res = validateWebhookUrl(bad);
+    assert.equal(res.ok, false, `${bad} must be rejected`);
+    assert.equal(res.url, undefined);
+  }
+});
+
+test('maskWebhookUrl hides Google Chat key and token query values', () => {
+  const masked = maskWebhookUrl(GCHAT_URL);
+  assert.equal(masked, 'https://chat.googleapis.com/v1/spaces/AAA.../messages?key=****&token=****');
+  assert.doesNotMatch(masked, /AIzaSECRETKEY|SECRETTOKEN|AAAAbCdEfGh/);
+  const extra = maskWebhookUrl(`${GCHAT_URL}&threadKey=launch`);
+  assert.ok(extra.endsWith('?key=****&token=****&threadKey=****'));
+});
+
+test('buildAlertPayload emits a Google Chat Cards v2 message', () => {
+  const input = {
+    issueKey: 'MKT-12',
+    summary: 'Spring <promo> & banner',
+    gate: { allowed: false, blockerPinCount: 2, summary: 'Blocked: 1 Lock Box violation(s).' },
+    violatedZones: [{ label: 'FDIC <Disclaimer>', driftPct: 4.25 }],
+    siteUrl: 'https://acme.atlassian.net/'
+  };
+  const msg = buildAlertPayload({ ...input, provider: 'gchat', isTest: true });
+  assert.equal(msg.text, '[Test] PROOFLOCK Blocked: MKT-12 - Blocked: 1 Lock Box violation(s).');
+  assert.equal(msg.cardsV2.length, 1);
+  const { cardId, card } = msg.cardsV2[0];
+  assert.equal(typeof cardId, 'string');
+  assert.ok(cardId.length > 0);
+  assert.deepEqual(card.header, { title: '[Test] PROOFLOCK Blocked: MKT-12', subtitle: 'Blocked' });
+  assert.ok(Array.isArray(card.sections) && card.sections.length === 3);
+  for (const section of card.sections) assert.ok(Array.isArray(section.widgets) && section.widgets.length > 0);
+  const facts = card.sections[0].widgets.map((w) => w.decoratedText);
+  assert.deepEqual(facts.find((f) => f.topLabel === 'Open blocker pins'), { topLabel: 'Open blocker pins', text: '2' });
+  assert.equal(facts.find((f) => f.topLabel === 'Summary').text, 'Spring &lt;promo&gt; &amp; banner');
+  assert.equal(card.sections[1].header, 'Violated Lock Boxes');
+  assert.equal(card.sections[1].widgets[0].textParagraph.text, '- FDIC &lt;Disclaimer&gt; (4.3% drift)');
+  const button = card.sections[2].widgets.find((w) => w.buttonList).buttonList.buttons[0];
+  assert.deepEqual(button, { text: 'Open in Jira', onClick: { openLink: { url: 'https://acme.atlassian.net/browse/MKT-12' } } });
+
+  const clean = buildAlertPayload({ provider: 'gchat', issueKey: 'MKT-1', gate: { allowed: true }, siteUrl: 'javascript:alert(1)' });
+  const cleanCard = clean.cardsV2[0].card;
+  assert.equal(cleanCard.header.subtitle, 'Cleared');
+  assert.equal(cleanCard.sections.length, 2, 'no Lock Box section when nothing is violated');
+  assert.equal(JSON.stringify(cleanCard).includes('buttonList'), false, 'non-https siteUrl is never linked');
 });
 
 test('gateViolationSignature fingerprints violated zones and open blocker pins only', () => {

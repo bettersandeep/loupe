@@ -205,6 +205,30 @@ const ALLOWED_INGEST_MIMES = new Set([
   'application/pdf'
 ]);
 
+const ISSUE_KEY_RX = /^[A-Z][A-Z0-9_]*-\d+$/;
+
+function bearerToken(authHeader) {
+  const rawAuth = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  if (typeof rawAuth !== 'string') return '';
+  const bearerMatch = rawAuth.trim().match(/^Bearer\s+(.+)$/i);
+  return bearerMatch ? bearerMatch[1].trim() : '';
+}
+
+// Returns the upper-cased issue key, or '' when it is not a valid Jira key.
+function normalizeIssueKey(value) {
+  const key = typeof value === 'string' ? value.trim().toUpperCase() : '';
+  return ISSUE_KEY_RX.test(key) ? key : '';
+}
+
+// Strips any directory part and header-injection characters (quotes, CR/LF, NUL).
+function sanitizeIngestFilename(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  return raw
+    .replace(/^.*[\\/]/, '')
+    .replace(/["\r\n\0]/g, '_')
+    .slice(0, 180);
+}
+
 export function verifyIngestToken(providedToken, expectedToken) {
   if (
     typeof providedToken !== 'string' ||
@@ -236,14 +260,7 @@ export function parseIngestAuth(body, authHeader) {
     return { ok: false, status: 400, error: 'Request body must be a JSON object.' };
   }
 
-  const rawAuth = Array.isArray(authHeader) ? authHeader[0] : authHeader;
-  let token = '';
-  if (typeof rawAuth === 'string') {
-    const bearerMatch = rawAuth.trim().match(/^Bearer\s+(.+)$/i);
-    if (bearerMatch) {
-      token = bearerMatch[1].trim();
-    }
-  }
+  let token = bearerToken(authHeader);
   if (!token && typeof parsed.token === 'string') {
     token = parsed.token.trim();
   }
@@ -255,8 +272,8 @@ export function parseIngestAuth(body, authHeader) {
     };
   }
 
-  const rawIssueKey = typeof parsed.issueKey === 'string' ? parsed.issueKey.trim().toUpperCase() : '';
-  if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(rawIssueKey)) {
+  const rawIssueKey = normalizeIssueKey(parsed.issueKey);
+  if (!rawIssueKey) {
     return {
       ok: false,
       status: 401,
@@ -270,11 +287,7 @@ export function parseIngestAuth(body, authHeader) {
 // Step 2 of ingest (call ONLY after the token is verified): validate the file fields of an
 // already-parsed body object.
 export function validateIngestFile(parsed) {
-  const rawFilename = typeof parsed.filename === 'string' ? parsed.filename.trim() : '';
-  const sanitizedFilename = rawFilename
-    .replace(/^.*[\\/]/, '')
-    .replace(/["\r\n\0]/g, '_')
-    .slice(0, 180);
+  const sanitizedFilename = sanitizeIngestFilename(parsed.filename);
   if (!sanitizedFilename) {
     return { ok: false, status: 400, error: 'filename is required.' };
   }
@@ -376,7 +389,140 @@ export function validateIngestPayload(body, authHeader) {
 }
 
 // ---------------------------------------------------------------------------
-// Slack / Microsoft Teams incoming webhook helpers
+// Raw binary ingest (Zapier, Make, n8n, Power Automate, CI pipelines, cloud drives)
+// ---------------------------------------------------------------------------
+// The file bytes are the whole request body and the metadata travels in headers:
+//   Content-Type: image/png | image/jpeg | image/webp | image/gif | application/pdf
+//   Authorization: Bearer <token>  (or X-ProofLock-Token: <token>)
+//   X-ProofLock-Issue: MKT-1
+//   X-ProofLock-Filename: campaign_v2.png   (optional, defaults to proof_upload.<ext>)
+//   X-ProofLock-Source: zapier              (optional, defaults to binary-webhook)
+
+const RAW_INGEST_EXT_BY_MIME = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/pdf': 'pdf'
+};
+
+const RAW_INGEST_MIME_BY_EXT = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  pdf: 'application/pdf'
+};
+
+/**
+ * Returns the normalized mime type when the Content-Type header selects raw binary mode
+ * (parameters such as "; charset=binary" are ignored), or '' for JSON / anything else.
+ */
+export function getRawIngestMime(contentType) {
+  const raw = Array.isArray(contentType) ? contentType[0] : contentType;
+  const mime = String(raw || '').split(';')[0].trim().toLowerCase();
+  const normalized = mime === 'image/jpg' ? 'image/jpeg' : mime;
+  return RAW_INGEST_EXT_BY_MIME[normalized] ? normalized : '';
+}
+
+/**
+ * Step 1 of raw binary ingest (runs BEFORE the body is touched): read the token and issue
+ * key from headers. Any problem is a 401, the same as the JSON path.
+ */
+export function parseRawIngestAuth({ authorization, tokenHeader, issueHeader } = {}) {
+  const rawTokenHeader = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
+  const token =
+    bearerToken(authorization) || (typeof rawTokenHeader === 'string' ? rawTokenHeader.trim() : '');
+  if (!token) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Missing ingest token. Provide Authorization: Bearer <token> or X-ProofLock-Token.'
+    };
+  }
+  const issueKey = normalizeIssueKey(Array.isArray(issueHeader) ? issueHeader[0] : issueHeader);
+  if (!issueKey) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Invalid or missing X-ProofLock-Issue header (expected format e.g. MKT-12).'
+    };
+  }
+  return { ok: true, value: { issueKey, token } };
+}
+
+// Converts any webtrigger body shape to a Buffer: Buffer / Uint8Array / ArrayBuffer as-is,
+// a string flagged isBase64Encoded is base64-decoded, any other string is read as latin1
+// (one byte per char, which is how binary bodies arrive as JS strings).
+function rawBodyToBuffer(body, isBase64Encoded) {
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (typeof body === 'string') {
+    return Buffer.from(body, isBase64Encoded ? 'base64' : 'latin1');
+  }
+  return Buffer.alloc(0);
+}
+
+/**
+ * Step 2 of raw binary ingest (call ONLY after the token is verified): decode the body,
+ * enforce the 3 MB limit, and resolve filename + source from headers.
+ * `mimeType` must come from getRawIngestMime().
+ */
+export function validateRawIngestFile({ body, isBase64Encoded, mimeType, filename, source } = {}) {
+  const ext = RAW_INGEST_EXT_BY_MIME[mimeType];
+  if (!ext) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Unsupported Content-Type. Allowed: image/png, image/jpeg, image/webp, image/gif, application/pdf.'
+    };
+  }
+
+  let resolvedFilename = sanitizeIngestFilename(Array.isArray(filename) ? filename[0] : filename);
+  if (!resolvedFilename) resolvedFilename = `proof_upload.${ext}`;
+  const extMatch = resolvedFilename.toLowerCase().match(/\.([a-z0-9]+)$/);
+  const extMime = extMatch ? RAW_INGEST_MIME_BY_EXT[extMatch[1]] : null;
+  if (extMime && extMime !== mimeType) {
+    return {
+      ok: false,
+      status: 400,
+      error: `X-ProofLock-Filename extension (${extMime}) does not match Content-Type (${mimeType}).`
+    };
+  }
+  // Jira and the Light-Table pick the viewer from the extension, so always end with a real one.
+  if (!extMime) resolvedFilename = `${resolvedFilename.slice(0, 175)}.${ext}`;
+
+  const buffer = rawBodyToBuffer(body, isBase64Encoded);
+  if (buffer.length === 0) {
+    return { ok: false, status: 400, error: 'Request body is empty. Send the file bytes as the body.' };
+  }
+  if (buffer.length > MAX_INGEST_BYTES) {
+    return { ok: false, status: 413, error: 'Attachment exceeds maximum allowed size of 3 MB.' };
+  }
+
+  const rawSource = Array.isArray(source) ? source[0] : source;
+  const resolvedSource =
+    typeof rawSource === 'string' && rawSource.trim().length > 0
+      ? rawSource.trim().replace(/[\r\n\0]/g, ' ').slice(0, 80)
+      : 'binary-webhook';
+
+  return {
+    ok: true,
+    value: {
+      filename: resolvedFilename,
+      mimeType,
+      buffer,
+      sizeBytes: buffer.length,
+      source: resolvedSource,
+      copyBlocks: null
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Slack / Microsoft Teams / Google Chat incoming webhook helpers
 // ---------------------------------------------------------------------------
 
 // Hostname rules for the ONLY webhook targets the app may call. These mirror the
@@ -386,8 +532,8 @@ export function validateIngestPayload(body, authHeader) {
 const TEAMS_HOST_RX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:webhook\.office\.com|logic\.azure\.com)$/;
 
 /**
- * Strictly validates a Slack or Microsoft Teams incoming webhook URL.
- * Returns { ok: true, provider: 'slack' | 'teams', url } with the normalized URL,
+ * Strictly validates a Slack, Microsoft Teams, or Google Chat incoming webhook URL.
+ * Returns { ok: true, provider: 'slack' | 'teams' | 'gchat', url } with the normalized URL,
  * or { ok: false, error } for anything else (http, localhost, IPs, other hosts, junk).
  */
 export function validateWebhookUrl(url) {
@@ -421,8 +567,18 @@ export function validateWebhookUrl(url) {
     if (parsed.pathname.length <= 1) return fail('Teams webhook URL is missing its path.');
     return { ok: true, provider: 'teams', url: parsed.href };
   }
+  if (host === 'chat.googleapis.com') {
+    // Real format: /v1/spaces/<SPACE>/messages?key=...&token=...
+    if (!/^\/v1\/spaces\/[^/]+\/messages$/.test(parsed.pathname)) {
+      return fail('Google Chat webhook URL must look like https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=...');
+    }
+    if (!parsed.searchParams.get('key') || !parsed.searchParams.get('token')) {
+      return fail('Google Chat webhook URL is missing its key or token query parameter.');
+    }
+    return { ok: true, provider: 'gchat', url: parsed.href };
+  }
   return fail(
-    'Only Slack (https://hooks.slack.com/services/...) and Microsoft Teams (*.webhook.office.com or *.logic.azure.com) webhook URLs are allowed.'
+    'Only Slack (https://hooks.slack.com/services/...), Microsoft Teams (*.webhook.office.com or *.logic.azure.com), and Google Chat (https://chat.googleapis.com/v1/spaces/...) webhook URLs are allowed.'
   );
 }
 
@@ -431,6 +587,8 @@ export function validateWebhookUrl(url) {
  * The first path segment stays readable, middle segments keep 3 characters, the last
  * segment (the signing secret on Slack/Teams) and any query string (Logic Apps "sig=") are hidden.
  * Example: https://hooks.slack.com/services/T00.../B00.../****
+ * Google Chat keeps its readable path shape and masks each query value:
+ * https://chat.googleapis.com/v1/spaces/AAA.../messages?key=****&token=****
  */
 export function maskWebhookUrl(url) {
   let parsed;
@@ -438,6 +596,13 @@ export function maskWebhookUrl(url) {
     parsed = new URL(String(url || '').trim());
   } catch {
     return '';
+  }
+  if (parsed.hostname.toLowerCase() === 'chat.googleapis.com') {
+    const path = parsed.pathname.replace(/^(\/v1\/spaces\/)([^/]+)/, (_, pre, space) =>
+      `${pre}${space.length > 3 ? `${space.slice(0, 3)}...` : space}`
+    );
+    const params = [...parsed.searchParams.keys()].map((k) => `${encodeURIComponent(k)}=****`);
+    return `${parsed.protocol}//${parsed.host}${path}${params.length ? `?${params.join('&')}` : ''}`;
   }
   const segments = parsed.pathname.split('/').filter(Boolean);
   const masked = segments.map((seg, i) => {
@@ -464,8 +629,8 @@ export function gateViolationSignature(record) {
   return [...zones, ...pins].sort().join('|');
 }
 
-// Slack mrkdwn treats &, < and > as control characters.
-const slackEscape = (text) =>
+// Slack mrkdwn and Google Chat card text both treat &, < and > as control characters.
+const escapeMarkup = (text) =>
   String(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /**
@@ -473,6 +638,7 @@ const slackEscape = (text) =>
  * - provider 'slack': Slack Block Kit (header, fields, violated Lock Boxes, summary).
  * - provider 'teams': Adaptive Card wrapped in a "message" attachment. This shape is accepted by
  *   both classic Teams incoming webhooks (*.webhook.office.com) and Teams Workflows (*.logic.azure.com).
+ * - provider 'gchat': Google Chat Cards v2 message ({ text, cardsV2 }).
  */
 export function buildAlertPayload({
   provider,
@@ -500,7 +666,7 @@ export function buildAlertPayload({
   const zoneLines = zones.map((z) => `${z.label} (${z.driftPct.toFixed(1)}% drift)`);
 
   if (provider === 'slack') {
-    const issueRef = issueUrl ? `<${issueUrl}|${slackEscape(key)}>` : slackEscape(key);
+    const issueRef = issueUrl ? `<${issueUrl}|${escapeMarkup(key)}>` : escapeMarkup(key);
     const blocks = [
       { type: 'header', text: { type: 'plain_text', text: title.slice(0, 150), emoji: false } },
       {
@@ -516,7 +682,7 @@ export function buildAlertPayload({
     if (summary) {
       blocks.push({
         type: 'section',
-        text: { type: 'mrkdwn', text: `*Summary*\n${slackEscape(summary).slice(0, 500)}` }
+        text: { type: 'mrkdwn', text: `*Summary*\n${escapeMarkup(summary).slice(0, 500)}` }
       });
     }
     if (zoneLines.length > 0) {
@@ -524,13 +690,13 @@ export function buildAlertPayload({
         type: 'section',
         text: {
           type: 'mrkdwn',
-          text: `*Violated Lock Boxes*\n${zoneLines.map((l) => `- ${slackEscape(l)}`).join('\n')}`.slice(0, 3000)
+          text: `*Violated Lock Boxes*\n${zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('\n')}`.slice(0, 3000)
         }
       });
     }
     blocks.push({
       type: 'context',
-      elements: [{ type: 'mrkdwn', text: slackEscape(gateSummary).slice(0, 3000) }]
+      elements: [{ type: 'mrkdwn', text: escapeMarkup(gateSummary).slice(0, 3000) }]
     });
     return { text: `${title} - ${gateSummary}`.slice(0, 3000), blocks };
   }
@@ -573,6 +739,46 @@ export function buildAlertPayload({
             version: '1.4',
             body,
             ...(issueUrl ? { actions: [{ type: 'Action.OpenUrl', title: 'Open in Jira', url: issueUrl }] } : {})
+          }
+        }
+      ]
+    };
+  }
+
+  if (provider === 'gchat') {
+    const fact = (topLabel, text) => ({ decoratedText: { topLabel, text: escapeMarkup(text) } });
+    const sections = [
+      {
+        widgets: [
+          fact('Issue', key),
+          ...(summary ? [fact('Summary', String(summary).slice(0, 500))] : []),
+          fact('Gate', statusText),
+          fact('Lock Box violations', String(zones.length)),
+          fact('Open blocker pins', String(blockerPins))
+        ]
+      }
+    ];
+    if (zoneLines.length > 0) {
+      sections.push({
+        header: 'Violated Lock Boxes',
+        widgets: [{ textParagraph: { text: zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('<br>') } }]
+      });
+    }
+    const footer = [{ textParagraph: { text: escapeMarkup(gateSummary).slice(0, 3000) } }];
+    if (issueUrl) {
+      footer.push({
+        buttonList: { buttons: [{ text: 'Open in Jira', onClick: { openLink: { url: issueUrl } } }] }
+      });
+    }
+    sections.push({ widgets: footer });
+    return {
+      text: `${title} - ${gateSummary}`.slice(0, 3000),
+      cardsV2: [
+        {
+          cardId: 'prooflock-gate-alert',
+          card: {
+            header: { title: title.slice(0, 200), subtitle: statusText },
+            sections
           }
         }
       ]
