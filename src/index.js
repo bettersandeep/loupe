@@ -29,6 +29,7 @@ import {
   normalizeProofMime,
   validateFreezeZones,
   validatePins,
+  validateIngestFile,
   extractAddedAttachments,
   appendPinReply,
   collectLinkedIssueKeys,
@@ -42,9 +43,24 @@ import { getWebhookSettings, saveWebhookSettings, dispatchAlert } from './notify
 const MAX_ATTACHMENT_DATA_BYTES = 10 * 1024 * 1024;
 const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024;
 const ATTACHMENT_ID_RX = /^\d+$/;
+const SHA256_RX = /^[a-f0-9]{64}$/i;
 const WEBHOOK_NOTIFIED_KEY = (issueKey) => `webhook_notified:${issueKey}`;
 
 const resolver = new Resolver();
+
+async function fetchCurrentUserDisplayName() {
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/myself`);
+    if (res.ok) {
+      const data = await res.json();
+      const name = typeof data?.displayName === 'string' ? data.displayName.trim() : '';
+      if (name) return name;
+    }
+  } catch (err) {
+    console.warn('fetchCurrentUserDisplayName fallback:', err?.message || err);
+  }
+  return 'Jira User';
+}
 
 function requireIssueKey(req) {
   const issueKey = normalizeIssueKey(req.payload?.issueKey || req.context?.extension?.issue?.key);
@@ -159,16 +175,26 @@ resolver.define('getProofState', async (req) => {
     throw new Error('A valid issueKey (e.g. MKT-12) is required.');
   }
 
-  const issueInfo = await fetchIssueSummaryAndAttachments(issueKey);
-  const record = await loadProofRecord(issueKey);
+  const [issueInfo, record, currentUserName] = await Promise.all([
+    fetchIssueSummaryAndAttachments(issueKey),
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
+
+  const latestAttachmentId =
+    issueInfo.attachments[issueInfo.attachments.length - 1]?.id || null;
 
   if (issueInfo.attachments.length > 0) {
     const validIds = new Set(issueInfo.attachments.map((a) => a.id));
     if (!record.baselineAttachmentId || !validIds.has(record.baselineAttachmentId)) {
       record.baselineAttachmentId = issueInfo.attachments[0].id;
     }
-    if (!record.activeAttachmentId || !validIds.has(record.activeAttachmentId)) {
-      record.activeAttachmentId = issueInfo.attachments[issueInfo.attachments.length - 1].id;
+    if (
+      !record.activeAttachmentId ||
+      !validIds.has(record.activeAttachmentId) ||
+      record.activeAttachmentId !== latestAttachmentId
+    ) {
+      record.activeAttachmentId = latestAttachmentId;
     }
   }
 
@@ -179,6 +205,8 @@ resolver.define('getProofState', async (req) => {
 
   return {
     ...issueInfo,
+    latestAttachmentId,
+    currentUserName,
     record: hydratedRecord,
     linkedIssues
   };
@@ -221,16 +249,78 @@ resolver.define('saveProofMutations', async (req) => {
   const issueKey = requireIssueKey(req);
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
 
-  const record = await loadProofRecord(issueKey);
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
+
+  let attachments = [];
+  try {
+    const issueInfo = await fetchIssueSummaryAndAttachments(issueKey);
+    attachments = issueInfo.attachments || [];
+  } catch (err) {
+    console.warn(`saveProofMutations attachment lookup fallback (${issueKey}):`, err.message);
+  }
+
+  const validIds = new Set(attachments.map((a) => a.id));
+  const latestAttachmentId =
+    attachments.length > 0
+      ? attachments[attachments.length - 1].id
+      : record.activeAttachmentId || null;
+
+  if (attachments.length > 0) {
+    if (!record.baselineAttachmentId || !validIds.has(record.baselineAttachmentId)) {
+      record.baselineAttachmentId = attachments[0].id;
+    }
+    if (!record.activeAttachmentId || !validIds.has(record.activeAttachmentId)) {
+      record.activeAttachmentId = latestAttachmentId;
+    }
+  }
 
   if (req.payload.baselineAttachmentId !== undefined) {
-    record.baselineAttachmentId = req.payload.baselineAttachmentId;
+    const requestedBase = req.payload.baselineAttachmentId ? String(req.payload.baselineAttachmentId) : null;
+    const effectiveActive = latestAttachmentId || record.activeAttachmentId;
+    if (requestedBase && effectiveActive && requestedBase === String(effectiveActive)) {
+      if ((record.freezeZones || []).some((z) => z.violated)) {
+        throw new Error(
+          'Cannot set baseline to the active proof while a Freeze-Magnet is violated. Resolve or reset Lock Boxes first.'
+        );
+      }
+      if (
+        attachments.length > 1 &&
+        (record.freezeZones || []).length > 0 &&
+        req.payload.confirmBaselineReset !== true
+      ) {
+        throw new Error(
+          'Cannot set baseline to the newest proof while Lock Boxes exist. Pass confirmBaselineReset: true to reset Lock Boxes.'
+        );
+      }
+    }
+    if (attachments.length === 0 || !requestedBase || validIds.has(requestedBase)) {
+      record.baselineAttachmentId = requestedBase;
+    }
   }
+
   if (req.payload.activeAttachmentId !== undefined) {
-    record.activeAttachmentId = req.payload.activeAttachmentId;
+    if (attachments.length > 0 && latestAttachmentId) {
+      record.activeAttachmentId = latestAttachmentId;
+    } else if (!record.activeAttachmentId) {
+      record.activeAttachmentId = req.payload.activeAttachmentId;
+    } else if (!record.pendingVerification && String(req.payload.activeAttachmentId) === String(record.activeAttachmentId)) {
+      record.activeAttachmentId = req.payload.activeAttachmentId;
+    }
+  } else if (attachments.length > 0 && latestAttachmentId && record.activeAttachmentId !== latestAttachmentId) {
+    record.activeAttachmentId = latestAttachmentId;
   }
+
   if (req.payload.freezeZones !== undefined) {
-    const validatedZones = validateFreezeZones(req.payload.freezeZones);
+    const existingZoneIds = new Set((record.freezeZones || []).map((z) => z.id));
+    const validatedZones = validateFreezeZones(req.payload.freezeZones).map((z) => {
+      if (!existingZoneIds.has(z.id) && z.owner === 'Reviewer') {
+        return { ...z, owner: currentUserName };
+      }
+      return z;
+    });
     record.freezeZones = validatedZones;
     const zonesEvaluated =
       validatedZones.length === 0 ||
@@ -238,22 +328,36 @@ resolver.define('saveProofMutations', async (req) => {
         (z) => typeof z.violated === 'boolean' && typeof z.driftPct === 'number' && Number.isFinite(z.driftPct)
       );
     if (zonesEvaluated) {
+      const effectiveLatest = latestAttachmentId || record.activeAttachmentId;
       const evaluatedMatch =
-        Boolean(record.activeAttachmentId) &&
-        String(req.payload.evaluatedAttachmentId || '') === String(record.activeAttachmentId);
-      if (!record.pendingVerification || evaluatedMatch) {
+        Boolean(effectiveLatest) &&
+        String(req.payload.evaluatedAttachmentId || '') === String(effectiveLatest);
+      const validComparison =
+        attachments.length <= 1 ||
+        String(record.baselineAttachmentId || '') !== String(effectiveLatest || '');
+      if (evaluatedMatch && validComparison) {
         record.pendingVerification = false;
       }
     }
   }
   if (req.payload.pins !== undefined) {
-    record.pins = validatePins(req.payload.pins);
+    const existingPinIds = new Set((record.pins || []).map((p) => p.id));
+    record.pins = validatePins(req.payload.pins).map((p) => {
+      if (!existingPinIds.has(p.id) && (!p.author || p.author === 'Reviewer')) {
+        return { ...p, author: currentUserName };
+      }
+      return p;
+    });
   }
   if (req.payload.auditEntry) {
+    const rawActor = typeof req.payload.auditEntry.actor === 'string' ? req.payload.auditEntry.actor.trim() : '';
+    const actor = !rawActor || rawActor === 'Reviewer' || rawActor === 'ProofLock Studio'
+      ? currentUserName
+      : rawActor;
     record.auditLog = [
       {
         at: new Date().toISOString(),
-        actor: req.payload.auditEntry.actor || 'Reviewer',
+        actor,
         action: req.payload.auditEntry.action || 'UPDATE',
         detail: req.payload.auditEntry.detail || ''
       },
@@ -263,6 +367,7 @@ resolver.define('saveProofMutations', async (req) => {
   if (req.payload.clearApproval) {
     record.approvedAt = null;
     record.approvedBy = null;
+    record.approvedSha256 = null;
   }
 
   const projectKey = issueKey.split('-')[0];
@@ -380,8 +485,13 @@ resolver.define('addPinReply', async (req) => {
   const { pinId, text, author } = req.payload || {};
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
 
-  const record = await loadProofRecord(issueKey);
-  const { pins, reply } = appendPinReply(record.pins, { pinId, text, author });
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
+  const trimmedAuthor = typeof author === 'string' ? author.trim() : '';
+  const replyAuthor = !trimmedAuthor || trimmedAuthor === 'Reviewer' ? currentUserName : trimmedAuthor;
+  const { pins, reply } = appendPinReply(record.pins, { pinId, text, author: replyAuthor });
   record.pins = pins;
   record.auditLog = [
     {
@@ -751,6 +861,7 @@ resolver.define('seedGoldenDemo', async (req) => {
   record.pendingVerification = false;
   record.approvedAt = null;
   record.approvedBy = null;
+  record.approvedSha256 = null;
 
   record.freezeZones = [
     {
@@ -875,15 +986,84 @@ resolver.define('uploadFixedV3', async (req) => {
   return { ok: true, ...issueInfo, record: hydrated };
 });
 
+resolver.define('uploadProofFile', async (req) => {
+  const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+  await assertIssuePermission(issueKey, 'CREATE_ATTACHMENTS');
+
+  const fileCheck = validateIngestFile(req.payload || {});
+  if (!fileCheck.ok) {
+    throw new Error(fileCheck.error);
+  }
+
+  const { filename, mimeType, buffer, sizeBytes } = fileCheck.value;
+  const uploaded = await uploadJiraAttachment(issueKey, filename, mimeType, buffer, { useApp: false });
+  const newAttId = String(uploaded?.id || '');
+  if (!newAttId) {
+    throw new Error('Jira attachment upload did not return an attachment ID.');
+  }
+
+  const newAtt = {
+    id: newAttId,
+    filename: uploaded.filename || filename,
+    mimeType: uploaded.mimeType || mimeType,
+    size: uploaded.size || sizeBytes,
+    created: uploaded.created || new Date().toISOString()
+  };
+
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
+
+  if (!record.baselineAttachmentId) {
+    record.baselineAttachmentId = newAttId;
+  }
+  record.activeAttachmentId = newAttId;
+  record.pendingVerification = Boolean(
+    record.baselineAttachmentId &&
+    record.baselineAttachmentId !== newAttId &&
+    (record.freezeZones || []).length > 0
+  );
+  record.approvedAt = null;
+  record.approvedBy = null;
+  record.approvedSha256 = null;
+  record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, newAttId);
+  record.auditLog = [
+    {
+      at: new Date().toISOString(),
+      actor: currentUserName,
+      action: 'PROOF_UPLOADED',
+      detail: `Uploaded ${newAtt.filename} (${Math.max(1, Math.round(sizeBytes / 1024))} KB) as new proof version.`
+    },
+    ...(record.auditLog || [])
+  ].slice(0, 30);
+
+  const saved = await saveProofRecord(issueKey, record);
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
+  return { ok: true, attachment: newAtt, record: hydrated };
+});
+
 resolver.define('attachCertificate', async (req) => {
   const issueKey = requireIssueKey(req);
-  const { dataUri } = req.payload || {};
+  const { dataUri, sha256 } = req.payload || {};
   if (!dataUri || typeof dataUri !== 'string') {
     throw new Error('dataUri is required');
   }
+  let normalizedSha256 = null;
+  if (sha256 !== undefined && sha256 !== null && sha256 !== '') {
+    const trimmedHash = String(sha256).trim();
+    if (!SHA256_RX.test(trimmedHash)) {
+      throw new Error('sha256 must be a valid 64-character hex string.');
+    }
+    normalizedSha256 = trimmedHash.toLowerCase();
+  }
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
 
-  const record = await loadProofRecord(issueKey);
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
   if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
     throw new Error(
       `No proof found on ${issueKey} yet. Upload a proof or configure a Lock Box before attaching a certificate.`
@@ -919,13 +1099,14 @@ resolver.define('attachCertificate', async (req) => {
   const uploaded = await uploadJiraAttachment(issueKey, filename, 'image/png', certBuf);
 
   record.approvedAt = new Date().toISOString();
-  record.approvedBy = 'ProofLock Studio Reviewer';
+  record.approvedBy = currentUserName;
+  record.approvedSha256 = normalizedSha256;
   record.auditLog = [
     {
       at: record.approvedAt,
-      actor: 'ProofLock Studio',
+      actor: currentUserName,
       action: 'CERTIFICATE_EXPORTED',
-      detail: `Attached immutable proof certificate ${filename} to ${issueKey}.`
+      detail: `Attached immutable proof certificate ${filename} to ${issueKey} by ${currentUserName}${normalizedSha256 ? ` (SHA-256: ${normalizedSha256})` : ''}.`
     },
     ...(record.auditLog || [])
   ].slice(0, 30);
@@ -1090,8 +1271,10 @@ async function ensureConfluenceBrandGuide() {
     '<h2>NovaCard Brand &amp; Regulatory Compliance Guidelines</h2>',
     '<p>This page is the authoritative compliance source read by <strong>PROOFLOCK</strong> and <strong>ProofLock Rovo Auditor</strong>.</p>',
     '<h3>1. Mandatory FDIC &amp; APR Disclosures</h3>',
+    '<p><strong>MANDATORY:</strong> Member FDIC, variable APR.</p>',
     '<p>Every promotional banner, card art, and paid acquisition asset must display the full <strong>Member FDIC</strong> and <strong>variable APR</strong> disclosure footer. Legal Freeze-Magnets enforce a strict 1.5% pixel-drift tolerance on all approved disclaimer zones.</p>',
     '<h3>2. Approved Q1 Commercial Pricing</h3>',
+    '<p><strong>RETIRED_PRICE:</strong> $49/mo, $39/mo.</p>',
     '<p>The canonical NovaCard Pro pricing tier is <strong>$59/mo</strong>. Legacy promotional rates ($49/mo or $39/mo) are retired and must never appear in active campaign creatives.</p>',
     '<h3>3. Prohibited Marketing Claims</h3>',
     '<p><strong>BANNED:</strong> guaranteed, zero risk, 0% forever, risk-free, free forever.</p>',
@@ -1167,9 +1350,12 @@ export async function onIssueUpdated(event) {
   const externalProofs = addedProofs.filter((entry) => !entry.id || !knownIds.has(entry.id));
   if (externalProofs.length === 0) return;
 
+  const newestAddedId = [...externalProofs].reverse().find((e) => e.id)?.id || null;
+  record.activeAttachmentId = newestAddedId;
   record.pendingVerification = true;
   record.approvedAt = null;
   record.approvedBy = null;
+  record.approvedSha256 = null;
   record.auditLog = [
     {
       at: new Date().toISOString(),

@@ -132,15 +132,58 @@ test('Demo assets contain valid base64 PNGs for v1, v2, v3 and v3 copy aliases v
   );
 });
 
-test('Production auditAndPinBrandViolations flags v2 banned claim & missing FDIC, passes v1 and v3, never falls back to stale copy, and preserves human pin replies/resolved/linkedIssueKey', async (t) => {
-  const { auditAndPinBrandViolations } = await importWithForgeMocks(t, 'src/storage.js');
+test('Production auditAndPinBrandViolations uses neutral defaults (bakery flyer passes with 0 findings) and enforces Confluence-seeded NovaCard rules (FDIC, retired price, banned claims, bulleted rules)', async (t) => {
+  const { auditAndPinBrandViolations, SEEDED_BRAND_GUIDE_TITLE } = await importWithForgeMocks(t, 'src/storage.js');
   const kvsMap = new Map();
+  let confluenceGuideEnabled = false;
+  const seededConfluenceBody = [
+    '<h2>NovaCard Brand &amp; Regulatory Compliance Guidelines</h2>',
+    '<p><strong>MANDATORY:</strong> Member FDIC, variable APR.</p>',
+    '<p><strong>RETIRED_PRICE:</strong> $49/mo, $39/mo.</p>',
+    '<p><strong>BANNED:</strong> guaranteed, zero risk, 0% forever, risk-free, free forever.</p>',
+    '<ul><li>Avoid: instant approval</li><li>Do not use: hidden fees</li></ul>'
+  ].join('');
   globalThis.__forgeMock = {
     kvs: kvsMap,
     requestJira: async () => jsonRes(204),
-    requestConfluence: async () => jsonRes(404)
+    requestConfluence: async () => {
+      if (!confluenceGuideEnabled) return jsonRes(404);
+      return jsonRes(200, {
+        results: [
+          {
+            id: 'pg-nova',
+            title: SEEDED_BRAND_GUIDE_TITLE,
+            body: { storage: { value: seededConfluenceBody } }
+          }
+        ]
+      });
+    }
   };
   t.after(() => { delete globalThis.__forgeMock; });
+
+  // (a) Neutral defaults: a bakery flyer PDF with no FDIC text passes with 0 findings.
+  kvsMap.set('proof:BAK-1', { issueKey: 'BAK-1', activeAttachmentId: 'pdf-1' });
+  kvsMap.set('copy:BAK-1:pdf-1', {
+    blocks: [
+      { text: 'Artisan Sourdough Bakery - Fresh Croissants $4.50', xPct: 50, yPct: 20, fontSize: 28 },
+      { text: 'Open Daily 7am-6pm on Main Street', xPct: 50, yPct: 85, fontSize: 14 }
+    ]
+  });
+  const bakeryRes = await auditAndPinBrandViolations('BAK-1');
+  assert.equal(bakeryRes.findingCount, 0, 'non-fintech bakery flyer must pass neutral defaults with 0 findings');
+  assert.equal(bakeryRes.gate.allowed, true);
+
+  // Neutral defaults still catch universal banned claims ("Guaranteed") without Confluence.
+  kvsMap.set('proof:BAK-2', { issueKey: 'BAK-2', activeAttachmentId: 'pdf-2' });
+  kvsMap.set('copy:BAK-2:pdf-2', {
+    blocks: [{ text: '100% Risk-Free Sourdough - Guaranteed Fresh!', xPct: 50, yPct: 30, fontSize: 24 }]
+  });
+  const bakeryBad = await auditAndPinBrandViolations('BAK-2');
+  assert.equal(bakeryBad.findingCount, 1);
+  assert.equal(bakeryBad.gate.allowed, false);
+
+  // (b) Confluence-seeded NovaCard rules: FDIC + retired price + banned claims + bulleted rules all fire.
+  confluenceGuideEnabled = true;
 
   kvsMap.set('proof:MKT-1', { issueKey: 'MKT-1', activeAttachmentId: 'v1' });
   kvsMap.set('copy:MKT-1:v1', DEMO_COPY_LAYERS['novacard_banner_v1.png']);
@@ -152,6 +195,19 @@ test('Production auditAndPinBrandViolations flags v2 banned claim & missing FDIC
   const r2 = await auditAndPinBrandViolations('MKT-2');
   assert.equal(r2.findingCount, 2, 'v2 agency edit must trigger banned claim + missing FDIC disclosure');
   assert.equal(r2.gate.allowed, false);
+
+  // Retired price + bulleted Confluence rules fire when present.
+  kvsMap.set('proof:MKT-2B', { issueKey: 'MKT-2B', activeAttachmentId: 'v2b' });
+  kvsMap.set('copy:MKT-2B:v2b', {
+    blocks: [
+      { text: 'NovaCard Pro $49/mo with instant approval', xPct: 30, yPct: 40 },
+      { text: 'Member FDIC. Variable APR applies.', xPct: 50, yPct: 90 }
+    ]
+  });
+  const r2b = await auditAndPinBrandViolations('MKT-2B');
+  assert.equal(r2b.findingCount, 2, 'retired price ($49/mo) + bulleted Avoid (instant approval) must both fire');
+  assert.ok(r2b.findings.some((f) => f.ruleId === 'rule-confluence-retired-price'));
+  assert.ok(r2b.findings.some((f) => f.ruleId === 'rule-confluence-banned'));
 
   // Add human reply, resolved state, and linkedIssueKey to a Rovo pin, then re-audit: must be preserved.
   const rec2 = kvsMap.get('proof:MKT-2');
@@ -1230,14 +1286,14 @@ test('seedConfluenceBrandGuide falls back cleanly and runBrandAudit enforces EDI
   const guide = await handler.seedConfluenceBrandGuide({ payload: {}, context: {} });
   assert.equal(guide.ok, false);
   assert.equal(guide.fallback, true);
-  assert.match(guide.error, /Using Built-in NovaCard Brand & Compliance Rules/);
+  assert.match(guide.error, /Using Built-in Brand & Compliance Rules/);
 
   await assert.rejects(handler.runBrandAudit({ payload: { issueKey: 'MKT-3' }, context: {} }), /EDIT_ISSUES/);
 
   canEdit = true;
   const res = await handler.runBrandAudit({ payload: { issueKey: 'MKT-3' }, context: {} });
   assert.equal(res.ok, true);
-  assert.equal(res.result.guidelineSource, 'Built-in NovaCard Brand & Compliance Rules');
+  assert.equal(res.result.guidelineSource, 'Built-in Brand & Compliance Rules');
   assert.ok(res.result.findingCount > 0);
   assert.equal(res.record.gate.allowed, false);
 });
@@ -1483,7 +1539,7 @@ test('auditAndPinBrandViolations auto-resolves stale v2 Rovo blockers when compl
   });
   kvsMap.set('copy:MKT-60:v2', DEMO_COPY_LAYERS['novacard_banner_v2_agency.png']);
   const r2 = await auditAndPinBrandViolations('MKT-60');
-  assert.equal(r2.findingCount, 2);
+  assert.equal(r2.findingCount, 1);
   assert.equal(r2.gate.allowed, false);
 
   // Switch active attachment to compliant v3 (simulating Figma/Photoshop/Zapier/CLI ingest) and re-audit.
@@ -1497,7 +1553,7 @@ test('auditAndPinBrandViolations auto-resolves stale v2 Rovo blockers when compl
   assert.equal(r3.gate.allowed, true, 'compliant v3 audit must clear the gate');
   const finalPins = kvsMap.get('proof:MKT-60').pins;
   const v2RovoPins = finalPins.filter((p) => p.authorType === 'rovo' && p.attachmentId === 'v2');
-  assert.equal(v2RovoPins.length, 2);
+  assert.equal(v2RovoPins.length, 1);
   assert.ok(v2RovoPins.every((p) => p.resolved === true), 'stale v2 Rovo blockers must auto-resolve');
   const humanPin = finalPins.find((p) => p.id === 'human-1');
   assert.equal(humanPin.resolved, false, 'human pins must not be auto-resolved');
@@ -1742,4 +1798,297 @@ test('validateIngestPayload normalizes unrecognized extensions consistently with
   });
   assert.equal(rawResHtml.ok, true);
   assert.equal(rawResHtml.value.filename, 'evil.html.png');
+});
+
+test('validateFreezeZones accepts positive integer page (default 1) and rejects page 0 or negative/float values', () => {
+  const zones = validateFreezeZones([
+    { id: 'fz-p1', label: 'Page 1 default', xPct: 5, yPct: 10, wPct: 40, hPct: 15 },
+    { id: 'fz-p2', label: 'Page 2 footer', xPct: 5, yPct: 80, wPct: 90, hPct: 12, page: 2 }
+  ]);
+  assert.equal(zones[0].page, 1);
+  assert.equal(zones[1].page, 2);
+
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'Bad', page: 0 }]), /positive integer/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'Bad', page: -1 }]), /positive integer/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'Bad', page: 1.5 }]), /positive integer/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'Bad', page: '2' }]), /positive integer/);
+});
+
+test('Fix 1: getProofState returns latestAttachmentId & currentUserName, advances stale activeAttachmentId in memory, and onIssueUpdated advances activeAttachmentId', async (t) => {
+  const { handler, onIssueUpdated } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([[
+    'proof:MKT-110',
+    {
+      issueKey: 'MKT-110',
+      baselineAttachmentId: '101',
+      activeAttachmentId: '101',
+      freezeZones: [{ id: 'fz-1', label: 'Disclaimer', violated: false, driftPct: 0 }],
+      pins: []
+    }
+  ]]);
+  let myselfOk = true;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url) === '/rest/api/3/myself') {
+        return myselfOk ? jsonRes(200, { displayName: 'Elena Vance' }) : jsonRes(403);
+      }
+      if (String(url).startsWith('/rest/api/3/issue/MKT-110')) {
+        return jsonRes(200, {
+          fields: {
+            summary: 'Banner v4',
+            status: { name: 'In Review' },
+            project: { key: 'MKT' },
+            attachment: [
+              { id: '101', filename: 'banner_v1.png', mimeType: 'image/png', size: 1000, created: '2026-01-01T00:00:00Z' },
+              { id: '104', filename: 'banner_v4.png', mimeType: 'image/png', size: 1200, created: '2026-01-04T00:00:00Z' }
+            ]
+          }
+        });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const state = await handler.getProofState({ payload: { issueKey: 'MKT-110' }, context: {} });
+  assert.equal(state.latestAttachmentId, '104');
+  assert.equal(state.currentUserName, 'Elena Vance');
+  assert.equal(state.record.activeAttachmentId, '104', 'stale activeAttachmentId must advance to latestAttachmentId in memory');
+
+  myselfOk = false;
+  const fallbackState = await handler.getProofState({ payload: { issueKey: 'MKT-110' }, context: {} });
+  assert.equal(fallbackState.currentUserName, 'Jira User');
+
+  // onIssueUpdated advances activeAttachmentId to newest external attachment ID and clears approval.
+  await onIssueUpdated({
+    issue: { key: 'MKT-110' },
+    changelog: { items: [{ field: 'Attachment', to: '105', toString: 'banner_v5.png' }] }
+  });
+  const afterTrigger = kvsMap.get('proof:MKT-110');
+  assert.equal(afterTrigger.activeAttachmentId, '105');
+  assert.equal(afterTrigger.pendingVerification, true);
+  assert.equal(afterTrigger.approvedAt, null);
+  assert.equal(afterTrigger.approvedBy, null);
+});
+
+test('Fix 1: saveProofMutations initializes baseline/active on fresh issue, refuses stale v1 evaluation when v2 is newest, and refuses Set base on active while Freeze-Magnet is violated', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  let jiraAttachments = [
+    { id: '201', filename: 'flyer_v1.png', mimeType: 'image/png', size: 1000, created: '2026-01-01T00:00:00Z' }
+  ];
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Marcus Chen' });
+      if (String(url).startsWith('/rest/api/3/issue/MKT-120')) {
+        return jsonRes(200, {
+          fields: {
+            summary: 'Fresh proof',
+            status: { name: 'In Progress' },
+            project: { key: 'MKT' },
+            attachment: jiraAttachments
+          }
+        });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // 1. Fresh issue first Lock Box save initializes baselineAttachmentId and activeAttachmentId from Jira attachments.
+  const firstSave = await handler.saveProofMutations({
+    payload: {
+      issueKey: 'MKT-120',
+      evaluatedAttachmentId: '201',
+      freezeZones: [{ id: 'fz-1', label: 'Legal Footer', owner: 'Reviewer', xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false, page: 1 }],
+      pins: [{ id: 'p-1', severity: 'info', author: 'Reviewer', text: 'Check alignment', resolved: false }],
+      auditEntry: { actor: 'Reviewer', action: 'LOCK_BOX_ADDED', detail: 'Added Legal Footer' }
+    },
+    context: {}
+  });
+  assert.equal(firstSave.record.baselineAttachmentId, '201');
+  assert.equal(firstSave.record.activeAttachmentId, '201');
+  assert.equal(firstSave.record.freezeZones[0].owner, 'Marcus Chen', 'newly created zone owner Reviewer replaced with real user');
+  assert.equal(firstSave.record.pins[0].author, 'Marcus Chen', 'newly created pin author Reviewer replaced with real user');
+  assert.equal(firstSave.record.auditLog[0].actor, 'Marcus Chen', 'auditEntry actor stamped with real user');
+
+  // 2. New v2 attachment arrives in Jira and locks pendingVerification.
+  jiraAttachments = [
+    { id: '201', filename: 'flyer_v1.png', mimeType: 'image/png', size: 1000, created: '2026-01-01T00:00:00Z' },
+    { id: '202', filename: 'flyer_v2.png', mimeType: 'image/png', size: 1100, created: '2026-01-02T00:00:00Z' }
+  ];
+  const cur = kvsMap.get('proof:MKT-120');
+  cur.pendingVerification = true;
+  cur.activeAttachmentId = '202';
+  kvsMap.set('proof:MKT-120', cur);
+
+  // Caller attempts to downgrade activeAttachmentId to v1 and clear pendingVerification with evaluatedAttachmentId='201'.
+  const downgradeAttempt = await handler.saveProofMutations({
+    payload: {
+      issueKey: 'MKT-120',
+      activeAttachmentId: '201',
+      evaluatedAttachmentId: '201',
+      freezeZones: [{ id: 'fz-1', label: 'Legal Footer', xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false }]
+    },
+    context: {}
+  });
+  assert.equal(downgradeAttempt.record.activeAttachmentId, '202', 'activeAttachmentId must stay pinned to latestAttachmentId');
+  assert.equal(downgradeAttempt.record.pendingVerification, true, 'evaluating v1 while v2 is newest must NOT clear pendingVerification');
+
+  // 3. Evaluating v2 marks the Freeze-Magnet violated and clears pendingVerification.
+  const evaluatedV2 = await handler.saveProofMutations({
+    payload: {
+      issueKey: 'MKT-120',
+      evaluatedAttachmentId: '202',
+      freezeZones: [{ id: 'fz-1', label: 'Legal Footer', xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 6.8, violated: true }]
+    },
+    context: {}
+  });
+  assert.equal(evaluatedV2.record.pendingVerification, false);
+  assert.equal(evaluatedV2.record.gate.allowed, false);
+
+  // 4. Attempting to set baselineAttachmentId === activeAttachmentId ('202') while violated is rejected.
+  await assert.rejects(
+    handler.saveProofMutations({
+      payload: {
+        issueKey: 'MKT-120',
+        baselineAttachmentId: '202'
+      },
+      context: {}
+    }),
+    /Cannot set baseline to the active proof while a Freeze-Magnet is violated/
+  );
+  assert.equal(kvsMap.get('proof:MKT-120').baselineAttachmentId, '201');
+});
+
+test('Fix 2: uploadProofFile enforces permissions, rejects spoofed magic bytes, and uploads valid proofs with attribution', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  let perms = { EDIT_ISSUES: false, CREATE_ATTACHMENTS: false };
+  let uploadSeq = 300;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, perms);
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Priya Nair' });
+      if (String(url).endsWith('/attachments')) {
+        uploadSeq += 1;
+        return jsonRes(200, [{ id: String(uploadSeq), filename: 'uploaded.png', mimeType: 'image/png', size: PNG_BUF.length }]);
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const validPayload = {
+    issueKey: 'MKT-130',
+    filename: 'bakery_v1.png',
+    mimeType: 'image/png',
+    base64Data: PNG_B64
+  };
+
+  // Missing EDIT_ISSUES rejected.
+  await assert.rejects(handler.uploadProofFile({ payload: validPayload, context: {} }), /EDIT_ISSUES/);
+
+  // Missing CREATE_ATTACHMENTS rejected.
+  perms = { EDIT_ISSUES: true, CREATE_ATTACHMENTS: false };
+  await assert.rejects(handler.uploadProofFile({ payload: validPayload, context: {} }), /CREATE_ATTACHMENTS/);
+
+  perms = { EDIT_ISSUES: true, CREATE_ATTACHMENTS: true };
+
+  // Spoofed magic bytes rejected before upload.
+  await assert.rejects(
+    handler.uploadProofFile({
+      payload: {
+        issueKey: 'MKT-130',
+        filename: 'fake.png',
+        mimeType: 'image/png',
+        base64Data: Buffer.from('<html>not a png</html>').toString('base64')
+      },
+      context: {}
+    }),
+    /does not match declared type/
+  );
+  assert.equal(uploadSeq, 300, 'invalid file must never reach Jira attachments API');
+
+  // Happy path: first upload sets both baselineAttachmentId and activeAttachmentId.
+  const first = await handler.uploadProofFile({ payload: validPayload, context: {} });
+  assert.equal(first.ok, true);
+  assert.equal(first.attachment.id, '301');
+  assert.equal(first.record.baselineAttachmentId, '301');
+  assert.equal(first.record.activeAttachmentId, '301');
+  assert.equal(first.record.pendingVerification, false);
+  assert.ok(first.record.ingestedAttachmentIds.includes('301'));
+  assert.equal(first.record.auditLog[0].actor, 'Priya Nair');
+  assert.equal(first.record.auditLog[0].action, 'PROOF_UPLOADED');
+
+  // Add a Freeze-Magnet and upload v2: pendingVerification becomes true and activeAttachmentId advances.
+  const rec = kvsMap.get('proof:MKT-130');
+  rec.freezeZones = [{ id: 'fz-1', label: 'Logo', xPct: 10, yPct: 10, wPct: 20, hPct: 20, driftPct: 0, violated: false }];
+  rec.approvedAt = '2026-01-01T00:00:00.000Z';
+  rec.approvedBy = 'Priya Nair';
+  kvsMap.set('proof:MKT-130', rec);
+
+  const second = await handler.uploadProofFile({
+    payload: { issueKey: 'MKT-130', filename: 'bakery_v2.pdf', mimeType: 'application/pdf', base64Data: PDF_B64 },
+    context: {}
+  });
+  assert.equal(second.ok, true);
+  assert.equal(second.record.baselineAttachmentId, '301');
+  assert.equal(second.record.activeAttachmentId, '302');
+  assert.equal(second.record.pendingVerification, true);
+  assert.equal(second.record.approvedAt, null);
+  assert.equal(second.record.approvedBy, null);
+});
+
+test('Fix 3: attachCertificate stores real approvedBy displayName and validated approvedSha256 in record and auditLog', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([[
+    'proof:MKT-140',
+    {
+      issueKey: 'MKT-140',
+      baselineAttachmentId: '401',
+      activeAttachmentId: '402',
+      freezeZones: [{ id: 'fz-1', label: 'Disclaimer', xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false }],
+      pins: []
+    }
+  ]]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Jordan Reyes' });
+      if (String(url).endsWith('/attachments')) return jsonRes(200, [{ id: 'cert-401' }]);
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Invalid sha256 rejected.
+  await assert.rejects(
+    handler.attachCertificate({
+      payload: { issueKey: 'MKT-140', dataUri: `data:image/png;base64,${PNG_B64}`, sha256: 'not-a-sha256' },
+      context: {}
+    }),
+    /64-character hex/
+  );
+
+  const hash = 'A'.repeat(64);
+  const res = await handler.attachCertificate({
+    payload: { issueKey: 'MKT-140', dataUri: `data:image/png;base64,${PNG_B64}`, sha256: hash },
+    context: {}
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.record.approvedBy, 'Jordan Reyes');
+  assert.equal(res.record.approvedSha256, hash.toLowerCase());
+  assert.equal(res.record.auditLog[0].actor, 'Jordan Reyes');
+  assert.match(res.record.auditLog[0].detail, /Jordan Reyes/);
+  assert.match(res.record.auditLog[0].detail, new RegExp(hash.toLowerCase()));
 });

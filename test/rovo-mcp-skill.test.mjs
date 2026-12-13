@@ -282,7 +282,7 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
 
   const auditBlocked = await rovo.auditBrandGuidelines({ issueKey: 'MKT-10' });
   assert.equal(auditBlocked.ok, true);
-  assert.equal(auditBlocked.findingCount, 2);
+  assert.equal(auditBlocked.findingCount, 1);
   assert.equal(auditBlocked.gate.allowed, false);
 
   const approveBlocked = await rovo.approveProofCertificate({ issueKey: 'MKT-10' });

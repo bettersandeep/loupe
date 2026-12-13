@@ -184,10 +184,18 @@ export function validateFreezeZones(zones) {
     if (z.violated !== undefined && typeof z.violated !== 'boolean') {
       throw new Error(`freezeZone ${z.id} violated must be a boolean`);
     }
+    let page = 1;
+    if (z.page !== undefined) {
+      if (typeof z.page !== 'number' || !Number.isInteger(z.page) || z.page < 1) {
+        throw new Error(`freezeZone ${z.id} page must be a positive integer`);
+      }
+      page = z.page;
+    }
     return {
       ...z,
       id: z.id.trim().slice(0, 120),
-      label: z.label.trim().slice(0, 160)
+      label: z.label.trim().slice(0, 160),
+      page
     };
   });
 }

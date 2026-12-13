@@ -34,33 +34,17 @@ export async function setIngestToken(issueKey, token) {
   await kvs.delete(key).catch(() => {});
 }
 
-export const BUILT_IN_RULES_SOURCE = 'Built-in NovaCard Brand & Compliance Rules';
+export const BUILT_IN_RULES_SOURCE = 'Built-in Brand & Compliance Rules';
 export const SEEDED_BRAND_GUIDE_TITLE = 'NovaCard Brand & Regulatory Compliance Guidelines';
 
 export const DEFAULT_BRAND_RULES = [
   {
     id: 'rule-no-guaranteed',
     name: 'No Unsubstantiated Guarantees',
-    pattern: 'guaranteed|100%\\s+risk[- ]?free|zero\\s+risk|forever\\s+free|0%\\s+forever',
+    pattern: 'guaranteed|100%\\s+risk[- ]?free|risk[- ]?free|zero\\s+risk|forever\\s+free|free\\s+forever|0%\\s+forever',
     severity: 'blocker',
-    source: 'Brand & Regulatory Compliance Guide §2.1',
-    suggestion: 'Replace with factual introductory terms, e.g. "0% Introductory APR for 12 Months".'
-  },
-  {
-    id: 'rule-apr-disclosure',
-    name: 'Mandatory APR & FDIC Disclosure',
-    requirePattern: 'member\\s+fdic|variable\\s+apr',
-    severity: 'blocker',
-    source: 'Brand & Regulatory Compliance Guide §4.3',
-    suggestion: 'Include mandatory Member FDIC and variable APR disclosure in the footer.'
-  },
-  {
-    id: 'rule-canonical-price',
-    name: 'Approved Q1 Pro Tier Price ($59/mo)',
-    pattern: '\\$49\\s*/\\s*mo|\\$39\\s*/\\s*mo',
-    severity: 'blocker',
-    source: 'Q1 Commercial Pricing Spec §1.2',
-    suggestion: 'Update price badge to approved Q1 rate "$59/mo".'
+    source: 'Universal Advertising Compliance §2.1',
+    suggestion: 'Replace absolute claims with factual, verifiable terms.'
   }
 ];
 
@@ -179,6 +163,7 @@ export function defaultProofRecord(issueKey) {
     auditLog: [],
     approvedAt: null,
     approvedBy: null,
+    approvedSha256: null,
     pendingVerification: false,
     gate: {
       allowed: true,
@@ -308,33 +293,78 @@ export async function fetchConfluenceBrandGuidelines() {
     }
     const primary = pages[0];
     const html = primary.body?.storage?.value || '';
-    const withLineBreaks = html.replace(/<\/?(?:p|li|div|h[1-6]|tr|br)\b[^>]*>/gi, '\n');
+    const withLineBreaks = html
+      .replace(/<li\b[^>]*>/gi, '\n- ')
+      .replace(/<\/?(?:p|li|div|h[1-6]|tr|br)\b[^>]*>/gi, '\n');
     const plain = withLineBreaks
       .replace(/<[^>]+>/g, ' ')
       .replace(/[ \t]+/g, ' ')
       .replace(/\n+/g, '\n')
       .trim();
 
-    const dynamicRules = [...DEFAULT_BRAND_RULES];
-    const bannedTerms = [];
-    const seen = new Set();
-    for (const match of plain.matchAll(/BANNED\s*:\s*([^\n.;]+)/gi)) {
-      for (const term of match[1].split(',').map((s) => s.trim()).filter(Boolean)) {
-        const key = term.toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          bannedTerms.push(term);
+    const escapeTermPattern = (term) =>
+      term
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/\s*\/\s*/g, '\\s*/\\s*')
+        .replace(/\s+/g, '\\s+');
+
+    const collectTerms = (regex, target, seenSet) => {
+      for (const match of plain.matchAll(regex)) {
+        for (const raw of match[1].split(',')) {
+          const term = raw.trim().replace(/^["']+|["']+$/g, '').trim();
+          const key = term.toLowerCase();
+          if (term && !seenSet.has(key)) {
+            seenSet.add(key);
+            target.push(term);
+          }
         }
       }
-    }
-    if (bannedTerms.length > 0) {
+    };
+
+    const dynamicRules = [...DEFAULT_BRAND_RULES];
+    const defaultBannedRx = new RegExp(DEFAULT_BRAND_RULES[0].pattern, 'i');
+
+    const bannedTerms = [];
+    const seenBanned = new Set();
+    collectTerms(/BANNED\s*:\s*([^\n.;]+)/gi, bannedTerms, seenBanned);
+    collectTerms(/^\s*[-*•]\s*\b(?:ban|avoid|do\s+not\s+use)\b\s*:?\s+([^\n.;]+)/gim, bannedTerms, seenBanned);
+    const extraBannedTerms = bannedTerms.filter((t) => !defaultBannedRx.test(t));
+    if (extraBannedTerms.length > 0) {
       dynamicRules.push({
         id: 'rule-confluence-banned',
         name: `Confluence Banned Terms (${primary.title})`,
-        pattern: bannedTerms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
+        pattern: extraBannedTerms.map(escapeTermPattern).join('|'),
         severity: 'blocker',
         source: `Confluence: "${primary.title}"`,
         suggestion: `Remove banned phrase per Confluence page "${primary.title}".`
+      });
+    }
+
+    const mandatoryTerms = [];
+    const seenMandatory = new Set();
+    collectTerms(/MANDATORY\s*:\s*([^\n.;]+)/gi, mandatoryTerms, seenMandatory);
+    if (mandatoryTerms.length > 0) {
+      dynamicRules.push({
+        id: 'rule-confluence-mandatory',
+        name: `Mandatory Disclosures (${primary.title})`,
+        requirePattern: mandatoryTerms.map(escapeTermPattern).join('|'),
+        severity: 'blocker',
+        source: `Confluence: "${primary.title}"`,
+        suggestion: `Include mandatory disclosure (${mandatoryTerms.join(' / ')}) per Confluence page "${primary.title}".`
+      });
+    }
+
+    const retiredPrices = [];
+    const seenRetired = new Set();
+    collectTerms(/RETIRED_PRICE\s*:\s*([^\n.;]+)/gi, retiredPrices, seenRetired);
+    if (retiredPrices.length > 0) {
+      dynamicRules.push({
+        id: 'rule-confluence-retired-price',
+        name: `Retired Pricing (${primary.title})`,
+        pattern: retiredPrices.map(escapeTermPattern).join('|'),
+        severity: 'blocker',
+        source: `Confluence: "${primary.title}"`,
+        suggestion: `Remove retired pricing (${retiredPrices.join(', ')}) per Confluence page "${primary.title}".`
       });
     }
     return {
