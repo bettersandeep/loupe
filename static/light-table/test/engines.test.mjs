@@ -12,7 +12,7 @@ async function loadProductionEngines() {
   const bundle = await esbuild.build({
     stdin: {
       contents: `
-        export { groupTokensIntoBlocks, decodeDataUriToUint8Array } from './pdfEngine.ts';
+        export { groupTokensIntoBlocks, decodeDataUriToUint8Array, getPdfWorker } from './pdfEngine.ts';
         export {
           clampDiffDimensions,
           pixelRgbaDiff,
@@ -271,5 +271,156 @@ test('pixelDiff.renderCertificatePng clamps tag X and footer maxWidth on narrow 
     assert.equal(createdCanvas.height, 0);
   } finally {
     globalThis.document = prevDocument;
+  }
+});
+
+test('pixelDiff.renderCertificatePng clamps high-res proof dimensions to MAX_DIFF_DIMENSION', async () => {
+  const { renderCertificatePng, MAX_DIFF_DIMENSION } = await loadProductionEngines();
+
+  let maxAssignedWidth = 0;
+  let maxAssignedHeight = 0;
+  let drawImageArgs = null;
+  let createdCanvas = null;
+
+  const mockCtx = {
+    strokeStyle: '',
+    fillStyle: '',
+    lineWidth: 1,
+    font: '',
+    drawImage(_img, x, y, w, h) {
+      drawImageArgs = { x, y, w, h };
+    },
+    strokeRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+    measureText(text) {
+      return { width: text.length * 8 };
+    },
+    fillRect() {},
+    fillText() {}
+  };
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      let width = 0;
+      let height = 0;
+      createdCanvas = {
+        get width() {
+          return width;
+        },
+        set width(v) {
+          width = v;
+          if (v > maxAssignedWidth) maxAssignedWidth = v;
+        },
+        get height() {
+          return height;
+        },
+        set height(v) {
+          height = v;
+          if (v > maxAssignedHeight) maxAssignedHeight = v;
+        },
+        getContext() {
+          return mockCtx;
+        },
+        toDataURL() {
+          return 'data:image/png;base64,CLAMPED';
+        }
+      };
+      return createdCanvas;
+    }
+  };
+
+  try {
+    const hiResImg = { naturalWidth: 6000, naturalHeight: 3000 };
+    const uri = renderCertificatePng(hiResImg, 'MKT-99', 'print_4k.png', [], '2026-12-13T00:00:00.000Z');
+    assert.equal(uri, 'data:image/png;base64,CLAMPED');
+
+    // 6000x3000 must clamp to 2048x1024 + 74px certificate footer.
+    assert.equal(maxAssignedWidth, MAX_DIFF_DIMENSION);
+    assert.equal(maxAssignedHeight, MAX_DIFF_DIMENSION / 2 + 74);
+    assert.deepEqual(drawImageArgs, { x: 0, y: 0, w: MAX_DIFF_DIMENSION, h: MAX_DIFF_DIMENSION / 2 });
+
+    // Temp canvas must still be zeroed in finally.
+    assert.equal(createdCanvas.width, 0);
+    assert.equal(createdCanvas.height, 0);
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});
+
+test('pdfEngine.getPdfWorker removes boot listeners and recovers via main-thread fallback after runtime worker error', async () => {
+  const prevWorker = globalThis.Worker;
+  const prevPdfjsWorker = globalThis.pdfjsWorker;
+  const spawnedWorkers = [];
+
+  class FakeWorker {
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts;
+      this.terminated = false;
+      this.listeners = new Map();
+      spawnedWorkers.push(this);
+      queueMicrotask(() => {
+        this.emit('message', { data: { action: 'ready' } });
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    emit(type, event = {}) {
+      for (const fn of [...(this.listeners.get(type) || [])]) {
+        fn(event);
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  globalThis.Worker = FakeWorker;
+  delete globalThis.pdfjsWorker;
+
+  try {
+    const { getPdfWorker } = await loadProductionEngines();
+
+    // First call boots a real worker and returns PDFWorker instance.
+    const firstWorker = await getPdfWorker();
+    assert.ok(firstWorker, 'Expected PDFWorker instance on initial boot');
+    assert.equal(spawnedWorkers.length, 1);
+
+    const port = spawnedWorkers[0];
+    // Boot message listener must be removed, and only ONE runtime error/messageerror listener remains.
+    assert.equal(port.listeners.get('message')?.size || 0, 0);
+    assert.equal(port.listeners.get('error')?.size || 0, 1);
+    assert.equal(port.listeners.get('messageerror')?.size || 0, 1);
+    assert.equal(port.terminated, false);
+
+    // Simulate runtime worker crash.
+    port.emit('error', new Event('error'));
+    assert.equal(port.terminated, true, 'Broken worker must be terminated on runtime error');
+    assert.equal(port.listeners.get('error')?.size || 0, 0);
+    assert.equal(port.listeners.get('messageerror')?.size || 0, 0);
+
+    // Subsequent call must recover cleanly via main-thread fallback (undefined + globalThis.pdfjsWorker set)
+    // without spawning another broken worker.
+    const recoveredWorker = await getPdfWorker();
+    assert.equal(recoveredWorker, undefined);
+    assert.ok(globalThis.pdfjsWorker, 'Main-thread fallback must populate globalThis.pdfjsWorker');
+    assert.equal(spawnedWorkers.length, 1, 'Recovery must not re-spawn a broken worker');
+  } finally {
+    globalThis.Worker = prevWorker;
+    if (prevPdfjsWorker === undefined) {
+      delete globalThis.pdfjsWorker;
+    } else {
+      globalThis.pdfjsWorker = prevPdfjsWorker;
+    }
   }
 });

@@ -83,6 +83,7 @@ type ViewState = { zoom: number; pan: { x: number; y: number } };
 interface ProofMutationPayload {
   activeAttachmentId?: string;
   baselineAttachmentId?: string;
+  evaluatedAttachmentId?: string;
   freezeZones?: FreezeZone[];
   pins?: ProofPin[];
   auditEntry?: AuditEntry;
@@ -187,12 +188,13 @@ function imageCacheKey(att: ProofAttachment | undefined | null, page: number): s
   return isPdfAttachment(att) ? `${att.id}:p${page}` : att.id;
 }
 
-/** Inserts into a plain object map while capping total entries (oldest keys evicted first). */
+/** Inserts into a plain object map while capping total entries (LRU eviction, never evicting protected keys). */
 function putBounded<V>(
   map: Record<string, V>,
   key: string,
   value: V,
-  max = MAX_CACHE_ENTRIES
+  max = MAX_CACHE_ENTRIES,
+  protectedKeys: string[] = []
 ): Record<string, V> {
   const next: Record<string, V> = {};
   for (const k of Object.keys(map)) {
@@ -201,8 +203,14 @@ function putBounded<V>(
   next[key] = value;
   const keys = Object.keys(next);
   if (keys.length > max) {
-    for (let i = 0; i < keys.length - max; i++) {
-      delete next[keys[i]];
+    const protectedSet = new Set(protectedKeys.filter(Boolean));
+    protectedSet.add(key);
+    let excess = keys.length - max;
+    for (const k of keys) {
+      if (excess <= 0) break;
+      if (protectedSet.has(k)) continue;
+      delete next[k];
+      excess -= 1;
     }
   }
   return next;
@@ -240,6 +248,8 @@ export default function App() {
   const [projectItems, setProjectItems] = useState<ProjectProofItem[]>([]);
   const [state, setState] = useState<ProofStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [confirmSeedOverwrite, setConfirmSeedOverwrite] = useState(false);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; tone: ToastTone } | null>(null);
 
@@ -258,7 +268,7 @@ export default function App() {
   const rawPdfCacheRef = useRef<Record<string, string>>({});
   const pdfRenderedCacheRef = useRef<Record<string, PdfRenderResult>>({});
   const inFlightRef = useRef<Set<string>>(new Set());
-  const savedCopyLayerRef = useRef<Set<string>>(new Set());
+  const savedCopyLayerPageRef = useRef<Map<string, number>>(new Map());
   const pdfPageChangedRef = useRef<boolean>(false);
 
   // Concurrency & cancellation refs
@@ -269,6 +279,7 @@ export default function App() {
   const activePdfPageRef = useRef<number>(1);
   activePdfPageRef.current = pdfPage;
   const activeLoadIdRef = useRef<number>(0);
+  const activeQueueLoadIdRef = useRef<number>(0);
   const activeTransitionLoadIdRef = useRef<number>(0);
   const evalSeqRef = useRef<number>(0);
   const mutationQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
@@ -276,6 +287,7 @@ export default function App() {
 
   // Timers & active window listener cleanup refs
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seedConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focusPinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focusZoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const boxEditCleanupRef = useRef<(() => void) | null>(null);
@@ -317,6 +329,7 @@ export default function App() {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurr, setDragCurr] = useState<{ x: number; y: number } | null>(null);
+  const dragCurrRef = useRef<{ x: number; y: number } | null>(null);
   const [pendingBox, setPendingBox] = useState<BoxGeometry | null>(null);
   const [boxLabel, setBoxLabel] = useState('');
   const [savingBox, setSavingBox] = useState(false);
@@ -341,6 +354,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (seedConfirmTimerRef.current) clearTimeout(seedConfirmTimerRef.current);
       if (focusPinTimerRef.current) clearTimeout(focusPinTimerRef.current);
       if (focusZoneTimerRef.current) clearTimeout(focusZoneTimerRef.current);
       boxEditCleanupRef.current?.();
@@ -374,7 +388,11 @@ export default function App() {
     rawPdfCacheRef.current = {};
     pdfRenderedCacheRef.current = {};
     inFlightRef.current.clear();
-    savedCopyLayerRef.current.clear();
+    savedCopyLayerPageRef.current.clear();
+    if (seedConfirmTimerRef.current) {
+      clearTimeout(seedConfirmTimerRef.current);
+      seedConfirmTimerRef.current = null;
+    }
 
     setImgCache({});
     setPdfPageCounts({});
@@ -383,6 +401,8 @@ export default function App() {
     setTool('pan');
     setTransitions([]);
     setGateBlockBanner(null);
+    setLoadError(null);
+    setConfirmSeedOverwrite(false);
     setSelectedPinId(null);
     setSelectedZoneId(null);
     setReplyDrafts({});
@@ -393,57 +413,18 @@ export default function App() {
     setDiffUri(null);
     setDragStart(null);
     setDragCurr(null);
+    dragCurrRef.current = null;
     setConnectOpen(false);
   }, [selectedIssueKey]);
 
   /**
-   * Serializes all `saveProofMutations` calls per issue so rapid edits never clobber each other
-   * via stale render closures, with centralized error handling and issue-key state guards.
+   * Serializes any record-mutating resolver call per issue through a single FIFO barrier
+   * so rapid edits never race or overwrite each other on the backend.
    */
-  const enqueueProofMutation = useCallback(
-    (
-      issueKey: string,
-      buildPayload: (current: ProofStateResponse | null) => ProofMutationPayload | null | Promise<ProofMutationPayload | null>,
-      options?: {
-        errorPrefix?: string;
-        onError?: (err: unknown) => void;
-      }
-    ): Promise<ProofRecord | null> => {
+  const enqueueIssueAction = useCallback(
+    <T,>(issueKey: string, action: () => Promise<T>): Promise<T> => {
       const prevTail = mutationQueueRef.current.get(issueKey) ?? Promise.resolve();
-      const task = prevTail
-        .catch(() => undefined)
-        .then(async (): Promise<ProofRecord | null> => {
-          try {
-            const current = stateRef.current?.issueKey === issueKey ? stateRef.current : null;
-            const payload = await buildPayload(current);
-            if (!payload) return null;
-
-            const saved = (await invoke('saveProofMutations', {
-              issueKey,
-              ...payload
-            })) as { ok?: boolean; error?: string; record?: ProofRecord };
-
-            if (saved?.ok === false) {
-              throw new Error(saved.error || 'Could not save proof changes.');
-            }
-            if (saved?.record) {
-              if (stateRef.current && stateRef.current.issueKey === issueKey) {
-                stateRef.current = { ...stateRef.current, record: saved.record };
-              }
-              setState((prev) =>
-                prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev
-              );
-              return saved.record;
-            }
-            return null;
-          } catch (err: unknown) {
-            options?.onError?.(err);
-            const prefix = options?.errorPrefix || 'Save failed';
-            showToast(`${prefix}: ${formatError(err)}`, 'error');
-            return null;
-          }
-        });
-
+      const task = prevTail.catch(() => undefined).then(action);
       mutationQueueRef.current.set(issueKey, task);
       void task.finally(() => {
         if (mutationQueueRef.current.get(issueKey) === task) {
@@ -452,7 +433,56 @@ export default function App() {
       });
       return task;
     },
-    [showToast]
+    []
+  );
+
+  /**
+   * Serializes all `saveProofMutations` calls per issue so rapid edits never clobber each other
+   * via stale render closures, with centralized error handling and issue-key state guards.
+   */
+  const enqueueProofMutation = useCallback(
+    (
+      issueKey: string,
+      buildPayload: (current: ProofStateResponse) => ProofMutationPayload | null | Promise<ProofMutationPayload | null>,
+      options?: {
+        errorPrefix?: string;
+        onError?: (err: unknown) => void;
+      }
+    ): Promise<ProofRecord | null> => {
+      return enqueueIssueAction(issueKey, async (): Promise<ProofRecord | null> => {
+        try {
+          const current = stateRef.current?.issueKey === issueKey ? stateRef.current : null;
+          if (!current) return null;
+          const payload = await buildPayload(current);
+          if (!payload) return null;
+
+          const saved = (await invoke('saveProofMutations', {
+            issueKey,
+            ...payload
+          })) as { ok?: boolean; error?: string; record?: ProofRecord };
+
+          if (saved?.ok === false) {
+            throw new Error(saved.error || 'Could not save proof changes.');
+          }
+          if (saved?.record) {
+            if (stateRef.current && stateRef.current.issueKey === issueKey) {
+              stateRef.current = { ...stateRef.current, record: saved.record };
+            }
+            setState((prev) =>
+              prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev
+            );
+            return saved.record;
+          }
+          return null;
+        } catch (err: unknown) {
+          options?.onError?.(err);
+          const prefix = options?.errorPrefix || 'Save failed';
+          showToast(`${prefix}: ${formatError(err)}`, 'error');
+          return null;
+        }
+      });
+    },
+    [enqueueIssueAction, showToast]
   );
 
   const loadTransitions = useCallback(async (issueKey: string) => {
@@ -473,6 +503,7 @@ export default function App() {
     async (issueKey: string) => {
       const loadId = ++activeLoadIdRef.current;
       setLoading(true);
+      setLoadError(null);
       setGateBlockBanner(null);
       setPdfPage(1);
       setView(FIT_VIEW);
@@ -480,11 +511,14 @@ export default function App() {
       try {
         const res = (await invoke('getProofState', { issueKey })) as ProofStateResponse;
         if (loadId !== activeLoadIdRef.current) return;
+        stateRef.current = res;
         setState(res);
         void loadTransitions(issueKey);
       } catch (err: unknown) {
         if (loadId !== activeLoadIdRef.current) return;
-        showToast(`Load error: ${formatError(err)}`, 'error');
+        const msg = formatError(err);
+        setLoadError(msg);
+        showToast(`Load error: ${msg}`, 'error');
       } finally {
         if (loadId === activeLoadIdRef.current) {
           setLoading(false);
@@ -496,17 +530,22 @@ export default function App() {
 
   const loadProjectQueue = useCallback(
     async (projectKey?: string | null) => {
+      const reqId = ++activeQueueLoadIdRef.current;
       setLoading(true);
       try {
         const res = (await invoke('listProjectProofs', {
           projectKey: projectKey || undefined
         })) as { items?: ProjectProofItem[]; projectKey?: string };
+        if (reqId !== activeQueueLoadIdRef.current) return;
         setProjectItems(res?.items || []);
         if (res?.projectKey) setResolvedProjectKey(res.projectKey);
       } catch (err: unknown) {
+        if (reqId !== activeQueueLoadIdRef.current) return;
         showToast(`Queue error: ${formatError(err)}`, 'error');
       } finally {
-        setLoading(false);
+        if (reqId === activeQueueLoadIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [showToast]
@@ -529,8 +568,10 @@ export default function App() {
           await loadProjectQueue(ctx?.projectKey || null);
         }
       } catch (err: unknown) {
+        const msg = formatError(err);
+        setLoadError(msg);
         setLoading(false);
-        showToast(`Init failed: ${formatError(err)}`, 'error');
+        showToast(`Init failed: ${msg}`, 'error');
       }
     })();
   }, [loadIssueState, loadProjectQueue, showToast]);
@@ -559,6 +600,40 @@ export default function App() {
       window.removeEventListener('mouseup', onUp);
     };
   }, [isDraggingSplit]);
+
+  // Drawing a new Lock Box: attach window listeners while dragStart is active so releasing outside canvas cleans up
+  useEffect(() => {
+    if (!dragStart) return;
+    const onMove = (ev: MouseEvent) => {
+      const rect = frameRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const x = clamp(((ev.clientX - rect.left) / rect.width) * 100, 0, 100);
+      const y = clamp(((ev.clientY - rect.top) / rect.height) * 100, 0, 100);
+      dragCurrRef.current = { x, y };
+      setDragCurr({ x, y });
+    };
+    const onUp = () => {
+      const end = dragCurrRef.current;
+      setDragStart(null);
+      setDragCurr(null);
+      dragCurrRef.current = null;
+      if (!end) return;
+      const xPct = Math.min(dragStart.x, end.x);
+      const yPct = Math.min(dragStart.y, end.y);
+      const wPct = Math.abs(end.x - dragStart.x);
+      const hPct = Math.abs(end.y - dragStart.y);
+      if (wPct >= MIN_BOX_PCT && hPct >= MIN_BOX_PCT) {
+        setPendingBox({ xPct, yPct, wPct, hPct });
+        setBoxLabel('');
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [dragStart]);
 
   const zoomTo = useCallback((getNext: (prev: number) => number, anchor?: { x: number; y: number }) => {
     setView((prev) => {
@@ -683,11 +758,35 @@ export default function App() {
   const baselineId = state?.record?.baselineAttachmentId || null;
   const activeId = state?.record?.activeAttachmentId || null;
 
-  const setCachedImage = useCallback((cacheKey: string, dataUri: string) => {
-    if (imgCacheRef.current[cacheKey] === dataUri) return;
-    imgCacheRef.current = putBounded(imgCacheRef.current, cacheKey, dataUri, MAX_CACHE_ENTRIES);
-    setImgCache(imgCacheRef.current);
+  const getProtectedImageKeys = useCallback((): string[] => {
+    const cur = stateRef.current;
+    if (!cur) return [];
+    const baseAtt = cur.attachments.find((a) => a.id === cur.record.baselineAttachmentId);
+    const activeAtt = cur.attachments.find((a) => a.id === cur.record.activeAttachmentId);
+    const keys: string[] = [];
+    const bk = imageCacheKey(baseAtt, activePdfPageRef.current);
+    const ak = imageCacheKey(activeAtt, activePdfPageRef.current);
+    if (bk) keys.push(bk);
+    if (ak) keys.push(ak);
+    return keys;
   }, []);
+
+  const setCachedImage = useCallback(
+    (cacheKey: string, dataUri: string) => {
+      const unchanged = imgCacheRef.current[cacheKey] === dataUri;
+      imgCacheRef.current = putBounded(
+        imgCacheRef.current,
+        cacheKey,
+        dataUri,
+        MAX_CACHE_ENTRIES,
+        getProtectedImageKeys()
+      );
+      if (!unchanged) {
+        setImgCache(imgCacheRef.current);
+      }
+    },
+    [getProtectedImageKeys]
+  );
 
   // Fetch baseline & active attachment binaries via Forge backend resolver.
   // Reads caches via refs so writing to cache does not re-trigger the loader effect.
@@ -702,7 +801,19 @@ export default function App() {
       const pdfMode = isPdfAttachment(att);
 
       if (!pdfMode) {
-        if (imgCacheRef.current[att.id] || inFlightRef.current.has(att.id)) return;
+        const cachedUri = imgCacheRef.current[att.id];
+        if (cachedUri) {
+          // Refresh LRU recency on cache hit without triggering a redundant React state update.
+          imgCacheRef.current = putBounded(
+            imgCacheRef.current,
+            att.id,
+            cachedUri,
+            MAX_CACHE_ENTRIES,
+            getProtectedImageKeys()
+          );
+          return;
+        }
+        if (inFlightRef.current.has(att.id)) return;
         inFlightRef.current.add(att.id);
         try {
           const res = (await invoke('getAttachmentData', {
@@ -728,15 +839,16 @@ export default function App() {
       const persistPdfBlocks = async (rendered: PdfRenderResult, actualPage: number) => {
         if (!isActiveAttachment || rendered.blocks.length === 0) return;
         if (activeIssueKeyRef.current !== issueKey || activePdfPageRef.current !== targetPageNum) return;
-        const copySig = `${issueKey}:${att.id}:p${actualPage}`;
-        if (savedCopyLayerRef.current.has(copySig)) return;
+        const copyKey = `${issueKey}:${att.id}`;
+        if (savedCopyLayerPageRef.current.get(copyKey) === actualPage) return;
 
         if (actualPage === 1 && hasSavedCopyLayer && !pdfPageChangedRef.current) {
-          savedCopyLayerRef.current.add(copySig);
+          savedCopyLayerPageRef.current.set(copyKey, actualPage);
           return;
         }
 
-        savedCopyLayerRef.current.add(copySig);
+        const prevSavedPage = savedCopyLayerPageRef.current.get(copyKey);
+        savedCopyLayerPageRef.current.set(copyKey, actualPage);
         try {
           const saved = (await invoke('saveCopyLayers', {
             issueKey,
@@ -745,12 +857,19 @@ export default function App() {
             force: pdfPageChangedRef.current
           })) as { ok: boolean; skipped?: boolean; record?: ProofRecord };
           if (saved?.record && !saved.skipped) {
+            if (stateRef.current && stateRef.current.issueKey === issueKey) {
+              stateRef.current = { ...stateRef.current, record: saved.record };
+            }
             setState((prev) =>
               prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev
             );
           }
         } catch (err: unknown) {
-          savedCopyLayerRef.current.delete(copySig);
+          if (prevSavedPage === undefined) {
+            savedCopyLayerPageRef.current.delete(copyKey);
+          } else {
+            savedCopyLayerPageRef.current.set(copyKey, prevSavedPage);
+          }
           console.warn('saveCopyLayers failed:', formatError(err));
         }
       };
@@ -758,6 +877,13 @@ export default function App() {
       const cachedRender = pdfRenderedCacheRef.current[pageKey];
       if (cachedRender) {
         if (activeIssueKeyRef.current !== issueKey || activePdfPageRef.current !== targetPageNum) return;
+        pdfRenderedCacheRef.current = putBounded(
+          pdfRenderedCacheRef.current,
+          pageKey,
+          cachedRender,
+          MAX_CACHE_ENTRIES,
+          getProtectedImageKeys()
+        );
         setCachedImage(pageKey, cachedRender.imageDataUri);
         void persistPdfBlocks(cachedRender, clampedPage);
         return;
@@ -768,7 +894,9 @@ export default function App() {
 
       try {
         let rawDataUri = rawPdfCacheRef.current[att.id];
-        if (!rawDataUri) {
+        if (rawDataUri) {
+          rawPdfCacheRef.current = putBounded(rawPdfCacheRef.current, att.id, rawDataUri, MAX_CACHE_ENTRIES);
+        } else {
           const res = (await invoke('getAttachmentData', {
             attachmentId: att.id,
             mimeType: att.mimeType || 'application/pdf'
@@ -791,7 +919,8 @@ export default function App() {
           pdfRenderedCacheRef.current,
           actualPageKey,
           rendered,
-          MAX_CACHE_ENTRIES
+          MAX_CACHE_ENTRIES,
+          getProtectedImageKeys()
         );
 
         if (pdfPageCountsRef.current[att.id] !== rendered.pageCount) {
@@ -810,7 +939,7 @@ export default function App() {
         inFlightRef.current.delete(pageKey);
       }
     },
-    [setCachedImage, showToast]
+    [getProtectedImageKeys, setCachedImage, showToast]
   );
 
   useEffect(() => {
@@ -911,7 +1040,13 @@ export default function App() {
           await enqueueProofMutation(
             issueKey,
             (current) => {
-              if (!current || seq !== evalSeqRef.current) return null;
+              if (
+                seq !== evalSeqRef.current ||
+                current.record.activeAttachmentId !== activeId ||
+                current.record.baselineAttachmentId !== baselineId
+              ) {
+                return null;
+              }
               const latestZones = current.record.freezeZones || [];
               // Merge drift/violated only onto zones whose geometry did not change while eval ran.
               const merged = latestZones.map((lz) => {
@@ -928,7 +1063,12 @@ export default function App() {
                 }
                 return { ...lz, driftPct: ez.driftPct, violated: ez.violated };
               });
-              return { freezeZones: merged };
+              return {
+                freezeZones: merged,
+                ...(current.record.activeAttachmentId
+                  ? { evaluatedAttachmentId: current.record.activeAttachmentId }
+                  : {})
+              };
             },
             { errorPrefix: 'Freeze evaluation save failed' }
           );
@@ -939,23 +1079,66 @@ export default function App() {
     })();
   }, [state, baselineId, activeId, imgCache, pdfPage, enqueueProofMutation]);
 
+  const armSeedOverwriteConfirm = (msg: string) => {
+    setConfirmSeedOverwrite(true);
+    if (seedConfirmTimerRef.current) clearTimeout(seedConfirmTimerRef.current);
+    seedConfirmTimerRef.current = setTimeout(() => {
+      seedConfirmTimerRef.current = null;
+      setConfirmSeedOverwrite(false);
+    }, 6000);
+    showToast(msg, 'info');
+  };
+
   const handleSeedDemo = async () => {
+    const hasExistingAnnotations = Boolean(
+      state?.record?.freezeZones?.length || state?.record?.pins?.length
+    );
+    if (hasExistingAnnotations && !confirmSeedOverwrite) {
+      armSeedOverwriteConfirm(
+        'This work item already has Lock Boxes or Pins. Click Seed again to confirm overwrite.'
+      );
+      return;
+    }
+
+    const shouldConfirmOverwrite = confirmSeedOverwrite;
+    if (seedConfirmTimerRef.current) {
+      clearTimeout(seedConfirmTimerRef.current);
+      seedConfirmTimerRef.current = null;
+    }
+    setConfirmSeedOverwrite(false);
+
     setBusyMsg('Seeding NovaCard Pro v1 + v2 and Legal Freeze-Magnets…');
     try {
       const res = (await invoke('seedGoldenDemo', {
         issueKey: selectedIssueKey || contextInfo?.issueKey || undefined,
-        projectKey: contextInfo?.projectKey || resolvedProjectKey || undefined
-      })) as ProofStateResponse;
+        projectKey: contextInfo?.projectKey || resolvedProjectKey || undefined,
+        ...(shouldConfirmOverwrite ? { confirmOverwrite: true } : {})
+      })) as ProofStateResponse & { requiresOverwriteConfirmation?: boolean };
+      if (res?.requiresOverwriteConfirmation) {
+        armSeedOverwriteConfirm(
+          res.error || 'Existing proof data will be overwritten. Click Seed again to confirm.'
+        );
+        return;
+      }
       if (res?.issueKey) {
         setSelectedIssueKey(res.issueKey);
         lastEvalSig.current = '';
+        stateRef.current = res;
         setState(res);
+        setLoadError(null);
         setGateBlockBanner(null);
         void loadTransitions(res.issueKey);
         showToast(`Seeded the golden demo on ${res.issueKey}.`, 'success');
       }
     } catch (err: unknown) {
-      showToast(`Seed failed: ${formatError(err)}`, 'error');
+      const msg = formatError(err);
+      if (!shouldConfirmOverwrite && /overwrite|confirmOverwrite/i.test(msg)) {
+        armSeedOverwriteConfirm(
+          'Existing Lock Boxes or Pins will be overwritten. Click Seed again to confirm.'
+        );
+      } else {
+        showToast(`Seed failed: ${msg}`, 'error');
+      }
     } finally {
       setBusyMsg(null);
     }
@@ -966,17 +1149,26 @@ export default function App() {
     const issueKey = state.issueKey;
     setBusyMsg('Uploading compliant novacard_banner_v3_fixed.png…');
     try {
-      const res = (await invoke('uploadFixedV3', { issueKey })) as ProofStateResponse;
-      lastEvalSig.current = '';
-      setState((prev) =>
-        prev && prev.issueKey === issueKey
-          ? {
-              ...res,
-              linkedIssues: res.linkedIssues || prev.linkedIssues
-            }
-          : prev
-      );
-      showToast('Uploaded v3 fix. Verifying Freeze-Magnets…', 'success');
+      await enqueueIssueAction(issueKey, async () => {
+        const res = (await invoke('uploadFixedV3', { issueKey })) as ProofStateResponse;
+        lastEvalSig.current = '';
+        setDiffUri(null);
+        if (stateRef.current && stateRef.current.issueKey === issueKey) {
+          stateRef.current = {
+            ...res,
+            linkedIssues: res.linkedIssues || stateRef.current.linkedIssues
+          };
+        }
+        setState((prev) =>
+          prev && prev.issueKey === issueKey
+            ? {
+                ...res,
+                linkedIssues: res.linkedIssues || prev.linkedIssues
+              }
+            : prev
+        );
+        showToast('Uploaded v3 fix. Verifying Freeze-Magnets…', 'success');
+      });
     } catch (err: unknown) {
       showToast(`Upload v3 failed: ${formatError(err)}`, 'error');
     } finally {
@@ -989,24 +1181,29 @@ export default function App() {
     const issueKey = state.issueKey;
     setBusyMsg('Rovo is checking the Confluence brand guidelines…');
     try {
-      const res = (await invoke('runBrandAudit', { issueKey })) as {
-        record?: ProofRecord;
-        result?: { findingCount?: number; audited?: boolean; message?: string; guidelineSource?: string };
-      };
-      if (res?.record) {
-        setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
-      }
-      const count = res?.result?.findingCount ?? 0;
-      if (res?.result?.audited === false) {
-        showToast(res.result.message || 'No copy layers available to audit yet.', 'info');
-        return;
-      }
-      showToast(
-        count > 0
-          ? `Rovo audit pinned ${count} brand or compliance finding(s).`
-          : `Rovo audit passed with 0 findings (${res?.result?.guidelineSource}).`,
-        count > 0 ? 'error' : 'success'
-      );
+      await enqueueIssueAction(issueKey, async () => {
+        const res = (await invoke('runBrandAudit', { issueKey })) as {
+          record?: ProofRecord;
+          result?: { findingCount?: number; audited?: boolean; message?: string; guidelineSource?: string };
+        };
+        if (res?.record) {
+          if (stateRef.current && stateRef.current.issueKey === issueKey) {
+            stateRef.current = { ...stateRef.current, record: res.record };
+          }
+          setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
+        }
+        const count = res?.result?.findingCount ?? 0;
+        if (res?.result?.audited === false) {
+          showToast(res.result.message || 'No copy layers available to audit yet.', 'info');
+          return;
+        }
+        showToast(
+          count > 0
+            ? `Rovo audit pinned ${count} brand or compliance finding(s).`
+            : `Rovo audit passed with 0 findings (${res?.result?.guidelineSource}).`,
+          count > 0 ? 'error' : 'success'
+        );
+      });
     } catch (err: unknown) {
       showToast(`Audit failed: ${formatError(err)}`, 'error');
     } finally {
@@ -1117,6 +1314,7 @@ export default function App() {
   const selectVersion = async (attId: string) => {
     if (!state) return;
     lastEvalSig.current = '';
+    setDiffUri(null);
     await enqueueProofMutation(
       state.issueKey,
       () => ({ activeAttachmentId: attId }),
@@ -1127,6 +1325,7 @@ export default function App() {
   const setAsBaseline = async (attId: string) => {
     if (!state) return;
     lastEvalSig.current = '';
+    setDiffUri(null);
     const saved = await enqueueProofMutation(
       state.issueKey,
       () => ({ baselineAttachmentId: attId }),
@@ -1153,8 +1352,10 @@ export default function App() {
       setPinText('');
       setPinSeverity('change');
     } else if (tool === 'lockbox') {
-      setDragStart({ x: pt.xPct, y: pt.yPct });
-      setDragCurr({ x: pt.xPct, y: pt.yPct });
+      const startPt = { x: pt.xPct, y: pt.yPct };
+      dragCurrRef.current = startPt;
+      setDragStart(startPt);
+      setDragCurr(startPt);
     }
   };
 
@@ -1166,26 +1367,6 @@ export default function App() {
     setPinTitle('');
     setPinText('');
     setPinSeverity('change');
-  };
-
-  const onCanvasMouseMove = (e: React.MouseEvent) => {
-    if (tool !== 'lockbox' || !dragStart) return;
-    const pt = getRelativePct(e);
-    if (pt) setDragCurr({ x: pt.xPct, y: pt.yPct });
-  };
-
-  const onCanvasMouseUp = () => {
-    if (tool !== 'lockbox' || !dragStart || !dragCurr) return;
-    const xPct = Math.min(dragStart.x, dragCurr.x);
-    const yPct = Math.min(dragStart.y, dragCurr.y);
-    const wPct = Math.abs(dragCurr.x - dragStart.x);
-    const hPct = Math.abs(dragCurr.y - dragStart.y);
-    setDragStart(null);
-    setDragCurr(null);
-    if (wPct >= MIN_BOX_PCT && hPct >= MIN_BOX_PCT) {
-      setPendingBox({ xPct, yPct, wPct, hPct });
-      setBoxLabel('');
-    }
   };
 
   const onViewportMouseDown = (e: React.MouseEvent) => {
@@ -1334,22 +1515,40 @@ export default function App() {
     await enqueueProofMutation(
       issueKey,
       async (latest) => {
-        if (!latest) return null;
+        const latestBaseAtt = latest.attachments.find(
+          (a) => a.id === latest.record.baselineAttachmentId
+        );
+        const latestActiveAtt = latest.attachments.find(
+          (a) => a.id === latest.record.activeAttachmentId
+        );
+        const latestBaseKey = imageCacheKey(latestBaseAtt, activePdfPageRef.current);
+        const latestActiveKey = imageCacheKey(latestActiveAtt, activePdfPageRef.current);
+        const latestBaseUri = latestBaseKey ? imgCacheRef.current[latestBaseKey] : undefined;
+        const latestActiveUri = latestActiveKey ? imgCacheRef.current[latestActiveKey] : undefined;
+
         let nextZones = (latest.record.freezeZones || []).map((z) =>
           z.id === zoneId ? { ...z, ...geom } : z
         );
         const label = nextZones.find((z) => z.id === zoneId)?.label || 'Lock box';
-        if (baseUri && activeUri) {
-          const [baseImg, activeImg] = await Promise.all([loadImage(baseUri), loadImage(activeUri)]);
+        let evaluatedActiveId: string | undefined;
+        if (latestBaseUri && latestActiveUri) {
+          const [baseImg, activeImg] = await Promise.all([
+            loadImage(latestBaseUri),
+            loadImage(latestActiveUri)
+          ]);
           nextZones = evaluateFreezeZones(
             baseImg,
             activeImg,
             nextZones,
             latest.record.baselineAttachmentId === latest.record.activeAttachmentId
           );
+          if (latest.record.activeAttachmentId) {
+            evaluatedActiveId = latest.record.activeAttachmentId;
+          }
         }
         return {
           freezeZones: nextZones,
+          ...(evaluatedActiveId ? { evaluatedAttachmentId: evaluatedActiveId } : {}),
           auditEntry: {
             actor: 'Reviewer',
             action: mode === 'move' ? 'LOCK_BOX_MOVED' : 'LOCK_BOX_RESIZED',
@@ -1361,6 +1560,17 @@ export default function App() {
         errorPrefix: 'Could not save the Lock Box',
         onError: () => {
           lastEvalSig.current = '';
+          if (stateRef.current && stateRef.current.issueKey === issueKey) {
+            stateRef.current = {
+              ...stateRef.current,
+              record: {
+                ...stateRef.current.record,
+                freezeZones: (stateRef.current.record.freezeZones || []).map((z) =>
+                  z.id === zoneId ? { ...z, ...prevGeom } : z
+                )
+              }
+            };
+          }
           setState((prev) =>
             prev && prev.issueKey === issueKey
               ? {
@@ -1514,16 +1724,21 @@ export default function App() {
     if (!text) return;
     setSubmittingReplyFor(pinId);
     try {
-      const res = (await invoke('addPinReply', {
-        issueKey,
-        pinId,
-        text
-      })) as { ok: boolean; record?: ProofRecord };
-      if (res?.record) {
-        setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
-        setReplyDrafts((prev) => ({ ...prev, [pinId]: '' }));
-        showToast('Reply added.', 'success');
-      }
+      await enqueueIssueAction(issueKey, async () => {
+        const res = (await invoke('addPinReply', {
+          issueKey,
+          pinId,
+          text
+        })) as { ok: boolean; record?: ProofRecord };
+        if (res?.record) {
+          if (stateRef.current && stateRef.current.issueKey === issueKey) {
+            stateRef.current = { ...stateRef.current, record: res.record };
+          }
+          setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
+          setReplyDrafts((prev) => ({ ...prev, [pinId]: '' }));
+          showToast('Reply added.', 'success');
+        }
+      });
     } catch (err: unknown) {
       showToast(`Reply failed: ${formatError(err)}`, 'error');
     } finally {
@@ -1539,41 +1754,53 @@ export default function App() {
     successNoun: string;
     errorPrefix: string;
   }) => {
-    if (!state) return;
+    if (!state || creatingTaskFor !== null) return;
     const issueKey = state.issueKey;
     setCreatingTaskFor(params.keyTag);
     try {
-      const res = (await invoke('createLinkedJiraTask', {
-        issueKey,
-        ...params.payload,
-        summary: params.summary,
-        description: params.description
-      })) as {
-        ok: boolean;
-        linkedIssueKey: string;
-        linkedIssueStatus?: string;
-        record?: ProofRecord;
-      };
-      if (res?.ok && res.linkedIssueKey) {
-        const linkedInfo: LinkedIssueInfo = {
-          key: res.linkedIssueKey,
+      await enqueueIssueAction(issueKey, async () => {
+        const res = (await invoke('createLinkedJiraTask', {
+          issueKey,
+          ...params.payload,
           summary: params.summary,
-          status: res.linkedIssueStatus || 'To Do'
+          description: params.description
+        })) as {
+          ok: boolean;
+          linkedIssueKey: string;
+          linkedIssueStatus?: string;
+          record?: ProofRecord;
         };
-        setState((prev) =>
-          prev && prev.issueKey === issueKey
-            ? {
-                ...prev,
-                record: res.record || prev.record,
-                linkedIssues: {
-                  ...(prev.linkedIssues || {}),
-                  [res.linkedIssueKey]: linkedInfo
-                }
+        if (res?.ok && res.linkedIssueKey) {
+          const linkedInfo: LinkedIssueInfo = {
+            key: res.linkedIssueKey,
+            summary: params.summary,
+            status: res.linkedIssueStatus || 'To Do'
+          };
+          if (stateRef.current && stateRef.current.issueKey === issueKey) {
+            stateRef.current = {
+              ...stateRef.current,
+              record: res.record || stateRef.current.record,
+              linkedIssues: {
+                ...(stateRef.current.linkedIssues || {}),
+                [res.linkedIssueKey]: linkedInfo
               }
-            : prev
-        );
-        showToast(`Created ${params.successNoun} ${res.linkedIssueKey}.`, 'success');
-      }
+            };
+          }
+          setState((prev) =>
+            prev && prev.issueKey === issueKey
+              ? {
+                  ...prev,
+                  record: res.record || prev.record,
+                  linkedIssues: {
+                    ...(prev.linkedIssues || {}),
+                    [res.linkedIssueKey]: linkedInfo
+                  }
+                }
+              : prev
+          );
+          showToast(`Created ${params.successNoun} ${res.linkedIssueKey}.`, 'success');
+        }
+      });
     } catch (err: unknown) {
       showToast(`${params.errorPrefix}: ${formatError(err)}`, 'error');
     } finally {
@@ -1612,16 +1839,50 @@ export default function App() {
   const toastNode = toast && <Toast msg={toast.msg} tone={toast.tone} />;
 
   // View 1: compact always-visible sidebar (jira:issueContext)
-  if (contextInfo?.moduleType === 'jira:issueContext' && state) {
+  if (contextInfo?.moduleType === 'jira:issueContext') {
+    if (state) {
+      return (
+        <IssueContextSidebar
+          state={state}
+          busyMsg={busyMsg}
+          confirmSeedOverwrite={confirmSeedOverwrite}
+          onSeedDemo={() => void handleSeedDemo()}
+          onRunBrandAudit={() => void handleRunBrandAudit()}
+          onUploadV3Fix={() => void handleUploadV3Fix()}
+          toastNode={toastNode}
+        />
+      );
+    }
+    if (loading) {
+      return (
+        <div className="sidebar">
+          <div className="sidebar-head">
+            <BrandMark compact />
+          </div>
+          <div className="meta busy-line">
+            <Loader size={12} /> Loading proof status…
+          </div>
+          {toastNode}
+        </div>
+      );
+    }
+    const retryKey = selectedIssueKey || contextInfo.issueKey;
     return (
-      <IssueContextSidebar
-        state={state}
-        busyMsg={busyMsg}
-        onSeedDemo={() => void handleSeedDemo()}
-        onRunBrandAudit={() => void handleRunBrandAudit()}
-        onUploadV3Fix={() => void handleUploadV3Fix()}
-        toastNode={toastNode}
-      />
+      <div className="sidebar">
+        <div className="sidebar-head">
+          <BrandMark compact />
+        </div>
+        <div className="card is-danger">
+          <div className="card-title">Could not load proof status</div>
+          <div className="meta">{loadError || 'Unable to reach Jira proof storage.'}</div>
+        </div>
+        {retryKey && (
+          <Button fullWidth size="xs" variant="default" onClick={() => void loadIssueState(retryKey)}>
+            Retry
+          </Button>
+        )}
+        {toastNode}
+      </div>
     );
   }
 
@@ -1648,6 +1909,25 @@ export default function App() {
     return (
       <div className={shellClass}>
         <EmptyState icon={<Loader size="sm" />} title="Loading the Light-Table…" />
+      </div>
+    );
+  }
+
+  if (!state) {
+    return (
+      <div className={shellClass}>
+        <EmptyState
+          icon={<TriangleAlert size={20} strokeWidth={1.5} />}
+          title="Could not load proof state"
+          action={
+            <Button onClick={() => void loadIssueState(selectedIssueKey)}>
+              Retry
+            </Button>
+          }
+        >
+          {loadError || `Unable to load PROOFLOCK data for ${selectedIssueKey}.`}
+        </EmptyState>
+        {toastNode}
       </div>
     );
   }
@@ -1847,8 +2127,13 @@ export default function App() {
           title={`No creative proofs on ${state?.issueKey || 'this work item'} yet`}
           action={
             <div className="empty-actions">
-              <Button onClick={handleSeedDemo} loading={Boolean(busyMsg)}>
-                Seed the NovaCard Pro demo
+              <Button
+                onClick={handleSeedDemo}
+                loading={Boolean(busyMsg)}
+                color={confirmSeedOverwrite ? 'red' : undefined}
+                variant={confirmSeedOverwrite ? 'light' : 'filled'}
+              >
+                {confirmSeedOverwrite ? 'Confirm overwrite & seed' : 'Seed the NovaCard Pro demo'}
               </Button>
               <Button variant="default" leftSection={<Plug {...ICON} />} onClick={() => setConnectOpen(true)}>
                 Connect tools
@@ -2037,8 +2322,6 @@ export default function App() {
                   className={`proof-frame ${isPanning ? 'is-panning' : ''}`}
                   style={frameStyle}
                   onMouseDown={onCanvasMouseDown}
-                  onMouseMove={onCanvasMouseMove}
-                  onMouseUp={onCanvasMouseUp}
                   onDoubleClick={onCanvasDoubleClick}
                 >
                   {compareMode === 'diff' && diffUri ? (

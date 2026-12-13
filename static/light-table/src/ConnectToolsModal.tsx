@@ -580,27 +580,39 @@ export default function ConnectToolsModal({
   // Calls the `getIngestConfig` resolver. `regenerate: true` issues a new per-issue token.
   const loadConfig = useCallback(
     async (regenerate = false) => {
-      if (!regenerate) setLoading(true);
-      setError(null);
+      if (!regenerate) {
+        setLoading(true);
+        setError(null);
+      }
       try {
         const res = (await invoke('getIngestConfig', {
           issueKey,
           ...(regenerate ? { regenerate: true } : {})
         })) as IngestConfigResponse;
         if (res.ok === false) {
-          setError(res.error || 'Could not load connection details.');
+          const msg = res.error || (regenerate ? 'Could not rotate ingest token.' : 'Could not load connection details.');
+          if (regenerate) {
+            notify(msg, 'error');
+          } else {
+            setError(msg);
+          }
           return false;
         }
         setConfig(res);
         return true;
       } catch (err: unknown) {
-        setError(formatError(err));
+        const msg = formatError(err);
+        if (regenerate) {
+          notify(`Could not rotate ingest token: ${msg}`, 'error');
+        } else {
+          setError(msg);
+        }
         return false;
       } finally {
         if (!regenerate) setLoading(false);
       }
     },
-    [issueKey]
+    [issueKey, notify]
   );
 
   useEffect(() => {
@@ -675,7 +687,7 @@ export default function ConnectToolsModal({
       size={720}
       centered
       radius="lg"
-      styles={{ content: { width: 720, maxWidth: 'calc(100vw - 32px)' } }}
+      styles={{ content: { width: 720, maxWidth: '100%' } }}
       title={
         <span className="modal-title">
           <Plug size={16} strokeWidth={1.75} />

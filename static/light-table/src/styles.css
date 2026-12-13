@@ -1768,3 +1768,14 @@ body,
     margin-left: 0;
   }
 }
+
+@media (max-width: 650px) {
+  .connect-tabs {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+
+  .connect-tab {
+    flex: 1 1 auto;
+  }
+}
