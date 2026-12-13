@@ -18,9 +18,6 @@ const indexHtml = fs.readFileSync(path.join(pluginDir, 'index.html'), 'utf8');
 const PNG_BYTES = new Uint8Array(Buffer.from(DEMO_BANNERS['novacard_banner_v1.png'], 'base64'));
 const TRIGGER_URL = 'https://1a2b3c.hello.atlassian-dev.net/x1/AbCdEf';
 
-// Objects created inside the vm sandbox have another realm's prototypes; strip them before deepEqual.
-const plain = (v) => JSON.parse(JSON.stringify(v));
-
 function textLayer(name, contents, size, [left, top, right, bottom], extra = {}) {
   return {
     name,
@@ -63,7 +60,13 @@ function buildDocument({ width = 960, height = 540, name = 'NovaCard Pro / Hero 
         kind: 'group',
         visible: true,
         layers: [
-          { name: 'CTA Background', kind: 'pixel', visible: true, bounds: { left: 460, top: 390, right: 700, bottom: 434 } },
+          {
+            name: 'CTA Background',
+            kind: 'pixel',
+            visible: true,
+            bounds: { left: 460, top: 390, right: 700, bottom: 434 },
+            get textItem() { throw new Error('pixel layers have no textItem'); }
+          },
           {
             name: 'CTA Inner',
             kind: 'group',
@@ -106,9 +109,11 @@ function buildDocument({ width = 960, height = 540, name = 'NovaCard Pro / Hero 
 function mockPhotoshop(doc) {
   const modal = [];
   const listeners = [];
+  const removedListeners = [];
   return {
     modal,
     listeners,
+    removedListeners,
     app: { documents: doc ? [doc] : [], activeDocument: doc || null },
     core: {
       async executeAsModal(fn, opts) {
@@ -116,7 +121,10 @@ function mockPhotoshop(doc) {
         return fn({});
       }
     },
-    action: { addNotificationListener: (events, fn) => listeners.push({ events, fn }) }
+    action: {
+      addNotificationListener: (events, fn) => listeners.push({ events, fn }),
+      removeNotificationListener: (events, fn) => removedListeners.push({ events, fn })
+    }
   };
 }
 
@@ -134,10 +142,14 @@ function mockUxp() {
                 name,
                 opts,
                 data: null,
+                deleted: 0,
                 async read({ format }) {
                   assert.equal(format, 'binary');
                   const d = file.data || new Uint8Array(0);
                   return d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength);
+                },
+                async delete() {
+                  file.deleted += 1;
                 }
               };
               created.push(file);
@@ -154,10 +166,14 @@ function mockUxp() {
 function loadPlugin({ ps, uxp } = {}) {
   const module = { exports: {} };
   const required = [];
+  const warnings = [];
   const sandbox = {
     module,
-    console,
+    console: { warn: (...args) => warnings.push(args) },
     URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
     require(name) {
       required.push(name);
       if (name === 'photoshop') return ps;
@@ -166,7 +182,7 @@ function loadPlugin({ ps, uxp } = {}) {
     }
   };
   vm.runInNewContext(mainJs, sandbox, { filename: 'adobe-uxp-plugin/main.js' });
-  return { api: module.exports, required };
+  return { api: module.exports, required, warnings };
 }
 
 const EXPECTED_BLOCKS = [
@@ -177,7 +193,7 @@ const EXPECTED_BLOCKS = [
   { text: 'Apply in 60 seconds', fontSize: 16, xPct: 60.4, yPct: 76.3 }
 ];
 
-test('manifest.json: UXP v5, Photoshop host, panel entrypoint, strict https://*.atlassian-dev.net domains, never "*"', () => {
+test('manifest.json: UXP v5, Photoshop host, panel entrypoint, strict https://*.atlassian-dev.net domains, no em/en dashes', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifestVersion, 5);
   assert.equal(manifest.main, 'index.html');
@@ -190,15 +206,34 @@ test('manifest.json: UXP v5, Photoshop host, panel entrypoint, strict https://*.
   assert.equal(manifest.requiredPermissions.localFileSystem, 'plugin');
   for (const file of ['manifest.json', 'main.js', 'index.html', 'README.md']) {
     const src = fs.readFileSync(path.join(pluginDir, file), 'utf8');
-    assert.ok(!src.includes('—'), `${file} must not contain em dashes`);
+    assert.ok(!src.includes('\u2014'), `${file} must not contain em dashes`);
+    assert.ok(!src.includes('\u2013'), `${file} must not contain en dashes`);
   }
 });
 
 test('index.html: wires every element main.js needs and uses the Jira Dark palette', () => {
-  for (const id of ['webhookUrl', 'issueKey', 'ingestToken', 'sendBtn', 'refreshBtn', 'docName', 'docMeta', 'statusBox', 'statusTitle', 'gateBadge', 'statusDetail', 'statusMeta']) {
+  for (const id of [
+    'webhookUrl',
+    'issueKey',
+    'ingestToken',
+    'toggleTokenBtn',
+    'clearBtn',
+    'sendBtn',
+    'refreshBtn',
+    'docName',
+    'docMeta',
+    'statusBox',
+    'statusTitle',
+    'gateBadge',
+    'statusDetail',
+    'statusMeta'
+  ]) {
     assert.ok(indexHtml.includes(`id="${id}"`), `index.html is missing #${id}`);
   }
-  assert.match(indexHtml, /id="ingestToken" type="password"/);
+  const tokenInputTag = indexHtml.match(/<input\b[^>]*\bid="ingestToken"[^>]*>/);
+  assert.ok(tokenInputTag, 'index.html must contain an <input> with id="ingestToken"');
+  assert.match(tokenInputTag[0], /\btype="password"/, '#ingestToken must be type="password"');
+  assert.ok(!/<div class="brand-title"[^>]*style=/.test(indexHtml), '.brand-title should not use inline style');
   assert.match(indexHtml, /Send Active Document to Jira/);
   assert.match(indexHtml, /<script src="main\.js"><\/script>/);
   for (const color of ['#1d2125', '#22272b', '#579dff']) assert.ok(indexHtml.toLowerCase().includes(color));
@@ -214,18 +249,17 @@ test('main.js loads in a sandbox without a DOM: exports helpers and does not boo
   assert.deepEqual(required, [], 'photoshop/uxp are only required when the panel boots');
 });
 
-test('extractPhotoshopTextLayers: exact (xPct, yPct, fontSize), skips hidden layers and hidden groups, walks nested groups', () => {
+test('extractPhotoshopTextLayers: exact (xPct, yPct, fontSize), skips hidden layers/groups, guards textItem access', () => {
   const { api } = loadPlugin();
   const { doc } = buildDocument();
-  const blocks = plain(api.extractPhotoshopTextLayers(doc));
-  console.log('Photoshop copyBlocks:', JSON.stringify(blocks));
+  const blocks = JSON.parse(JSON.stringify(api.extractPhotoshopTextLayers(doc)));
   assert.deepEqual(blocks, EXPECTED_BLOCKS);
   const allText = blocks.map((b) => b.text).join(' | ');
   assert.ok(!allText.includes('Hidden draft'), 'hidden text layer must be skipped');
   assert.ok(!allText.includes('no credit check'), 'children of a hidden group must be skipped');
 });
 
-test('extractPhotoshopTextLayers: safe fallbacks for missing size, missing bounds, \\r line breaks, and empty docs', () => {
+test('extractPhotoshopTextLayers: safe fallbacks for missing size, missing bounds, throwing textItem, \\r line breaks, and empty docs', () => {
   const { api } = loadPlugin();
   const doc = {
     width: 1000,
@@ -233,20 +267,21 @@ test('extractPhotoshopTextLayers: safe fallbacks for missing size, missing bound
     layers: [
       { kind: 'text', visible: true, textItem: { contents: 'Line one\rLine two', size: 12 }, bounds: { left: 0, top: 0, right: 100, bottom: 50 } },
       { kind: 'text', textItem: { contents: 'No bounds', characterStyle: {} } },
+      { kind: 'text', visible: true, get textItem() { throw new Error('broken textItem'); } },
       // No kind, but textItem.contents still marks a text layer.
       { visible: true, textItem: { contents: 'Edge', characterStyle: { size: -3 } }, bounds: { left: 990, top: 490, right: 1100, bottom: 600 } }
     ]
   };
-  assert.deepEqual(plain(api.extractPhotoshopTextLayers(doc)), [
+  assert.deepEqual(JSON.parse(JSON.stringify(api.extractPhotoshopTextLayers(doc))), [
     { text: 'Line one\nLine two', fontSize: 12, xPct: 5, yPct: 5 },
     { text: 'No bounds', fontSize: null, xPct: 50, yPct: 50 },
     { text: 'Edge', fontSize: null, xPct: 100, yPct: 100 }
   ]);
-  assert.deepEqual(plain(api.extractPhotoshopTextLayers({ width: 0, height: 0 })), []);
-  assert.deepEqual(plain(api.extractPhotoshopTextLayers(null)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(api.extractPhotoshopTextLayers({ width: 0, height: 0 }))), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(api.extractPhotoshopTextLayers(null))), []);
 });
 
-test('exportActiveDocument: saves a PNG copy in the temp folder inside executeAsModal and returns bytes + text layers', async () => {
+test('exportActiveDocument: saves PNG inside executeAsModal, returns bytes + text layers, and deletes temp file', async () => {
   const { doc, calls } = buildDocument();
   const ps = mockPhotoshop(doc);
   const uxp = mockUxp();
@@ -256,27 +291,60 @@ test('exportActiveDocument: saves a PNG copy in the temp folder inside executeAs
 
   assert.equal(ps.modal.length, 1, 'saveAs must run inside executeAsModal');
   assert.equal(calls.duplicate, 0, '960px documents are exported directly');
-  assert.deepEqual(plain(calls.saveAs), [{ entry: 'novacard_pro_hero_banner_v2.png', options: { compression: 6 }, asCopy: true, target: 'original' }]);
-  assert.deepEqual(plain(uxp.created[0].opts), { overwrite: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.saveAs)), [{ entry: 'novacard_pro_hero_banner_v2.png', options: { compression: 6 }, asCopy: true, target: 'original' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(uxp.created[0].opts)), { overwrite: true });
+  assert.equal(uxp.created[0].deleted, 1, 'temp PNG file must be deleted after export');
   assert.equal(out.filename, 'novacard_pro_hero_banner_v2.png');
   assert.equal(out.width, 960);
   assert.equal(out.height, 540);
   assert.ok(Buffer.from(out.bytes).equals(Buffer.from(PNG_BYTES)), 'bytes must be the exported PNG');
   assert.equal(Buffer.from(out.bytes.subarray(1, 4)).toString('latin1'), 'PNG');
-  assert.deepEqual(plain(out.copyBlocks), EXPECTED_BLOCKS);
+  assert.deepEqual(JSON.parse(JSON.stringify(out.copyBlocks)), EXPECTED_BLOCKS);
 });
 
-test('exportActiveDocument: documents wider than 960px are downscaled on a duplicate that is always closed', async () => {
-  const { doc, calls } = buildDocument({ width: 1920, height: 1080 });
+test('exportActiveDocument: scales wide/tall documents by max dimension and clamps 10000x4 to resizeImage(960, 1)', async () => {
   const { api } = loadPlugin();
-  const out = await api.exportActiveDocument(mockPhotoshop(doc), mockUxp());
-  assert.equal(calls.duplicate, 1);
-  assert.deepEqual(calls.resize, [[960, 540]]);
-  assert.equal(calls.saveAs[0].target, 'copy');
-  assert.equal(calls.closed, 1);
-  assert.equal(out.width, 1920, 'reported size is the original document size');
-  // Percentages are resolution-independent: same doc layout at 2x gives half the %.
-  assert.equal(out.copyBlocks[0].xPct, 15);
+
+  const wide = buildDocument({ width: 1920, height: 1080 });
+  const outWide = await api.exportActiveDocument(mockPhotoshop(wide.doc), mockUxp());
+  assert.equal(wide.calls.duplicate, 1);
+  assert.deepEqual(wide.calls.resize, [[960, 540]]);
+  assert.equal(wide.calls.saveAs[0].target, 'copy');
+  assert.equal(wide.calls.closed, 1);
+  assert.equal(outWide.width, 1920, 'reported size is the original document size');
+  assert.equal(outWide.copyBlocks[0].xPct, 15);
+
+  const tall = buildDocument({ width: 400, height: 1920 });
+  await api.exportActiveDocument(mockPhotoshop(tall.doc), mockUxp());
+  assert.deepEqual(tall.calls.resize, [[200, 960]]);
+  assert.equal(tall.calls.closed, 1);
+
+  const ribbon = buildDocument({ width: 10000, height: 4 });
+  await api.exportActiveDocument(mockPhotoshop(ribbon.doc), mockUxp());
+  assert.deepEqual(ribbon.calls.resize, [[960, 1]], 'resized height must clamp to at least 1px');
+  assert.equal(ribbon.calls.closed, 1);
+});
+
+test('exportActiveDocument: deletes temp PNG on failure (saveAs throw, empty PNG, oversized PNG)', async () => {
+  const { api } = loadPlugin();
+
+  const { doc: failDoc } = buildDocument();
+  failDoc.saveAs.png = async () => { throw new Error('disk full'); };
+  const uxpFail = mockUxp();
+  await assert.rejects(() => api.exportActiveDocument(mockPhotoshop(failDoc), uxpFail), { message: 'disk full' });
+  assert.equal(uxpFail.created[0].deleted, 1, 'temp file must be deleted when saveAs throws');
+
+  const { doc: emptyDoc } = buildDocument();
+  emptyDoc.saveAs.png = async (entry) => { entry.data = new Uint8Array(0); };
+  const uxpEmpty = mockUxp();
+  await assert.rejects(() => api.exportActiveDocument(mockPhotoshop(emptyDoc), uxpEmpty), { message: 'Photoshop exported an empty PNG.' });
+  assert.equal(uxpEmpty.created[0].deleted, 1, 'temp file must be deleted on empty PNG');
+
+  const { doc: bigDoc } = buildDocument();
+  bigDoc.saveAs.png = async (entry) => { entry.data = new Uint8Array(3 * 1024 * 1024 + 1); };
+  const uxpBig = mockUxp();
+  await assert.rejects(() => api.exportActiveDocument(mockPhotoshop(bigDoc), uxpBig), { message: 'Exported PNG exceeds the 3 MB PROOFLOCK limit.' });
+  assert.equal(uxpBig.created[0].deleted, 1, 'temp file must be deleted on oversized PNG');
 });
 
 test('exportActiveDocument: clean error when no document is open in Photoshop', async () => {
@@ -288,15 +356,6 @@ test('exportActiveDocument: clean error when no document is open in Photoshop', 
   const throwing = mockPhotoshop(null);
   throwing.app = { get activeDocument() { throw new Error('The object "current document" is not currently available.'); } };
   await assert.rejects(() => api.exportActiveDocument(throwing, mockUxp()), { message });
-});
-
-test('exportActiveDocument: empty or oversized exports fail with a clear message', async () => {
-  const { api } = loadPlugin();
-  const { doc } = buildDocument();
-  doc.saveAs.png = async (entry) => { entry.data = new Uint8Array(0); };
-  await assert.rejects(() => api.exportActiveDocument(mockPhotoshop(doc), mockUxp()), { message: 'Photoshop exported an empty PNG.' });
-  doc.saveAs.png = async (entry) => { entry.data = new Uint8Array(3 * 1024 * 1024 + 1); };
-  await assert.rejects(() => api.exportActiveDocument(mockPhotoshop(doc), mockUxp()), { message: 'Exported PNG exceeds the 3 MB PROOFLOCK limit.' });
 });
 
 test('buildIngestRequest payload passes validateIngestPayload and triggers findUndersizedDisclaimers (8.5px < 11px)', async () => {
@@ -331,10 +390,19 @@ test('buildIngestRequest payload passes validateIngestPayload and triggers findU
   assert.equal(findings[0].yPct, 93.7);
 });
 
-test('buildIngestRequest rejects URLs outside the manifest allowlist, bad issue keys, and empty tokens or bytes', () => {
+test('buildIngestRequest rejects URLs outside allowlist (including userinfo and non-default ports), bad issue keys, and empty tokens/bytes', () => {
   const { api } = loadPlugin();
   const base = { url: TRIGGER_URL, issueKey: 'MKT-7', token: 't0k', filename: 'a.png', bytes: new Uint8Array([1]), copyBlocks: [] };
-  for (const url of ['', 'not a url', 'http://1a2b3c.hello.atlassian-dev.net/x1/a', 'https://evil.example.com/x1', 'https://atlassian-dev.net.evil.com/x1']) {
+  const badUrls = [
+    '',
+    'not a url',
+    'http://1a2b3c.hello.atlassian-dev.net/x1/a',
+    'https://evil.example.com/x1',
+    'https://atlassian-dev.net.evil.com/x1',
+    'https://user:pass@1a2b3c.hello.atlassian-dev.net/x1/a',
+    'https://1a2b3c.hello.atlassian-dev.net:8443/x1/a'
+  ];
+  for (const url of badUrls) {
     assert.throws(() => api.buildIngestRequest({ ...base, url }), /Web Trigger URL/, url);
   }
   assert.throws(() => api.buildIngestRequest({ ...base, issueKey: 'mkt' }), /issue key/);
@@ -359,6 +427,7 @@ function fakeDocument() {
       const handlers = {};
       els[id] = {
         id,
+        type: id === 'ingestToken' ? 'password' : 'text',
         value: '',
         textContent: '',
         className: '',
@@ -374,10 +443,15 @@ function fakeDocument() {
 
 function fakeStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
-  return { map, getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, String(v)) };
+  return {
+    map,
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k)
+  };
 }
 
-test('panel: restores config, shows the active document, sends, and renders BLOCKED with the exact drift count', async () => {
+test('panel: restores config, shows active document, sends, renders BLOCKED, and disposes notification listener', async () => {
   const { api } = loadPlugin();
   const { doc } = buildDocument();
   const ps = mockPhotoshop(doc);
@@ -407,12 +481,13 @@ test('panel: restores config, shows the active document, sends, and renders BLOC
   assert.equal(els.ingestToken.value, 'f'.repeat(48));
   assert.equal(els.docName.textContent, 'NovaCard Pro / Hero Banner (v2).psd');
   assert.equal(els.docMeta.textContent, '960 x 540 px');
-  assert.deepEqual(plain(ps.listeners[0].events), ['open', 'close', 'select', 'make']);
+  assert.deepEqual(JSON.parse(JSON.stringify(ps.listeners[0].events)), ['open', 'close', 'select', 'make']);
 
   await panel.send();
 
   assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0].url, TRIGGER_URL);
+  assert.ok(fetchCalls[0].init.signal, 'fetch must pass an AbortController signal');
   assert.equal(validateIngestPayload(fetchCalls[0].init.body).ok, true);
   assert.equal(els.issueKey.value, 'MKT-7', 'issue key is normalized');
   assert.equal(JSON.parse(localStorage.getItem(api.STORAGE_KEY)).issueKey, 'MKT-7', 'normalized config is persisted');
@@ -424,6 +499,91 @@ test('panel: restores config, shows the active document, sends, and renders BLOC
   assert.match(els.statusMeta.textContent, /Attachment #10042/);
   assert.equal(els.sendBtn.disabled, false);
   assert.equal(els.sendBtn.textContent, 'Send Active Document to Jira');
+
+  panel.dispose();
+  assert.equal(ps.removedListeners.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(ps.removedListeners[0].events)), ['open', 'close', 'select', 'make']);
+  assert.equal(ps.removedListeners[0].fn, ps.listeners[0].fn);
+});
+
+test('panel: validates URL/issueKey/token BEFORE exporting active document', async () => {
+  const { api } = loadPlugin();
+  const { doc } = buildDocument();
+  const ps = mockPhotoshop(doc);
+  const uxp = mockUxp();
+  const document = fakeDocument();
+  const panel = api.startPanel({ document, localStorage: fakeStorage(), fetch: async () => { throw new Error('must not fetch'); }, ps, uxp });
+  const { els } = document;
+
+  els.webhookUrl.value = 'https://evil.example.com/x1';
+  els.issueKey.value = 'MKT-7';
+  els.ingestToken.value = 'tok';
+  await panel.send();
+  assert.equal(els.gateBadge.textContent, 'ERROR');
+  assert.equal(ps.modal.length, 0, 'executeAsModal must not run on invalid URL');
+  assert.equal(uxp.created.length, 0, 'temp file must not be created on invalid URL');
+
+  els.webhookUrl.value = TRIGGER_URL;
+  els.ingestToken.value = '   ';
+  await panel.send();
+  assert.equal(els.gateBadge.textContent, 'ERROR');
+  assert.equal(ps.modal.length, 0, 'executeAsModal must not run on empty token');
+  assert.equal(uxp.created.length, 0, 'temp file must not be created on empty token');
+});
+
+test('panel: handles localStorage.setItem throw, JSON null response, timeout, Show/Hide toggle, and Clear credentials', async () => {
+  const { api, warnings } = loadPlugin();
+  const { doc } = buildDocument();
+  const ps = mockPhotoshop(doc);
+  const document = fakeDocument();
+  const brokenStorage = {
+    getItem: () => null,
+    setItem: () => { throw new Error('quota exceeded'); },
+    removeItem: () => { throw new Error('storage locked'); }
+  };
+
+  let fetchImpl = async () => ({ ok: true, status: 200, json: async () => null });
+  const panel = api.startPanel({ document, localStorage: brokenStorage, fetch: (...args) => fetchImpl(...args), ps, uxp: mockUxp() });
+  const { els } = document;
+
+  els.webhookUrl.value = TRIGGER_URL;
+  els.issueKey.value = 'MKT-7';
+  els.ingestToken.value = 'tok';
+
+  // localStorage.setItem throw must not break change handler or send().
+  els.webhookUrl.handlers.change();
+  assert.ok(warnings.length >= 1, 'localStorage.setItem failure must warn');
+
+  // JSON null response must render clean error without TypeError.
+  await panel.send();
+  assert.equal(els.gateBadge.textContent, 'ERROR');
+  assert.equal(els.statusDetail.textContent, 'Upload failed with HTTP 200');
+
+  // Fetch timeout (AbortError)
+  fetchImpl = async () => {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    throw err;
+  };
+  await panel.send();
+  assert.equal(els.gateBadge.textContent, 'ERROR');
+  assert.match(els.statusDetail.textContent, /timed out/i);
+
+  // Show/Hide toggle
+  assert.equal(els.ingestToken.type, 'password');
+  els.toggleTokenBtn.handlers.click();
+  assert.equal(els.ingestToken.type, 'text');
+  assert.equal(els.toggleTokenBtn.textContent, 'Hide');
+  els.toggleTokenBtn.handlers.click();
+  assert.equal(els.ingestToken.type, 'password');
+  assert.equal(els.toggleTokenBtn.textContent, 'Show');
+
+  // Clear credentials
+  els.clearBtn.handlers.click();
+  assert.equal(els.webhookUrl.value, '');
+  assert.equal(els.issueKey.value, '');
+  assert.equal(els.ingestToken.value, '');
+  assert.equal(els.gateBadge.textContent, 'READY');
 });
 
 test('panel: CLEARED gate, config saved on change, and clean errors for no document and HTTP failures', async () => {

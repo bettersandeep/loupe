@@ -155,8 +155,14 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
+    .card-actions {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 10px;
+    }
+
     .ghost-btn {
-      padding: 0 10px;
+      padding: 4px 10px;
       border-radius: 7px;
       border: 1px solid var(--border);
       background: var(--surface-2);
@@ -325,6 +331,9 @@
         <button id="toggleTokenBtn" type="button" class="ghost-btn">Show</button>
       </div>
     </div>
+    <div class="card-actions">
+      <button id="clearBtn" type="button" class="ghost-btn">Clear credentials</button>
+    </div>
   </div>
 
   <button id="sendBtn" type="button" class="primary-btn">
@@ -341,14 +350,16 @@
   </div>
 
   <div class="footer-note">
-    Exports PNG (~960px) + visible text layers directly into your Jira issue.
+    Exports PNG (max 960px) + visible text layers directly into your Jira issue.
   </div>
 
   <script>
+    const FETCH_TIMEOUT_MS = 30000;
     const urlInput = document.getElementById('webhookUrl');
     const issueInput = document.getElementById('issueKey');
     const tokenInput = document.getElementById('ingestToken');
     const toggleTokenBtn = document.getElementById('toggleTokenBtn');
+    const clearBtn = document.getElementById('clearBtn');
     const sendBtn = document.getElementById('sendBtn');
     const selectionName = document.getElementById('selectionName');
     const selectionMeta = document.getElementById('selectionMeta');
@@ -359,7 +370,26 @@
     const statusMeta = document.getElementById('statusMeta');
 
     let busy = false;
-    let currentSelection = null;
+    let pendingCredentials = null;
+
+    function validateTriggerUrl(rawUrl) {
+      let parsed;
+      try {
+        parsed = new URL(String(rawUrl || '').trim());
+      } catch (err) {
+        return null;
+      }
+      if (
+        parsed.protocol !== 'https:' ||
+        !parsed.hostname.endsWith('.atlassian-dev.net') ||
+        parsed.username ||
+        parsed.password ||
+        parsed.port
+      ) {
+        return null;
+      }
+      return parsed.href;
+    }
 
     function saveConfig() {
       parent.postMessage(
@@ -408,19 +438,31 @@
       toggleTokenBtn.textContent = isPassword ? 'Hide' : 'Show';
     });
 
+    clearBtn.addEventListener('click', () => {
+      urlInput.value = '';
+      issueInput.value = '';
+      tokenInput.value = '';
+      pendingCredentials = null;
+      saveConfig();
+      statusBox.className = 'status-box';
+      statusTitle.textContent = 'Status';
+      gateBadge.textContent = 'READY';
+      statusDetail.textContent = '';
+      statusMeta.textContent = '';
+    });
+
     [urlInput, issueInput, tokenInput].forEach((el) => {
       el.addEventListener('change', saveConfig);
-      el.addEventListener('blur', saveConfig);
     });
 
     sendBtn.addEventListener('click', () => {
       if (busy) return;
-      const url = urlInput.value.trim();
+      const url = validateTriggerUrl(urlInput.value);
       const issueKey = issueInput.value.trim().toUpperCase();
       const token = tokenInput.value.trim();
 
-      if (!url || !/^https?:\/\//i.test(url)) {
-        setStatus('error', 'Missing Web Trigger URL', 'ERROR', 'Paste your PROOFLOCK Web Trigger URL from Jira.', '');
+      if (!url) {
+        setStatus('error', 'Invalid Web Trigger URL', 'ERROR', 'Paste your PROOFLOCK Web Trigger URL (https://...atlassian-dev.net/...).', '');
         return;
       }
       if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
@@ -433,50 +475,75 @@
       }
 
       issueInput.value = issueKey;
+      pendingCredentials = { url, issueKey, token };
       saveConfig();
       setBusy(true, 'Exporting PNG & text layers...');
       parent.postMessage({ pluginMessage: { type: 'export-selection' } }, '*');
     });
 
-    async function postProofToForge(exportMsg) {
-      const url = urlInput.value.trim();
-      const issueKey = issueInput.value.trim().toUpperCase();
-      const token = tokenInput.value.trim();
+    async function postProofToForge(exportMsg, credentials) {
+      const creds = credentials || pendingCredentials;
+      pendingCredentials = null;
 
       setBusy(true, 'Uploading proof to Jira...');
-      const base64Data = uint8ToBase64(exportMsg.bytes);
-      const payload = {
-        issueKey,
-        token,
-        filename: exportMsg.filename,
-        mimeType: 'image/png',
-        base64Data,
-        source: 'Figma Plugin',
-        copyBlocks: exportMsg.copyBlocks || []
-      };
-
+      let timer = null;
       try {
+        if (!creds || !creds.url || !creds.issueKey || !creds.token) {
+          throw new Error('Missing validated credentials. Click Send again.');
+        }
+        if (!exportMsg || !exportMsg.bytes || exportMsg.bytes.length === 0) {
+          throw new Error('Exported PNG is empty.');
+        }
+
+        const base64Data = uint8ToBase64(exportMsg.bytes);
+        const payload = {
+          issueKey: creds.issueKey,
+          token: creds.token,
+          filename: exportMsg.filename,
+          mimeType: 'image/png',
+          base64Data,
+          source: 'Figma Plugin',
+          copyBlocks: exportMsg.copyBlocks || []
+        };
+
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        if (controller) {
+          timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+        }
+
         // Uses text/plain with JSON payload + in-body token so Figma's sandboxed iframe
         // sends a CORS simple request without failing on preflight gateways, while the
         // Forge webtrigger also supports JSON + Authorization: Bearer and OPTIONS 204.
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'text/plain;charset=UTF-8'
-          },
-          body: JSON.stringify(payload)
-        });
-
-        const data = await res.json().catch(() => ({ ok: false, error: 'Invalid JSON response (' + res.status + ')' }));
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'Upload failed with HTTP ' + res.status);
+        let res;
+        try {
+          res = await fetch(creds.url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'text/plain;charset=UTF-8'
+            },
+            body: JSON.stringify(payload),
+            signal: controller ? controller.signal : undefined
+          });
+        } catch (fetchErr) {
+          if (fetchErr && fetchErr.name === 'AbortError') {
+            throw new Error('Request timed out after 30s. Check your network and try again.');
+          }
+          throw fetchErr;
         }
 
-        const allowed = Boolean(data.gate && data.gate.allowed);
+        const data = await res.json().catch(() => ({ ok: false, error: 'Invalid JSON response (' + res.status + ')' }));
+        if (!res.ok || !data || !data.ok) {
+          throw new Error((data && data.error) || 'Upload failed with HTTP ' + res.status);
+        }
+
+        const gate = (data && data.gate) || {};
+        const allowed = Boolean(gate.allowed);
+        const drift = Number(gate.violationCount) || 0;
+        const blockers = Number(gate.blockerPinCount) || 0;
         const gateLabel = allowed ? 'CLEARED' : 'BLOCKED';
         const kind = allowed ? 'cleared' : 'blocked';
-        const summary = (data.gate && data.gate.summary) || 'Proof ingested into Jira.';
-        const meta = `Issue: ${data.issueKey} · Attachment #${data.attachmentId} · ${data.copyBlockCount || 0} text layer(s)`;
+        const summary = gate.summary || 'Proof ingested into Jira.';
+        const meta = `Issue: ${data.issueKey} - Attachment #${data.attachmentId} - ${drift} drift violation(s) - ${blockers} blocker pin(s) - ${data.copyBlockCount || 0} text layer(s)`;
 
         setStatus(kind, 'Sent to PROOFLOCK', gateLabel, summary, meta);
         parent.postMessage(
@@ -502,6 +569,7 @@
           '*'
         );
       } finally {
+        if (timer !== null) clearTimeout(timer);
         setBusy(false, 'Send Selected Frame to Jira');
       }
     }
@@ -518,10 +586,10 @@
       }
 
       if (msg.type === 'selection-changed') {
-        currentSelection = msg.selection || null;
-        if (currentSelection) {
-          selectionName.textContent = currentSelection.name;
-          selectionMeta.textContent = `${currentSelection.type} · ${currentSelection.width}×${currentSelection.height}`;
+        const selection = msg.selection || null;
+        if (selection) {
+          selectionName.textContent = selection.name;
+          selectionMeta.textContent = `${selection.type} - ${selection.width}x${selection.height}`;
         } else {
           selectionName.textContent = 'No frame selected';
           selectionMeta.textContent = 'Select a Frame';
@@ -530,13 +598,14 @@
       }
 
       if (msg.type === 'export-error') {
+        pendingCredentials = null;
         setBusy(false, 'Send Selected Frame to Jira');
         setStatus('error', 'Export Failed', 'ERROR', msg.error || 'Could not export selection.', '');
         return;
       }
 
       if (msg.type === 'export-ready') {
-        postProofToForge(msg);
+        postProofToForge(msg, pendingCredentials);
       }
     };
   </script>

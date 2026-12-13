@@ -1,6 +1,8 @@
 figma.showUI(__html__, { width: 380, height: 560, themeColors: true });
 
 const STORAGE_KEY = 'prooflock_ingest_config_v1';
+const MAX_EXPORT_DIM = 960;
+const MAX_INGEST_BYTES = 3 * 1024 * 1024;
 
 function pickExportableNode() {
   const selection = figma.currentPage.selection || [];
@@ -27,12 +29,33 @@ function summarizeNode(node) {
 function sanitizeFilename(name) {
   const stem = String(name || 'figma_frame')
     .trim()
+    .replace(/\.[a-z0-9]{2,5}$/i, '')
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 100);
-  const base = stem || 'figma_frame';
-  return base.endsWith('.png') ? base : `${base}.png`;
+  return `${stem || 'figma_frame'}.png`;
+}
+
+function readTextFontSize(node) {
+  if (typeof node.fontSize === 'number' && Number.isFinite(node.fontSize) && node.fontSize > 0) {
+    return node.fontSize;
+  }
+  if (node.fontSize === figma.mixed && typeof node.getStyledTextSegments === 'function') {
+    try {
+      const segments = node.getStyledTextSegments(['fontSize']) || [];
+      let minSize = null;
+      for (const seg of segments) {
+        if (seg && typeof seg.fontSize === 'number' && Number.isFinite(seg.fontSize) && seg.fontSize > 0) {
+          if (minSize === null || seg.fontSize < minSize) minSize = seg.fontSize;
+        }
+      }
+      return minSize;
+    } catch (err) {
+      return null;
+    }
+  }
+  return null;
 }
 
 function collectTextBlocks(rootNode, rootBox) {
@@ -53,7 +76,7 @@ function collectTextBlocks(rootNode, rootBox) {
           xPct = Math.max(0, Math.min(100, Number((((cx - rootBox.x) / rootBox.width) * 100).toFixed(1))));
           yPct = Math.max(0, Math.min(100, Number((((cy - rootBox.y) / rootBox.height) * 100).toFixed(1))));
         }
-        const fontSize = typeof node.fontSize === 'number' ? node.fontSize : null;
+        const fontSize = readTextFontSize(node);
         blocks.push({ text, fontSize, xPct, yPct });
       }
     }
@@ -87,6 +110,7 @@ async function init() {
       config: saved || { url: '', issueKey: '', token: '' }
     });
   } catch (err) {
+    console.warn('PROOFLOCK: failed to read clientStorage:', err);
     figma.ui.postMessage({
       type: 'config-loaded',
       config: { url: '', issueKey: '', token: '' }
@@ -110,7 +134,7 @@ figma.ui.onmessage = async (msg) => {
         token: String(config.token || '').trim()
       });
     } catch (err) {
-      // Ignore clientStorage failures in restricted environments
+      console.warn('PROOFLOCK: failed to write clientStorage:', err);
     }
     return;
   }
@@ -130,20 +154,48 @@ figma.ui.onmessage = async (msg) => {
       return;
     }
 
+    if (node.visible === false) {
+      figma.ui.postMessage({
+        type: 'export-error',
+        error: 'The selected layer is hidden. Make it visible before sending to PROOFLOCK.'
+      });
+      return;
+    }
+
     try {
       const box = node.absoluteBoundingBox || {
         x: 0,
         y: 0,
-        width: typeof node.width === 'number' ? node.width : 960,
+        width: typeof node.width === 'number' ? node.width : MAX_EXPORT_DIM,
         height: typeof node.height === 'number' ? node.height : 540
       };
 
-      const constraint =
-        box.width > 960
-          ? { type: 'WIDTH', value: 960 }
-          : { type: 'SCALE', value: 1 };
+      const boxW = box.width || 0;
+      const boxH = box.height || 0;
+      let constraint = { type: 'SCALE', value: 1 };
+      if (Math.max(boxW, boxH) > MAX_EXPORT_DIM) {
+        constraint =
+          boxW >= boxH
+            ? { type: 'WIDTH', value: MAX_EXPORT_DIM }
+            : { type: 'HEIGHT', value: MAX_EXPORT_DIM };
+      }
 
       const bytes = await node.exportAsync({ format: 'PNG', constraint });
+      if (!bytes || bytes.length === 0) {
+        figma.ui.postMessage({
+          type: 'export-error',
+          error: 'Figma exported an empty PNG.'
+        });
+        return;
+      }
+      if (bytes.length > MAX_INGEST_BYTES) {
+        figma.ui.postMessage({
+          type: 'export-error',
+          error: 'Exported PNG exceeds the 3 MB PROOFLOCK limit.'
+        });
+        return;
+      }
+
       const copyBlocks = collectTextBlocks(node, box);
       const filename = sanitizeFilename(node.name);
 
@@ -151,8 +203,6 @@ figma.ui.onmessage = async (msg) => {
         type: 'export-ready',
         filename,
         bytes,
-        width: Math.round(box.width || 0),
-        height: Math.round(box.height || 0),
         copyBlocks
       });
     } catch (err) {
