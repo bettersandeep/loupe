@@ -1,6 +1,80 @@
 // Pure backend helpers (zero Forge runtime dependencies so they are directly unit-testable)
 import crypto from 'node:crypto';
 
+export const ISSUE_KEY_RX = /^[A-Z][A-Z0-9_]*-\d+$/;
+export const PROJECT_KEY_RX = /^[A-Z][A-Z0-9_]*$/;
+
+export const PROOF_EXT_BY_MIME = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/pdf': 'pdf'
+};
+
+export const PROOF_MIME_BY_EXT = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  pdf: 'application/pdf'
+};
+
+export const ALLOWED_PROOF_MIMES = new Set(Object.keys(PROOF_EXT_BY_MIME));
+
+export function normalizeIssueKey(value) {
+  const key = typeof value === 'string' ? value.trim().toUpperCase() : '';
+  return ISSUE_KEY_RX.test(key) ? key : '';
+}
+
+export function normalizeProjectKey(value) {
+  const key = typeof value === 'string' ? value.trim().toUpperCase() : '';
+  return PROJECT_KEY_RX.test(key) ? key : '';
+}
+
+export function normalizeProofMime(contentType) {
+  const raw = Array.isArray(contentType) ? contentType[0] : contentType;
+  const mime = String(raw || '').split(';')[0].trim().toLowerCase();
+  const normalized = mime === 'image/jpg' ? 'image/jpeg' : mime;
+  return ALLOWED_PROOF_MIMES.has(normalized) ? normalized : '';
+}
+
+export function matchesMagicBytes(buffer, mimeType) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
+  switch (mimeType) {
+    case 'image/png':
+      return (
+        buffer.length >= 8 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47 &&
+        buffer[4] === 0x0d &&
+        buffer[5] === 0x0a &&
+        buffer[6] === 0x1a &&
+        buffer[7] === 0x0a
+      );
+    case 'image/jpeg':
+      return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    case 'image/webp':
+      return (
+        buffer.length >= 12 &&
+        buffer.toString('ascii', 0, 4) === 'RIFF' &&
+        buffer.toString('ascii', 8, 12) === 'WEBP'
+      );
+    case 'image/gif': {
+      if (buffer.length < 6) return false;
+      const head = buffer.toString('ascii', 0, 6);
+      return head === 'GIF87a' || head === 'GIF89a';
+    }
+    case 'application/pdf':
+      return buffer.length >= 5 && buffer.toString('ascii', 0, 5) === '%PDF-';
+    default:
+      return false;
+  }
+}
+
 export function isPdfAttachment(att) {
   if (!att || typeof att !== 'object') return false;
   const mime = String(att.mimeType || '').toLowerCase();
@@ -19,10 +93,6 @@ export function isProofAttachment(att) {
   );
 }
 
-export function getProofAttachmentKind(att) {
-  return isPdfAttachment(att) ? 'pdf' : 'image';
-}
-
 export function normalizeCopyBlocks(blocks) {
   if (!Array.isArray(blocks)) return [];
   return blocks
@@ -34,9 +104,6 @@ export function normalizeCopyBlocks(blocks) {
         xPct: clampPct(b.xPct),
         yPct: clampPct(b.yPct)
       };
-      // fontSize is optional (the Figma plugin sends the exact px size of each text layer).
-      // Keep it only when it is a real positive number, so the legibility rule never
-      // fires on junk input such as "8px", null, or a negative value.
       if (typeof b.fontSize === 'number' && Number.isFinite(b.fontSize) && b.fontSize > 0) {
         block.fontSize = Number(b.fontSize.toFixed(2));
       }
@@ -44,13 +111,9 @@ export function normalizeCopyBlocks(blocks) {
     });
 }
 
-// Legal copy must stay legible: any disclaimer-like text layer smaller than this is a blocker.
 export const MIN_DISCLAIMER_FONT_PX = 11;
 const DISCLAIMER_TEXT_RX = /disclaimer|terms|\bAPR\b|FDIC|subject\s+to\s+approval/i;
 
-// Returns one Compliance Blocker finding per disclaimer block whose known fontSize is below
-// 11px. Blocks without a fontSize (e.g. PDF/OCR extraction) are skipped, because we cannot
-// measure them. Each finding is pinned at the block's own (xPct, yPct) on the proof.
 export function findUndersizedDisclaimers(blocks) {
   if (!Array.isArray(blocks)) return [];
   return blocks
@@ -76,15 +139,95 @@ export function findUndersizedDisclaimers(blocks) {
     }));
 }
 
-// Clamp a percentage to 0-100 (1 decimal). Only non-numeric input falls back to 50 (center),
-// so a block that sits exactly on the left/top edge (0) keeps its real position.
 function clampPct(value) {
   const n = Number(value);
   if (value === null || value === '' || !Number.isFinite(n)) return 50;
   return Number(Math.max(0, Math.min(100, n)).toFixed(1));
 }
 
-export function extractAddedAttachmentNames(changelogItems) {
+export function validateFreezeZones(zones) {
+  if (!Array.isArray(zones)) {
+    throw new Error('freezeZones must be an array');
+  }
+  if (zones.length > 100) {
+    throw new Error('freezeZones exceeds maximum of 100 zones');
+  }
+  return zones.map((z, idx) => {
+    if (!z || typeof z !== 'object' || Array.isArray(z)) {
+      throw new Error(`Invalid freezeZone at index ${idx}`);
+    }
+    if (typeof z.id !== 'string' || z.id.trim().length === 0) {
+      throw new Error(`freezeZone at index ${idx} requires a string id`);
+    }
+    if (typeof z.label !== 'string' || z.label.trim().length === 0) {
+      throw new Error(`freezeZone at index ${idx} requires a string label`);
+    }
+    for (const field of ['xPct', 'yPct', 'wPct', 'hPct']) {
+      if (z[field] !== undefined) {
+        if (typeof z[field] !== 'number' || !Number.isFinite(z[field]) || z[field] < 0 || z[field] > 100) {
+          throw new Error(`freezeZone ${z.id} has invalid ${field}`);
+        }
+      }
+    }
+    if (z.wPct !== undefined && z.wPct <= 0) {
+      throw new Error(`freezeZone ${z.id} must have wPct > 0`);
+    }
+    if (z.hPct !== undefined && z.hPct <= 0) {
+      throw new Error(`freezeZone ${z.id} must have hPct > 0`);
+    }
+    if (z.driftPct !== undefined && (typeof z.driftPct !== 'number' || !Number.isFinite(z.driftPct) || z.driftPct < 0)) {
+      throw new Error(`freezeZone ${z.id} has invalid driftPct`);
+    }
+    if (z.tolerancePct !== undefined && (typeof z.tolerancePct !== 'number' || !Number.isFinite(z.tolerancePct) || z.tolerancePct < 0)) {
+      throw new Error(`freezeZone ${z.id} has invalid tolerancePct`);
+    }
+    if (z.violated !== undefined && typeof z.violated !== 'boolean') {
+      throw new Error(`freezeZone ${z.id} violated must be a boolean`);
+    }
+    return {
+      ...z,
+      id: z.id.trim().slice(0, 120),
+      label: z.label.trim().slice(0, 160)
+    };
+  });
+}
+
+const VALID_PIN_SEVERITIES = new Set(['blocker', 'info', 'warning']);
+
+export function validatePins(pins) {
+  if (!Array.isArray(pins)) {
+    throw new Error('pins must be an array');
+  }
+  if (pins.length > 500) {
+    throw new Error('pins exceeds maximum of 500 pins');
+  }
+  return pins.map((p, idx) => {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) {
+      throw new Error(`Invalid pin at index ${idx}`);
+    }
+    if (typeof p.id !== 'string' || p.id.trim().length === 0) {
+      throw new Error(`pin at index ${idx} requires a string id`);
+    }
+    if (p.severity !== undefined && !VALID_PIN_SEVERITIES.has(p.severity)) {
+      throw new Error(`pin ${p.id} has invalid severity`);
+    }
+    if (p.resolved !== undefined && typeof p.resolved !== 'boolean') {
+      throw new Error(`pin ${p.id} resolved must be a boolean`);
+    }
+    for (const field of ['xPct', 'yPct']) {
+      if (p[field] !== undefined && (typeof p[field] !== 'number' || !Number.isFinite(p[field]) || p[field] < 0 || p[field] > 100)) {
+        throw new Error(`pin ${p.id} has invalid ${field}`);
+      }
+    }
+    return {
+      ...p,
+      id: p.id.trim().slice(0, 120),
+      severity: p.severity || 'info'
+    };
+  });
+}
+
+export function extractAddedAttachments(changelogItems) {
   if (!Array.isArray(changelogItems)) return [];
   return changelogItems
     .filter(
@@ -94,7 +237,14 @@ export function extractAddedAttachmentNames(changelogItems) {
         typeof item.toString === 'string' &&
         item.toString.trim().length > 0
     )
-    .map((item) => item.toString.trim());
+    .map((item) => ({
+      id: item.to != null ? String(item.to).trim() : null,
+      name: item.toString.trim()
+    }));
+}
+
+export function extractAddedAttachmentNames(changelogItems) {
+  return extractAddedAttachments(changelogItems).map((entry) => entry.name);
 }
 
 export function appendPinReply(pins, { pinId, text, author, now, id } = {}) {
@@ -108,7 +258,7 @@ export function appendPinReply(pins, { pinId, text, author, now, id } = {}) {
 
   const createdAt = now || new Date().toISOString();
   const reply = {
-    id: id || `reply-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: id || `reply-${crypto.randomUUID()}`,
     author: (typeof author === 'string' && author.trim()) || 'Reviewer',
     text: cleanText,
     createdAt
@@ -185,27 +335,8 @@ export function buildAdfDescription(lines) {
   };
 }
 
-// 3 MB raw becomes ~4 MB once base64-encoded, which keeps the whole JSON request safely
-// inside Forge's 5 MB webtrigger payload ceiling.
+// 3 MB raw becomes ~4 MB once base64-encoded, which stays inside Forge's 5 MB webtrigger ceiling.
 export const MAX_INGEST_BYTES = 3 * 1024 * 1024;
-
-const INGEST_MIME_BY_EXT = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.pdf': 'application/pdf'
-};
-
-const ALLOWED_INGEST_MIMES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/webp',
-  'application/pdf'
-]);
-
-const ISSUE_KEY_RX = /^[A-Z][A-Z0-9_]*-\d+$/;
 
 function bearerToken(authHeader) {
   const rawAuth = Array.isArray(authHeader) ? authHeader[0] : authHeader;
@@ -214,14 +345,7 @@ function bearerToken(authHeader) {
   return bearerMatch ? bearerMatch[1].trim() : '';
 }
 
-// Returns the upper-cased issue key, or '' when it is not a valid Jira key.
-function normalizeIssueKey(value) {
-  const key = typeof value === 'string' ? value.trim().toUpperCase() : '';
-  return ISSUE_KEY_RX.test(key) ? key : '';
-}
-
-// Strips any directory part and header-injection characters (quotes, CR/LF, NUL).
-function sanitizeIngestFilename(value) {
+export function sanitizeFilename(value) {
   const raw = typeof value === 'string' ? value.trim() : '';
   return raw
     .replace(/^.*[\\/]/, '')
@@ -243,10 +367,7 @@ export function verifyIngestToken(providedToken, expectedToken) {
   return crypto.timingSafeEqual(a, b);
 }
 
-// Step 1 of ingest (runs BEFORE any file validation): parse the body and extract the
-// credentials. Returns 401 for a missing token or an invalid issueKey, so an
-// unauthenticated caller learns nothing about which file fields are wrong.
-// Only a body that is not a JSON object returns 400, because there is no token to read.
+// Step 1 of JSON ingest (runs BEFORE any file validation): parse the body and extract credentials.
 export function parseIngestAuth(body, authHeader) {
   let parsed = body;
   if (typeof body === 'string') {
@@ -284,35 +405,34 @@ export function parseIngestAuth(body, authHeader) {
   return { ok: true, value: { parsed, issueKey: rawIssueKey, token } };
 }
 
-// Step 2 of ingest (call ONLY after the token is verified): validate the file fields of an
-// already-parsed body object.
+// Step 2 of JSON ingest (call ONLY after the token is verified): validate file fields and magic bytes.
 export function validateIngestFile(parsed) {
-  const sanitizedFilename = sanitizeIngestFilename(parsed.filename);
+  const sanitizedFilename = sanitizeFilename(parsed.filename);
   if (!sanitizedFilename) {
     return { ok: false, status: 400, error: 'filename is required.' };
   }
 
-  const extMatch = sanitizedFilename.toLowerCase().match(/\.(png|jpe?g|webp|pdf)$/);
-  const extMime = extMatch ? INGEST_MIME_BY_EXT[`.${extMatch[1]}`] : null;
+  const extMatch = sanitizedFilename.toLowerCase().match(/\.([a-z0-9]+)$/);
+  const extMime = extMatch ? PROOF_MIME_BY_EXT[extMatch[1]] || null : null;
   const rawMime = typeof parsed.mimeType === 'string' ? parsed.mimeType.trim().toLowerCase() : '';
   let resolvedMime = '';
 
   if (rawMime) {
-    if (!ALLOWED_INGEST_MIMES.has(rawMime)) {
+    resolvedMime = normalizeProofMime(rawMime);
+    if (!resolvedMime) {
       return {
         ok: false,
         status: 400,
-        error: 'Unsupported mimeType. Allowed: image/png, image/jpeg, image/webp, application/pdf.'
+        error: 'Unsupported mimeType. Allowed: image/png, image/jpeg, image/webp, image/gif, application/pdf.'
       };
     }
-    resolvedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   } else if (extMime) {
     resolvedMime = extMime;
   } else {
     return {
       ok: false,
       status: 400,
-      error: 'Unsupported file type. Allowed extensions: .png, .jpg, .jpeg, .webp, .pdf.'
+      error: 'Unsupported file type. Allowed extensions: .png, .jpg, .jpeg, .webp, .gif, .pdf.'
     };
   }
 
@@ -352,6 +472,13 @@ export function validateIngestFile(parsed) {
       error: 'Attachment exceeds maximum allowed size of 3 MB.'
     };
   }
+  if (!matchesMagicBytes(buffer, resolvedMime)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `File content does not match declared type (${resolvedMime}).`
+    };
+  }
 
   const source =
     typeof parsed.source === 'string' && parsed.source.trim().length > 0
@@ -375,8 +502,6 @@ export function validateIngestFile(parsed) {
   };
 }
 
-// Convenience wrapper: both steps in order (auth first, then file validation).
-// The webtrigger runs the steps separately so it can verify the token in between.
 export function validateIngestPayload(body, authHeader) {
   const auth = parseIngestAuth(body, authHeader);
   if (!auth.ok) return auth;
@@ -388,48 +513,10 @@ export function validateIngestPayload(body, authHeader) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Raw binary ingest (Zapier, Make, n8n, Power Automate, CI pipelines, cloud drives)
-// ---------------------------------------------------------------------------
-// The file bytes are the whole request body and the metadata travels in headers:
-//   Content-Type: image/png | image/jpeg | image/webp | image/gif | application/pdf
-//   Authorization: Bearer <token>  (or X-ProofLock-Token: <token>)
-//   X-ProofLock-Issue: MKT-1
-//   X-ProofLock-Filename: campaign_v2.png   (optional, defaults to proof_upload.<ext>)
-//   X-ProofLock-Source: zapier              (optional, defaults to binary-webhook)
-
-const RAW_INGEST_EXT_BY_MIME = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'application/pdf': 'pdf'
-};
-
-const RAW_INGEST_MIME_BY_EXT = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  webp: 'image/webp',
-  gif: 'image/gif',
-  pdf: 'application/pdf'
-};
-
-/**
- * Returns the normalized mime type when the Content-Type header selects raw binary mode
- * (parameters such as "; charset=binary" are ignored), or '' for JSON / anything else.
- */
 export function getRawIngestMime(contentType) {
-  const raw = Array.isArray(contentType) ? contentType[0] : contentType;
-  const mime = String(raw || '').split(';')[0].trim().toLowerCase();
-  const normalized = mime === 'image/jpg' ? 'image/jpeg' : mime;
-  return RAW_INGEST_EXT_BY_MIME[normalized] ? normalized : '';
+  return normalizeProofMime(contentType);
 }
 
-/**
- * Step 1 of raw binary ingest (runs BEFORE the body is touched): read the token and issue
- * key from headers. Any problem is a 401, the same as the JSON path.
- */
 export function parseRawIngestAuth({ authorization, tokenHeader, issueHeader } = {}) {
   const rawTokenHeader = Array.isArray(tokenHeader) ? tokenHeader[0] : tokenHeader;
   const token =
@@ -452,9 +539,6 @@ export function parseRawIngestAuth({ authorization, tokenHeader, issueHeader } =
   return { ok: true, value: { issueKey, token } };
 }
 
-// Converts any webtrigger body shape to a Buffer: Buffer / Uint8Array / ArrayBuffer as-is,
-// a string flagged isBase64Encoded is base64-decoded, any other string is read as latin1
-// (one byte per char, which is how binary bodies arrive as JS strings).
 function rawBodyToBuffer(body, isBase64Encoded) {
   if (Buffer.isBuffer(body)) return body;
   if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
@@ -465,13 +549,8 @@ function rawBodyToBuffer(body, isBase64Encoded) {
   return Buffer.alloc(0);
 }
 
-/**
- * Step 2 of raw binary ingest (call ONLY after the token is verified): decode the body,
- * enforce the 3 MB limit, and resolve filename + source from headers.
- * `mimeType` must come from getRawIngestMime().
- */
 export function validateRawIngestFile({ body, isBase64Encoded, mimeType, filename, source } = {}) {
-  const ext = RAW_INGEST_EXT_BY_MIME[mimeType];
+  const ext = PROOF_EXT_BY_MIME[mimeType];
   if (!ext) {
     return {
       ok: false,
@@ -480,10 +559,10 @@ export function validateRawIngestFile({ body, isBase64Encoded, mimeType, filenam
     };
   }
 
-  let resolvedFilename = sanitizeIngestFilename(Array.isArray(filename) ? filename[0] : filename);
+  let resolvedFilename = sanitizeFilename(Array.isArray(filename) ? filename[0] : filename);
   if (!resolvedFilename) resolvedFilename = `proof_upload.${ext}`;
   const extMatch = resolvedFilename.toLowerCase().match(/\.([a-z0-9]+)$/);
-  const extMime = extMatch ? RAW_INGEST_MIME_BY_EXT[extMatch[1]] : null;
+  const extMime = extMatch ? PROOF_MIME_BY_EXT[extMatch[1]] || null : null;
   if (extMime && extMime !== mimeType) {
     return {
       ok: false,
@@ -491,7 +570,6 @@ export function validateRawIngestFile({ body, isBase64Encoded, mimeType, filenam
       error: `X-ProofLock-Filename extension (${extMime}) does not match Content-Type (${mimeType}).`
     };
   }
-  // Jira and the Light-Table pick the viewer from the extension, so always end with a real one.
   if (!extMime) resolvedFilename = `${resolvedFilename.slice(0, 175)}.${ext}`;
 
   const buffer = rawBodyToBuffer(body, isBase64Encoded);
@@ -500,6 +578,13 @@ export function validateRawIngestFile({ body, isBase64Encoded, mimeType, filenam
   }
   if (buffer.length > MAX_INGEST_BYTES) {
     return { ok: false, status: 413, error: 'Attachment exceeds maximum allowed size of 3 MB.' };
+  }
+  if (!matchesMagicBytes(buffer, mimeType)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `File content does not match Content-Type (${mimeType}).`
+    };
   }
 
   const rawSource = Array.isArray(source) ? source[0] : source;
@@ -521,21 +606,9 @@ export function validateRawIngestFile({ body, isBase64Encoded, mimeType, filenam
   };
 }
 
-// ---------------------------------------------------------------------------
-// Slack / Microsoft Teams / Google Chat incoming webhook helpers
-// ---------------------------------------------------------------------------
-
-// Hostname rules for the ONLY webhook targets the app may call. These mirror the
-// permissions.external.fetch.backend allowlist in manifest.yml. Matching on the parsed
-// hostname (not on the raw string) means tricks such as "https://evil.com#hooks.slack.com",
-// "https://hooks.slack.com@evil.com" or IP addresses can never pass.
+// Hostname rules for outbound webhook targets mirroring manifest.yml external.fetch.backend.
 const TEAMS_HOST_RX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:webhook\.office\.com|logic\.azure\.com)$/;
 
-/**
- * Strictly validates a Slack, Microsoft Teams, or Google Chat incoming webhook URL.
- * Returns { ok: true, provider: 'slack' | 'teams' | 'gchat', url } with the normalized URL,
- * or { ok: false, error } for anything else (http, localhost, IPs, other hosts, junk).
- */
 export function validateWebhookUrl(url) {
   const fail = (error) => ({ ok: false, error });
   if (typeof url !== 'string' || url.trim().length === 0) {
@@ -551,13 +624,11 @@ export function validateWebhookUrl(url) {
     return fail('Webhook URL is not a valid URL.');
   }
   if (parsed.protocol !== 'https:') return fail('Webhook URL must use https://.');
-  // Credentials or a custom port in the URL are never part of a real Slack/Teams webhook.
   if (parsed.username || parsed.password) return fail('Webhook URL must not contain credentials.');
   if (parsed.port) return fail('Webhook URL must not use a custom port.');
 
   const host = parsed.hostname.toLowerCase();
   if (host === 'hooks.slack.com') {
-    // Real format: /services/T.../B.../<secret>. Require at least one segment after /services/.
     if (!/^\/services\/[^/]+/.test(parsed.pathname)) {
       return fail('Slack webhook URL must look like https://hooks.slack.com/services/...');
     }
@@ -568,7 +639,6 @@ export function validateWebhookUrl(url) {
     return { ok: true, provider: 'teams', url: parsed.href };
   }
   if (host === 'chat.googleapis.com') {
-    // Real format: /v1/spaces/<SPACE>/messages?key=...&token=...
     if (!/^\/v1\/spaces\/[^/]+\/messages$/.test(parsed.pathname)) {
       return fail('Google Chat webhook URL must look like https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=...');
     }
@@ -582,14 +652,6 @@ export function validateWebhookUrl(url) {
   );
 }
 
-/**
- * Masks the secret parts of a webhook URL for display.
- * The first path segment stays readable, middle segments keep 3 characters, the last
- * segment (the signing secret on Slack/Teams) and any query string (Logic Apps "sig=") are hidden.
- * Example: https://hooks.slack.com/services/T00.../B00.../****
- * Google Chat keeps its readable path shape and masks each query value:
- * https://chat.googleapis.com/v1/spaces/AAA.../messages?key=****&token=****
- */
 export function maskWebhookUrl(url) {
   let parsed;
   try {
@@ -614,11 +676,6 @@ export function maskWebhookUrl(url) {
   return `${parsed.protocol}//${parsed.host}/${masked.join('/')}${query}`;
 }
 
-/**
- * Stable fingerprint of WHY a proof is blocked: the violated Lock Boxes plus open blocker pins.
- * Returns '' when nothing is violated, so callers can tell "clean" from "blocked" and only alert
- * when the fingerprint changes (no duplicate alerts for the same problem).
- */
 export function gateViolationSignature(record) {
   const zones = (record?.freezeZones || [])
     .filter((z) => z && z.violated)
@@ -629,26 +686,10 @@ export function gateViolationSignature(record) {
   return [...zones, ...pins].sort().join('|');
 }
 
-// Slack mrkdwn and Google Chat card text both treat &, < and > as control characters.
 const escapeMarkup = (text) =>
   String(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-/**
- * Builds the JSON body for a gate alert.
- * - provider 'slack': Slack Block Kit (header, fields, violated Lock Boxes, summary).
- * - provider 'teams': Adaptive Card wrapped in a "message" attachment. This shape is accepted by
- *   both classic Teams incoming webhooks (*.webhook.office.com) and Teams Workflows (*.logic.azure.com).
- * - provider 'gchat': Google Chat Cards v2 message ({ text, cardsV2 }).
- */
-export function buildAlertPayload({
-  provider,
-  issueKey,
-  summary,
-  gate,
-  violatedZones,
-  siteUrl,
-  isTest = false
-} = {}) {
+function normalizeAlertContext({ issueKey, summary, gate, violatedZones, siteUrl, isTest = false } = {}) {
   const key = String(issueKey || 'Unknown issue');
   const zones = (Array.isArray(violatedZones) ? violatedZones : []).slice(0, 20).map((z) => ({
     label: String(z?.label || 'Lock Box'),
@@ -664,126 +705,144 @@ export function buildAlertPayload({
       ? `${siteUrl.replace(/\/+$/, '')}/browse/${encodeURIComponent(key)}`
       : null;
   const zoneLines = zones.map((z) => `${z.label} (${z.driftPct.toFixed(1)}% drift)`);
+  return { key, summary, zones, allowed, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines };
+}
 
-  if (provider === 'slack') {
-    const issueRef = issueUrl ? `<${issueUrl}|${escapeMarkup(key)}>` : escapeMarkup(key);
-    const blocks = [
-      { type: 'header', text: { type: 'plain_text', text: title.slice(0, 150), emoji: false } },
-      {
-        type: 'section',
-        fields: [
-          { type: 'mrkdwn', text: `*Issue*\n${issueRef}` },
-          { type: 'mrkdwn', text: `*Gate*\n${statusText}` },
-          { type: 'mrkdwn', text: `*Lock Box violations*\n${zones.length}` },
-          { type: 'mrkdwn', text: `*Open blocker pins*\n${blockerPins}` }
-        ]
-      }
-    ];
-    if (summary) {
-      blocks.push({
-        type: 'section',
-        text: { type: 'mrkdwn', text: `*Summary*\n${escapeMarkup(summary).slice(0, 500)}` }
-      });
+export function buildSlackPayload(input = {}) {
+  const { key, summary, zones, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines } =
+    normalizeAlertContext(input);
+  const issueRef = issueUrl ? `<${issueUrl}|${escapeMarkup(key)}>` : escapeMarkup(key);
+  const blocks = [
+    { type: 'header', text: { type: 'plain_text', text: title.slice(0, 150), emoji: false } },
+    {
+      type: 'section',
+      fields: [
+        { type: 'mrkdwn', text: `*Issue*\n${issueRef}` },
+        { type: 'mrkdwn', text: `*Gate*\n${statusText}` },
+        { type: 'mrkdwn', text: `*Lock Box violations*\n${zones.length}` },
+        { type: 'mrkdwn', text: `*Open blocker pins*\n${blockerPins}` }
+      ]
     }
-    if (zoneLines.length > 0) {
-      blocks.push({
-        type: 'section',
-        text: {
-          type: 'mrkdwn',
-          text: `*Violated Lock Boxes*\n${zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('\n')}`.slice(0, 3000)
-        }
-      });
-    }
+  ];
+  if (summary) {
     blocks.push({
-      type: 'context',
-      elements: [{ type: 'mrkdwn', text: escapeMarkup(gateSummary).slice(0, 3000) }]
+      type: 'section',
+      text: { type: 'mrkdwn', text: `*Summary*\n${escapeMarkup(summary).slice(0, 500)}` }
     });
-    return { text: `${title} - ${gateSummary}`.slice(0, 3000), blocks };
   }
-
-  if (provider === 'teams') {
-    const body = [
-      {
-        type: 'TextBlock',
-        text: title,
-        weight: 'Bolder',
-        size: 'Medium',
-        color: allowed ? 'Good' : 'Attention',
-        wrap: true
-      },
-      {
-        type: 'FactSet',
-        facts: [
-          { title: 'Issue', value: key },
-          ...(summary ? [{ title: 'Summary', value: String(summary).slice(0, 500) }] : []),
-          { title: 'Gate', value: statusText },
-          { title: 'Lock Box violations', value: String(zones.length) },
-          { title: 'Open blocker pins', value: String(blockerPins) }
-        ]
+  if (zoneLines.length > 0) {
+    blocks.push({
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `*Violated Lock Boxes*\n${zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('\n')}`.slice(0, 3000)
       }
-    ];
-    if (zoneLines.length > 0) {
-      body.push({ type: 'TextBlock', text: 'Violated Lock Boxes', weight: 'Bolder', wrap: true });
-      body.push({ type: 'TextBlock', text: zoneLines.map((l) => `- ${l}`).join('\n'), wrap: true });
-    }
-    body.push({ type: 'TextBlock', text: gateSummary, isSubtle: true, wrap: true });
-    return {
-      type: 'message',
-      attachments: [
-        {
-          contentType: 'application/vnd.microsoft.card.adaptive',
-          contentUrl: null,
-          content: {
-            $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
-            type: 'AdaptiveCard',
-            version: '1.4',
-            body,
-            ...(issueUrl ? { actions: [{ type: 'Action.OpenUrl', title: 'Open in Jira', url: issueUrl }] } : {})
-          }
-        }
-      ]
-    };
+    });
   }
+  blocks.push({
+    type: 'context',
+    elements: [{ type: 'mrkdwn', text: escapeMarkup(gateSummary).slice(0, 3000) }]
+  });
+  return { text: `${title} - ${gateSummary}`.slice(0, 3000), blocks };
+}
 
-  if (provider === 'gchat') {
-    const fact = (topLabel, text) => ({ decoratedText: { topLabel, text: escapeMarkup(text) } });
-    const sections = [
+export function buildTeamsPayload(input = {}) {
+  const { key, summary, zones, allowed, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines } =
+    normalizeAlertContext(input);
+  const body = [
+    {
+      type: 'TextBlock',
+      text: title,
+      weight: 'Bolder',
+      size: 'Medium',
+      color: allowed ? 'Good' : 'Attention',
+      wrap: true
+    },
+    {
+      type: 'FactSet',
+      facts: [
+        { title: 'Issue', value: key },
+        ...(summary ? [{ title: 'Summary', value: String(summary).slice(0, 500) }] : []),
+        { title: 'Gate', value: statusText },
+        { title: 'Lock Box violations', value: String(zones.length) },
+        { title: 'Open blocker pins', value: String(blockerPins) }
+      ]
+    }
+  ];
+  if (zoneLines.length > 0) {
+    body.push({ type: 'TextBlock', text: 'Violated Lock Boxes', weight: 'Bolder', wrap: true });
+    body.push({ type: 'TextBlock', text: zoneLines.map((l) => `- ${l}`).join('\n'), wrap: true });
+  }
+  body.push({ type: 'TextBlock', text: gateSummary, isSubtle: true, wrap: true });
+  return {
+    type: 'message',
+    attachments: [
       {
-        widgets: [
-          fact('Issue', key),
-          ...(summary ? [fact('Summary', String(summary).slice(0, 500))] : []),
-          fact('Gate', statusText),
-          fact('Lock Box violations', String(zones.length)),
-          fact('Open blocker pins', String(blockerPins))
-        ]
-      }
-    ];
-    if (zoneLines.length > 0) {
-      sections.push({
-        header: 'Violated Lock Boxes',
-        widgets: [{ textParagraph: { text: zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('<br>') } }]
-      });
-    }
-    const footer = [{ textParagraph: { text: escapeMarkup(gateSummary).slice(0, 3000) } }];
-    if (issueUrl) {
-      footer.push({
-        buttonList: { buttons: [{ text: 'Open in Jira', onClick: { openLink: { url: issueUrl } } }] }
-      });
-    }
-    sections.push({ widgets: footer });
-    return {
-      text: `${title} - ${gateSummary}`.slice(0, 3000),
-      cardsV2: [
-        {
-          cardId: 'prooflock-gate-alert',
-          card: {
-            header: { title: title.slice(0, 200), subtitle: statusText },
-            sections
-          }
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        contentUrl: null,
+        content: {
+          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+          type: 'AdaptiveCard',
+          version: '1.4',
+          body,
+          ...(issueUrl ? { actions: [{ type: 'Action.OpenUrl', title: 'Open in Jira', url: issueUrl }] } : {})
         }
-      ]
-    };
-  }
+      }
+    ]
+  };
+}
 
-  throw new Error(`Unsupported webhook provider: ${provider}`);
+export function buildGchatPayload(input = {}) {
+  const { key, summary, zones, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines } =
+    normalizeAlertContext(input);
+  const fact = (topLabel, text) => ({ decoratedText: { topLabel, text: escapeMarkup(text) } });
+  const sections = [
+    {
+      widgets: [
+        fact('Issue', key),
+        ...(summary ? [fact('Summary', String(summary).slice(0, 500))] : []),
+        fact('Gate', statusText),
+        fact('Lock Box violations', String(zones.length)),
+        fact('Open blocker pins', String(blockerPins))
+      ]
+    }
+  ];
+  if (zoneLines.length > 0) {
+    sections.push({
+      header: 'Violated Lock Boxes',
+      widgets: [{ textParagraph: { text: zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('<br>') } }]
+    });
+  }
+  const footer = [{ textParagraph: { text: escapeMarkup(gateSummary).slice(0, 3000) } }];
+  if (issueUrl) {
+    footer.push({
+      buttonList: { buttons: [{ text: 'Open in Jira', onClick: { openLink: { url: issueUrl } } }] }
+    });
+  }
+  sections.push({ widgets: footer });
+  return {
+    text: `${title} - ${gateSummary}`.slice(0, 3000),
+    cardsV2: [
+      {
+        cardId: 'prooflock-gate-alert',
+        card: {
+          header: { title: title.slice(0, 200), subtitle: statusText },
+          sections
+        }
+      }
+    ]
+  };
+}
+
+export function buildAlertPayload(input = {}) {
+  switch (input.provider) {
+    case 'slack':
+      return buildSlackPayload(input);
+    case 'teams':
+      return buildTeamsPayload(input);
+    case 'gchat':
+      return buildGchatPayload(input);
+    default:
+      throw new Error(`Unsupported webhook provider: ${input.provider}`);
+  }
 }

@@ -1,12 +1,13 @@
 {
-  "name": "jira-issue-panel-custom-ui",
+  "name": "prooflock",
   "version": "1.2.48-next.2",
-  "main": "index.js",
   "license": "MIT",
   "private": true,
+  "scripts": {
+    "test": "node --test --test-timeout=25000 test/*.test.mjs"
+  },
   "devDependencies": {
-    "eslint": "^8.56.0",
-    "eslint-plugin-react-hooks": "^4.6.0"
+    "eslint": "^8.56.0"
   },
   "dependencies": {
     "@forge/api": "8.5.1-next.2",

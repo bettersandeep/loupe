@@ -163,7 +163,6 @@ permissions:
     - read:page:confluence
     - write:page:confluence
     - read:space:confluence
-    - read:chat:rovo
   external:
     fetch:
       backend:

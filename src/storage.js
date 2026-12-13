@@ -1,11 +1,39 @@
 import api, { route } from '@forge/api';
 import { kvs } from '@forge/kvs';
-import { findUndersizedDisclaimers } from './proofHelpers';
+import crypto from 'node:crypto';
+import {
+  ISSUE_KEY_RX,
+  PROJECT_KEY_RX,
+  findUndersizedDisclaimers,
+  sanitizeFilename
+} from './proofHelpers';
 
 const PROOF_KEY = (issueKey) => `proof:${issueKey}`;
+const COPY_LAYER_KEY = (issueKey, attachmentId) => `copy:${issueKey}:${attachmentId}`;
 const PROJECT_INDEX_KEY = (projectKey) => `project_index:${projectKey}`;
+const INGEST_TOKEN_KEY = (issueKey) => `ingest_token:${issueKey}`;
 
-// Label shown whenever Confluence is absent, unreachable, or has no brand guide page.
+export async function getIngestToken(issueKey) {
+  const key = INGEST_TOKEN_KEY(issueKey);
+  const secret = await kvs.getSecret(key);
+  if (typeof secret === 'string' && secret.trim().length > 0) {
+    return secret;
+  }
+  const legacy = await kvs.get(key);
+  if (typeof legacy === 'string' && legacy.trim().length > 0) {
+    await kvs.setSecret(key, legacy);
+    await kvs.delete(key).catch(() => {});
+    return legacy;
+  }
+  return null;
+}
+
+export async function setIngestToken(issueKey, token) {
+  const key = INGEST_TOKEN_KEY(issueKey);
+  await kvs.setSecret(key, token);
+  await kvs.delete(key).catch(() => {});
+}
+
 export const BUILT_IN_RULES_SOURCE = 'Built-in NovaCard Brand & Compliance Rules';
 
 export const DEFAULT_BRAND_RULES = [
@@ -35,6 +63,109 @@ export const DEFAULT_BRAND_RULES = [
   }
 ];
 
+export async function assertIssuePermission(issueKey, permission) {
+  if (!ISSUE_KEY_RX.test(String(issueKey || ''))) {
+    throw new Error('A valid issueKey (e.g. MKT-12) is required.');
+  }
+  const res = await api.asUser().requestJira(
+    route`/rest/api/3/mypermissions?issueKey=${issueKey}&permissions=${permission}`
+  );
+  if (!res.ok) {
+    throw new Error(`Cannot verify access to ${issueKey} (${res.status}).`);
+  }
+  const perms = (await res.json())?.permissions || {};
+  if (!perms[permission]?.havePermission) {
+    throw new Error(`You do not have ${permission} permission on ${issueKey}.`);
+  }
+}
+
+export async function assertProjectPermission(projectKey, permissions) {
+  if (!PROJECT_KEY_RX.test(String(projectKey || ''))) {
+    throw new Error('A valid projectKey is required.');
+  }
+  const list = Array.isArray(permissions) ? permissions : [permissions];
+  const permParam = list.join(',');
+  const res = await api.asUser().requestJira(
+    route`/rest/api/3/mypermissions?projectKey=${projectKey}&permissions=${permParam}`
+  );
+  if (!res.ok) {
+    throw new Error(`Cannot verify your access to project ${projectKey} (${res.status}).`);
+  }
+  const perms = (await res.json())?.permissions || {};
+  const allowed = list.some((p) => Boolean(perms[p]?.havePermission));
+  if (!allowed) {
+    const label = list
+      .map((p) => p.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()))
+      .join(' or ');
+    throw new Error(`You need ${label} permission in ${projectKey}.`);
+  }
+}
+
+export async function uploadJiraAttachment(issueKey, filename, mimeType, fileBuf, { useApp = false } = {}) {
+  if (!ISSUE_KEY_RX.test(String(issueKey || ''))) {
+    throw new Error('A valid issueKey (e.g. MKT-12) is required.');
+  }
+  const safeFilename = sanitizeFilename(filename) || 'proof_upload.png';
+  const safeMime = String(mimeType || 'image/png').replace(/[\r\n\0]/g, '');
+  const boundary = `----ProofLock${crypto.randomBytes(12).toString('hex')}`;
+  const header = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${safeFilename}"\r\n` +
+      `Content-Type: ${safeMime}\r\n\r\n`,
+    'utf8'
+  );
+  const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  const body = Buffer.concat([header, fileBuf, footer]);
+
+  const client = useApp ? api.asApp() : api.asUser();
+  const res = await client.requestJira(
+    route`/rest/api/3/issue/${issueKey}/attachments`,
+    {
+      method: 'POST',
+      headers: {
+        'X-Atlassian-Token': 'no-check',
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        Accept: 'application/json'
+      },
+      body
+    }
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Jira attachment upload failed (${res.status}): ${errText}`);
+  }
+  const uploaded = await res.json();
+  return Array.isArray(uploaded) ? uploaded[0] : uploaded;
+}
+
+export async function loadCopyLayer(issueKey, attachmentId, legacyCopyLayers = null) {
+  if (!issueKey || !attachmentId) return null;
+  const attKey = String(attachmentId);
+  const stored = await kvs.get(COPY_LAYER_KEY(issueKey, attKey));
+  if (stored && Array.isArray(stored.blocks)) {
+    return stored;
+  }
+  const legacy = legacyCopyLayers?.[attKey];
+  if (legacy && Array.isArray(legacy.blocks)) {
+    return legacy;
+  }
+  return null;
+}
+
+export async function saveCopyLayer(issueKey, attachmentId, blocks) {
+  const attKey = String(attachmentId);
+  const layer = { blocks: Array.isArray(blocks) ? blocks : [] };
+  await kvs.set(COPY_LAYER_KEY(issueKey, attKey), layer);
+  return layer;
+}
+
+export function trackIngestedAttachmentIds(existingIds, newIds) {
+  const list = Array.isArray(existingIds) ? existingIds.map(String) : [];
+  const additions = (Array.isArray(newIds) ? newIds : [newIds]).filter(Boolean).map(String);
+  const deduped = list.filter((id) => !additions.includes(id));
+  return [...deduped, ...additions].slice(-20);
+}
+
 export function defaultProofRecord(issueKey) {
   return {
     issueKey,
@@ -43,6 +174,7 @@ export function defaultProofRecord(issueKey) {
     freezeZones: [],
     pins: [],
     copyLayers: {},
+    ingestedAttachmentIds: [],
     auditLog: [],
     approvedAt: null,
     approvedBy: null,
@@ -123,18 +255,19 @@ export async function syncIssueProperty(issueKey, gate, useApp = false) {
   );
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
-    console.warn(`syncIssueProperty(${issueKey}) failed ${res.status}: ${txt}`);
+    throw new Error(`syncIssueProperty(${issueKey}) failed (${res.status}): ${txt}`);
   }
   return payload;
 }
 
 export async function saveProofRecord(issueKey, record, { useApp = false, projectKey = null } = {}) {
   record.gate = computeGate(record);
-  await kvs.set(PROOF_KEY(issueKey), record);
+  // Sync Jira issue property before confirming KVS persistence so the workflow gate never desyncs silently.
   await syncIssueProperty(issueKey, record.gate, useApp);
+  await kvs.set(PROOF_KEY(issueKey), record);
 
   const pKey = projectKey || (issueKey.includes('-') ? issueKey.split('-')[0] : null);
-  if (pKey) {
+  if (pKey && PROJECT_KEY_RX.test(pKey)) {
     const index = (await kvs.get(PROJECT_INDEX_KEY(pKey))) || {};
     index[issueKey] = {
       issueKey,
@@ -148,15 +281,10 @@ export async function saveProofRecord(issueKey, record, { useApp = false, projec
   return record;
 }
 
-export async function loadProjectIndex(projectKey) {
-  return (await kvs.get(PROJECT_INDEX_KEY(projectKey))) || {};
-}
-
-export async function fetchConfluenceBrandGuidelines(useApp = false) {
+export async function fetchConfluenceBrandGuidelines() {
   try {
-    const client = useApp ? api.asApp() : api.asUser();
-    const res = await client.requestConfluence(
-      route`/wiki/api/v2/pages?limit=10&body-format=storage`
+    const res = await api.asUser().requestConfluence(
+      route`/wiki/api/v2/pages?limit=50&body-format=storage`
     );
     if (!res.ok) {
       return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
@@ -170,31 +298,39 @@ export async function fetchConfluenceBrandGuidelines(useApp = false) {
     }
     const primary = pages[0];
     const html = primary.body?.storage?.value || '';
-    const plain = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const withLineBreaks = html.replace(/<\/?(?:p|li|div|h[1-6]|tr|br)\b[^>]*>/gi, '\n');
+    const plain = withLineBreaks
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n+/g, '\n')
+      .trim();
 
-    // Parse any custom "BANNED: ..." lines from Confluence page in addition to defaults
     const dynamicRules = [...DEFAULT_BRAND_RULES];
-    const bannedMatch = plain.match(/BANNED\s*:\s*([^.;\n]+)/i);
-    if (bannedMatch) {
-      const terms = bannedMatch[1]
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (terms.length > 0) {
-        dynamicRules.push({
-          id: 'rule-confluence-banned',
-          name: `Confluence Banned Terms (${primary.title})`,
-          pattern: terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
-          severity: 'blocker',
-          source: `Confluence: "${primary.title}"`,
-          suggestion: `Remove banned phrase per Confluence page "${primary.title}".`
-        });
+    const bannedTerms = [];
+    const seen = new Set();
+    for (const match of plain.matchAll(/BANNED\s*:\s*([^\n.;]+)/gi)) {
+      for (const term of match[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+        const key = term.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          bannedTerms.push(term);
+        }
       }
+    }
+    if (bannedTerms.length > 0) {
+      dynamicRules.push({
+        id: 'rule-confluence-banned',
+        name: `Confluence Banned Terms (${primary.title})`,
+        pattern: bannedTerms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'),
+        severity: 'blocker',
+        source: `Confluence: "${primary.title}"`,
+        suggestion: `Remove banned phrase per Confluence page "${primary.title}".`
+      });
     }
     return {
       source: `Confluence: "${primary.title}"`,
       pages: [{ id: primary.id, title: primary.title }],
-      excerpt: plain.slice(0, 600),
+      excerpt: plain.replace(/\n/g, ' ').slice(0, 600),
       rules: dynamicRules
     };
   } catch (err) {
@@ -203,18 +339,21 @@ export async function fetchConfluenceBrandGuidelines(useApp = false) {
   }
 }
 
-export async function runDeterministicBrandAudit(issueKey, { useApp = false } = {}) {
+function rovoPinKey(ruleId, text, xPct, yPct) {
+  return `${ruleId || ''}|${text || ''}|${Number(xPct)}|${Number(yPct)}`;
+}
+
+export async function auditAndPinBrandViolations(issueKey) {
   const record = await loadProofRecord(issueKey);
-  const guideline = await fetchConfluenceBrandGuidelines(useApp);
+  const guideline = await fetchConfluenceBrandGuidelines();
 
   const activeId = record.activeAttachmentId;
-  const copyLayer =
-    (activeId && record.copyLayers?.[activeId]) ||
-    Object.values(record.copyLayers || {})[0] ||
-    null;
+  const copyLayer = activeId
+    ? await loadCopyLayer(issueKey, activeId, record.copyLayers)
+    : null;
 
   const findings = [];
-  if (!copyLayer || !copyLayer.blocks || copyLayer.blocks.length === 0) {
+  if (!copyLayer || !Array.isArray(copyLayer.blocks) || copyLayer.blocks.length === 0) {
     return {
       issueKey,
       guidelineSource: guideline.source,
@@ -265,27 +404,45 @@ export async function runDeterministicBrandAudit(issueKey, { useApp = false } = 
     }
   }
 
-  // Deterministic legibility rule: disclaimer/APR/FDIC/terms copy with a known fontSize
-  // below 11px is a Compliance Blocker, pinned exactly on that text layer.
   findings.push(...findUndersizedDisclaimers(copyLayer.blocks));
 
-  // Remove old Rovo pins for this attachment and add fresh ones
-  const keptPins = (record.pins || []).filter(
-    (p) => !(p.authorType === 'rovo' && p.attachmentId === activeId)
-  );
-  const newPins = findings.map((f, idx) => ({
-    id: `rovo-${Date.now()}-${idx}`,
-    attachmentId: activeId,
-    xPct: f.xPct,
-    yPct: f.yPct,
-    severity: f.severity,
-    author: 'ProofLock Rovo Auditor',
-    authorType: 'rovo',
-    title: f.ruleName,
-    text: `Flagged "${f.matchedText}" (${f.source}). ${f.suggestion}`,
-    resolved: false,
-    createdAt: new Date().toISOString()
-  }));
+  const existingRovoByKey = new Map();
+  const keptPins = [];
+  for (const pin of record.pins || []) {
+    if (pin.authorType === 'rovo' && pin.attachmentId === activeId) {
+      existingRovoByKey.set(rovoPinKey(pin.ruleId, pin.text, pin.xPct, pin.yPct), pin);
+    } else {
+      keptPins.push(pin);
+    }
+  }
+
+  const newPins = findings.map((f) => {
+    const text = `Flagged "${f.matchedText}" (${f.source}). ${f.suggestion}`;
+    const existing = existingRovoByKey.get(rovoPinKey(f.ruleId, text, f.xPct, f.yPct));
+    if (existing) {
+      return {
+        ...existing,
+        ruleId: f.ruleId,
+        severity: f.severity,
+        title: f.ruleName,
+        text
+      };
+    }
+    return {
+      id: `rovo-${crypto.randomUUID()}`,
+      ruleId: f.ruleId,
+      attachmentId: activeId,
+      xPct: f.xPct,
+      yPct: f.yPct,
+      severity: f.severity,
+      author: 'ProofLock Rovo Auditor',
+      authorType: 'rovo',
+      title: f.ruleName,
+      text,
+      resolved: false,
+      createdAt: new Date().toISOString()
+    };
+  });
 
   record.pins = [...keptPins, ...newPins];
   record.auditLog = [
@@ -298,7 +455,7 @@ export async function runDeterministicBrandAudit(issueKey, { useApp = false } = 
     ...(record.auditLog || [])
   ].slice(0, 30);
 
-  await saveProofRecord(issueKey, record, { useApp });
+  await saveProofRecord(issueKey, record, { useApp: false });
 
   return {
     issueKey,

@@ -1,6 +1,11 @@
-import api, { route } from '@forge/api';
-import { kvs } from '@forge/kvs';
-import { loadProofRecord, saveProofRecord } from './storage';
+import {
+  getIngestToken,
+  loadProofRecord,
+  saveCopyLayer,
+  saveProofRecord,
+  trackIngestedAttachmentIds,
+  uploadJiraAttachment
+} from './storage';
 import {
   getRawIngestMime,
   parseIngestAuth,
@@ -41,38 +46,6 @@ function getHeader(headers, name) {
   return '';
 }
 
-async function uploadAttachmentAsApp(issueKey, filename, mimeType, fileBuf) {
-  const boundary = `----ProofLockIngest${Date.now()}${Math.random().toString(16).slice(2)}`;
-  const safeFilename = filename.replace(/["\r\n]/g, '_');
-  const header = Buffer.from(
-    `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="file"; filename="${safeFilename}"\r\n` +
-      `Content-Type: ${mimeType}\r\n\r\n`,
-    'utf8'
-  );
-  const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
-  const body = Buffer.concat([header, fileBuf, footer]);
-
-  const res = await api.asApp().requestJira(
-    route`/rest/api/3/issue/${issueKey}/attachments`,
-    {
-      method: 'POST',
-      headers: {
-        'X-Atlassian-Token': 'no-check',
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        Accept: 'application/json'
-      },
-      body
-    }
-  );
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Jira attachment upload failed (${res.status}): ${errText}`);
-  }
-  const uploaded = await res.json();
-  return Array.isArray(uploaded) ? uploaded[0] : uploaded;
-}
-
 export async function handler(req) {
   const method = String(req?.method || 'POST').toUpperCase();
   if (method === 'OPTIONS') {
@@ -92,17 +65,11 @@ export async function handler(req) {
   }
 
   try {
-    // Two request shapes share one flow:
-    //   - JSON (default): { issueKey, token?, filename, mimeType?, base64Data, source?, copyBlocks? }
-    //   - Raw binary: Content-Type image/* or application/pdf, file bytes as the body,
-    //     metadata in Authorization / X-ProofLock-* headers.
     const headers = req?.headers;
     const rawMime = getRawIngestMime(getHeader(headers, 'content-type'));
     const authHeader = getHeader(headers, 'authorization');
 
-    // 1. Authenticate FIRST. Read only issueKey + token (JSON body or headers), then compare
-    //    the token with the one stored in KVS for that issue. Any failure here is a 401, so an
-    //    unauthenticated caller never learns which file fields would be invalid or oversized.
+    // Authenticate BEFORE inspecting file fields so unauthenticated callers learn nothing about payload validation.
     const auth = rawMime
       ? parseRawIngestAuth({
           authorization: authHeader,
@@ -119,7 +86,7 @@ export async function handler(req) {
     }
 
     const { parsed, issueKey, token } = auth.value;
-    const expectedToken = await kvs.get(`ingest_token:${issueKey}`);
+    const expectedToken = await getIngestToken(issueKey);
     if (!verifyIngestToken(token, expectedToken)) {
       return jsonResponse(
         401,
@@ -128,7 +95,6 @@ export async function handler(req) {
       );
     }
 
-    // 2. Only an authenticated caller gets here: now validate filename, mime, bytes and size.
     const validation = rawMime
       ? validateRawIngestFile({
           body: req?.body,
@@ -143,23 +109,20 @@ export async function handler(req) {
     }
     const { filename, mimeType, buffer, source, copyBlocks } = validation.value;
 
-    const uploaded = await uploadAttachmentAsApp(issueKey, filename, mimeType, buffer);
+    const uploaded = await uploadJiraAttachment(issueKey, filename, mimeType, buffer, { useApp: true });
     const attachmentId = String(uploaded.id);
+
+    const copyBlockCount = Array.isArray(copyBlocks) ? copyBlocks.length : 0;
+    if (copyBlockCount > 0) {
+      await saveCopyLayer(issueKey, attachmentId, copyBlocks);
+    }
 
     const record = await loadProofRecord(issueKey);
     if (!record.baselineAttachmentId) {
       record.baselineAttachmentId = attachmentId;
     }
     record.activeAttachmentId = attachmentId;
-
-    const copyBlockCount = Array.isArray(copyBlocks) ? copyBlocks.length : 0;
-    if (copyBlockCount > 0) {
-      record.copyLayers = {
-        ...(record.copyLayers || {}),
-        [attachmentId]: { blocks: copyBlocks }
-      };
-    }
-
+    record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, attachmentId);
     record.pendingVerification = (record.freezeZones || []).length > 0;
     record.approvedAt = null;
     record.approvedBy = null;
@@ -191,7 +154,7 @@ export async function handler(req) {
     console.error('PROOFLOCK ingest error:', err);
     return jsonResponse(
       500,
-      { ok: false, error: err?.message || 'Unexpected error during proof ingestion.' },
+      { ok: false, error: 'Internal server error during proof ingestion.' },
       'Internal Server Error'
     );
   }

@@ -1,14 +1,14 @@
 import {
+  assertIssuePermission,
   loadProofRecord,
   saveProofRecord,
-  runDeterministicBrandAudit
+  auditAndPinBrandViolations
 } from './storage';
+import { ISSUE_KEY_RX } from './proofHelpers';
 
-const ISSUE_KEY_RX = /^[A-Z][A-Z0-9_]*-\d+$/;
 const MISSING_KEY = { ok: false, error: 'Missing or invalid issueKey. Provide a Jira issue key such as MKT-1.' };
 
 // Rovo can pass the key as a top-level input, nested under inputs, or via the Jira context.
-// LLMs often send "mkt-1" or " MKT-1 ", so normalize before using it as a KVS key.
 export function extractIssueKey(payload) {
   const raw =
     payload?.issueKey ||
@@ -20,8 +20,7 @@ export function extractIssueKey(payload) {
   return ISSUE_KEY_RX.test(key) ? key : null;
 }
 
-// Wraps an action so the Rovo agent always gets a JSON object, never an unhandled throw
-// (for example a KVS outage or a Jira network error while syncing the issue property).
+// Wraps an action so the Rovo agent always gets a JSON object, never an unhandled throw.
 function safeAction(name, fn) {
   return async (payload) => {
     const issueKey = extractIssueKey(payload);
@@ -36,6 +35,7 @@ function safeAction(name, fn) {
 }
 
 export const checkFreezeZones = safeAction('checkFreezeZones', async (issueKey) => {
+  await assertIssuePermission(issueKey, 'BROWSE_PROJECTS');
   const record = await loadProofRecord(issueKey);
   const zones = (record.freezeZones || []).map((z) => ({
     id: z.id,
@@ -68,7 +68,8 @@ export const checkFreezeZones = safeAction('checkFreezeZones', async (issueKey) 
 });
 
 export const auditBrandGuidelines = safeAction('auditBrandGuidelines', async (issueKey) => {
-  const result = await runDeterministicBrandAudit(issueKey, { useApp: false });
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+  const result = await auditAndPinBrandViolations(issueKey);
   return {
     ok: true,
     ...result
@@ -76,9 +77,8 @@ export const auditBrandGuidelines = safeAction('auditBrandGuidelines', async (is
 });
 
 export const approveProofCertificate = safeAction('approveProofCertificate', async (issueKey) => {
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
   const record = await loadProofRecord(issueKey);
-  // An issue with no proof at all (no attachment tracked, no Lock Boxes) has nothing to
-  // certify. Refuse instead of stamping an empty "Approved" certificate.
   if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
     return {
       ok: false,
