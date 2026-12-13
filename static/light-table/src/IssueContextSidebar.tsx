@@ -7,6 +7,7 @@ import { BrandMark, GateBadge, ICON, LinkedIssueBadge } from './shared';
 interface IssueContextSidebarProps {
   state: ProofStateResponse;
   busyMsg: string | null;
+  confirmSeedOverwrite?: boolean;
   onSeedDemo: () => void;
   onRunBrandAudit: () => void;
   onUploadV3Fix: () => void;
@@ -17,6 +18,7 @@ interface IssueContextSidebarProps {
 export default function IssueContextSidebar({
   state,
   busyMsg,
+  confirmSeedOverwrite = false,
   onSeedDemo,
   onRunBrandAudit,
   onUploadV3Fix,
@@ -65,8 +67,15 @@ export default function IssueContextSidebar({
 
       <div className="sidebar-actions">
         {atts.length === 0 ? (
-          <Button fullWidth size="xs" onClick={onSeedDemo} loading={Boolean(busyMsg)}>
-            Seed golden demo
+          <Button
+            fullWidth
+            size="xs"
+            color={confirmSeedOverwrite ? 'red' : undefined}
+            variant={confirmSeedOverwrite ? 'light' : 'filled'}
+            onClick={onSeedDemo}
+            loading={Boolean(busyMsg)}
+          >
+            {confirmSeedOverwrite ? 'Confirm overwrite & seed' : 'Seed golden demo'}
           </Button>
         ) : (
           <>

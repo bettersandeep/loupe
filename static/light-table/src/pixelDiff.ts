@@ -209,8 +209,10 @@ export function renderCertificatePng(
   // Callers pass the timestamp so the UI can show the exact value stamped into the PNG.
   timestamp: string = new Date().toISOString()
 ): string {
-  const W = activeImg.naturalWidth || 960;
-  const H = activeImg.naturalHeight || 540;
+  const { width: W, height: H } = clampDiffDimensions(
+    activeImg.naturalWidth,
+    activeImg.naturalHeight
+  );
   const footerH = 74;
   const canvas = document.createElement('canvas');
 

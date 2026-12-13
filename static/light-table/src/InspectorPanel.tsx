@@ -134,6 +134,7 @@ export default function InspectorPanel({
                       variant="light"
                       color="red"
                       loading={isCreating}
+                      disabled={creatingTaskFor !== null && !isCreating}
                       leftSection={<Plus size={12} strokeWidth={2} />}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -252,6 +253,7 @@ export default function InspectorPanel({
                           size="compact-xs"
                           variant="default"
                           loading={isCreating}
+                          disabled={creatingTaskFor !== null && !isCreating}
                           leftSection={<Plus size={12} strokeWidth={2} />}
                           onClick={() => onCreateLinkedTaskForPin(p)}
                         >
@@ -302,6 +304,7 @@ export default function InspectorPanel({
                         variant="subtle"
                         color="gray"
                         loading={isCreating}
+                        disabled={creatingTaskFor !== null && !isCreating}
                         onClick={(e) => {
                           e.stopPropagation();
                           onCreateLinkedTaskForPin(p);

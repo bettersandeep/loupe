@@ -17,26 +17,49 @@ const MAX_RENDER_PIXELS = 4_000_000;
 function bootWebWorker(): Promise<Worker> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(pdfWorkerUrl, { type: 'module' });
-    const onMessage = (event: MessageEvent) => {
-      if (event.data?.action !== 'ready') return;
+    const cleanup = () => {
       clearTimeout(timer);
       worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      worker.removeEventListener('messageerror', onMessageError);
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.action !== 'ready') return;
+      cleanup();
       resolve(worker);
     };
     const fail = (reason: string) => {
-      clearTimeout(timer);
-      worker.removeEventListener('message', onMessage);
+      cleanup();
       worker.terminate();
       reject(new Error(reason));
     };
+    const onError = () => fail('pdf.js worker failed to load');
+    const onMessageError = () => fail('pdf.js worker message error');
     const timer = setTimeout(() => fail('pdf.js worker did not start in time'), WORKER_BOOT_TIMEOUT_MS);
-    worker.addEventListener('error', () => fail('pdf.js worker failed to load'), { once: true });
-    worker.addEventListener('messageerror', () => fail('pdf.js worker message error'), { once: true });
+    worker.addEventListener('error', onError);
+    worker.addEventListener('messageerror', onMessageError);
     worker.addEventListener('message', onMessage);
   });
 }
 
 let pdfWorkerPromise: Promise<PDFWorker | undefined> | null = null;
+let forceMainThreadFallback = false;
+
+async function loadMainThreadFallback(err?: unknown): Promise<undefined> {
+  if (err) {
+    console.warn('[pdfEngine] Web Worker unavailable, parsing PDFs on the main thread:', err);
+  }
+  try {
+    (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = await import(
+      'pdfjs-dist/build/pdf.worker.min.mjs'
+    );
+    // undefined = let getDocument create its own (fake, main-thread) worker per document.
+    return undefined;
+  } catch (fallbackErr) {
+    pdfWorkerPromise = null;
+    throw fallbackErr;
+  }
+}
 
 /**
  * Picks the pdf.js execution mode once per page load:
@@ -50,29 +73,38 @@ let pdfWorkerPromise: Promise<PDFWorker | undefined> | null = null;
  * is enough) and sets `globalThis.pdfjsWorker` BEFORE pdf.js reaches that import,
  * so pdf.js skips it and runs on the main thread.
  */
-function getPdfWorker(): Promise<PDFWorker | undefined> {
-  pdfWorkerPromise ??= bootWebWorker()
+export function getPdfWorker(): Promise<PDFWorker | undefined> {
+  if (pdfWorkerPromise) return pdfWorkerPromise;
+
+  if (forceMainThreadFallback) {
+    pdfWorkerPromise = loadMainThreadFallback();
+    return pdfWorkerPromise;
+  }
+
+  const attemptPromise: Promise<PDFWorker | undefined> = bootWebWorker()
     .then((port) => {
       try {
-        return PDFWorker.create({ port });
+        const pdfWorker = PDFWorker.create({ port });
+        const onRuntimeError = () => {
+          port.removeEventListener('error', onRuntimeError);
+          port.removeEventListener('messageerror', onRuntimeError);
+          forceMainThreadFallback = true;
+          if (pdfWorkerPromise === attemptPromise) {
+            pdfWorkerPromise = null;
+          }
+          port.terminate();
+        };
+        port.addEventListener('error', onRuntimeError);
+        port.addEventListener('messageerror', onRuntimeError);
+        return pdfWorker;
       } catch (err) {
         port.terminate();
         throw err;
       }
     })
-    .catch(async (err: unknown) => {
-      console.warn('[pdfEngine] Web Worker unavailable, parsing PDFs on the main thread:', err);
-      try {
-        (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = await import(
-          'pdfjs-dist/build/pdf.worker.min.mjs'
-        );
-        // undefined = let getDocument create its own (fake, main-thread) worker per document.
-        return undefined;
-      } catch (fallbackErr) {
-        pdfWorkerPromise = null;
-        throw fallbackErr;
-      }
-    });
+    .catch((err: unknown) => loadMainThreadFallback(err));
+
+  pdfWorkerPromise = attemptPromise;
   return pdfWorkerPromise;
 }
 
