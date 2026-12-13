@@ -215,6 +215,14 @@ export default function ProofModals({
                 <dt>Timestamp</dt>
                 <dd>{certPreview.timestamp}</dd>
               </div>
+              <div>
+                <dt>Approver</dt>
+                <dd>{certPreview.approverName}</dd>
+              </div>
+              <div>
+                <dt>SHA-256</dt>
+                <dd title={certPreview.sha256}>{certPreview.sha256.slice(0, 16)}...</dd>
+              </div>
             </dl>
             <div className="modal-actions">
               <Button

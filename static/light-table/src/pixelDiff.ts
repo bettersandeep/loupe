@@ -198,6 +198,26 @@ export function buildDiffHeatmapDataUri(
   return renderHeatmapFromBuffers(baseData, activeData, width, height);
 }
 
+export interface CertificateOptions {
+  approverName?: string;
+  sha256?: string;
+}
+
+/**
+ * Computes the SHA-256 hex digest (64 lowercase hex characters) of a base64 data URI's binary payload.
+ */
+export async function computeDataUriSha256(dataUri: string): Promise<string> {
+  const commaIdx = dataUri.indexOf(',');
+  const b64 = (commaIdx >= 0 ? dataUri.slice(commaIdx + 1) : dataUri).replace(/\s+/g, '');
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /**
  * Renders a flattened Approved Proof Certificate PNG stamped with verified Lock Boxes.
  */
@@ -207,13 +227,22 @@ export function renderCertificatePng(
   filename: string,
   zones: FreezeZone[],
   // Callers pass the timestamp so the UI can show the exact value stamped into the PNG.
-  timestamp: string = new Date().toISOString()
+  timestamp: string = new Date().toISOString(),
+  options: CertificateOptions = {}
 ): string {
   const { width: W, height: H } = clampDiffDimensions(
     activeImg.naturalWidth,
     activeImg.naturalHeight
   );
-  const footerH = 74;
+  const auditParts: string[] = [];
+  if (options.approverName) {
+    auditParts.push(`Approved by: ${options.approverName}`);
+  }
+  if (options.sha256) {
+    auditParts.push(`SHA-256: ${options.sha256.slice(0, 16)}...`);
+  }
+  const hasAuditLine = auditParts.length > 0;
+  const footerH = hasAuditLine ? 96 : 74;
   const canvas = document.createElement('canvas');
 
   try {
@@ -260,14 +289,21 @@ export function renderCertificatePng(
     ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(`PROOFLOCK VERIFIED CERTIFICATE  •  ${issueKey}`, 24, H + 30, footerMaxWidth);
 
+    const verifiedCount = zones.filter((z) => !z.violated).length;
     ctx.fillStyle = '#94a3b8';
     ctx.font = '13px ui-monospace, Menlo, monospace';
     ctx.fillText(
-      `Asset: ${filename}  |  Lock Boxes Verified: ${zones.length}  |  Timestamp: ${timestamp}`,
+      `Work item: ${issueKey}  |  Asset: ${filename}  |  Verified Freeze-Magnets: ${verifiedCount}  |  Timestamp: ${timestamp}`,
       24,
       H + 54,
       footerMaxWidth
     );
+
+    if (hasAuditLine) {
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '12px ui-monospace, Menlo, monospace';
+      ctx.fillText(auditParts.join('  |  '), 24, H + 78, footerMaxWidth);
+    }
 
     return canvas.toDataURL('image/png');
   } finally {

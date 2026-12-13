@@ -14,6 +14,8 @@ export type CertificatePreview = {
   issueKey: string;
   timestamp: string;
   verifiedCount: number;
+  approverName: string;
+  sha256: string;
 };
 
 /** Shared props for every lucide icon so stroke weight and size stay uniform. */

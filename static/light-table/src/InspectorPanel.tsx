@@ -7,6 +7,7 @@ import { formatShortTime, LinkedIssueBadge, SEVERITY_LABEL, type ToolMode } from
 interface InspectorPanelProps {
   record: ProofRecord | undefined;
   linkedIssues?: Record<string, LinkedIssueInfo>;
+  isMultiPagePdf?: boolean;
   selectedZoneId: string | null;
   selectedPinId: string | null;
   replyDrafts: Record<string, string>;
@@ -30,6 +31,7 @@ interface InspectorPanelProps {
 export default function InspectorPanel({
   record,
   linkedIssues,
+  isMultiPagePdf = false,
   selectedZoneId,
   selectedPinId,
   replyDrafts,
@@ -103,6 +105,9 @@ export default function InspectorPanel({
                     {z.violated ? <TriangleAlert size={13} strokeWidth={2} /> : <Lock size={13} strokeWidth={2} />}
                   </span>
                   <span className="card-title grow">{z.label}</span>
+                  {((z.page && z.page > 1) || isMultiPagePdf) && (
+                    <span className="tag-neutral">p.{z.page || 1}</span>
+                  )}
                   <Tooltip label="Remove lock box" withArrow>
                     <ActionIcon
                       variant="subtle"
