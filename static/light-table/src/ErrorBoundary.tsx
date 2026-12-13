@@ -46,10 +46,13 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
               <Title order={4}>PROOFLOCK could not load the Light-Table</Title>
             </Group>
             <Text size="sm" c="dimmed">
-              An unexpected error stopped the view. Your proofs, pins, and Lock Boxes are safe in Jira. Reload to try again.
+              An unexpected error stopped the view. Your proofs, pins, and Lock Boxes are safe in Jira. Try recovering in place or reload the frame.
             </Text>
             <Code block>{error.message || 'Unknown error'}</Code>
             <Group justify="flex-end">
+              <Button variant="default" onClick={() => this.setState({ error: null })}>
+                Try again
+              </Button>
               <Button leftSection={<RotateCw size={14} />} onClick={() => window.location.reload()}>
                 Reload
               </Button>

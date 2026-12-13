@@ -3,9 +3,6 @@ export interface ProofAttachment {
   filename: string;
   mimeType: string;
   kind?: 'pdf' | 'image';
-  size: number;
-  created: string;
-  author: string;
   versionNumber: number;
 }
 
@@ -31,14 +28,12 @@ export interface LinkedIssueInfo {
   summary: string;
   status: string;
   statusCategory?: string;
-  assignee?: string;
 }
 
 export interface JiraTransition {
   id: string;
   name: string;
   toName: string;
-  toCategory: string;
 }
 
 export interface FreezeZone {
@@ -81,7 +76,6 @@ export interface GateState {
 }
 
 export interface AuditEntry {
-  at: string;
   actor: string;
   action: string;
   detail: string;
@@ -95,16 +89,12 @@ export interface ProofRecord {
   pins: ProofPin[];
   copyLayers?: Record<string, CopyLayer>;
   auditLog: AuditEntry[];
-  approvedAt: string | null;
-  approvedBy: string | null;
   pendingVerification: boolean;
   gate: GateState;
 }
 
 export interface ProofStateResponse {
   issueKey: string;
-  projectKey: string;
-  summary: string;
   status: string;
   attachments: ProofAttachment[];
   record: ProofRecord;
@@ -112,9 +102,19 @@ export interface ProofStateResponse {
   error?: string;
 }
 
+export interface ProjectProofItem {
+  issueKey: string;
+  summary: string;
+  status?: string;
+  imageCount?: number;
+  gate?: {
+    allowed?: boolean;
+    summary?: string;
+  } | null;
+}
+
 export interface IngestConfigResponse {
   ok: boolean;
-  issueKey: string;
   url: string;
   token: string;
   error?: string;
@@ -122,13 +122,11 @@ export interface IngestConfigResponse {
 
 export interface SeedConfluenceResponse {
   ok: boolean;
-  created?: boolean;
   alreadyExists?: boolean;
   page?: {
     id: string;
     title: string;
   };
-  source?: string;
   /** true when Confluence is unavailable and the built-in rules stay in effect */
   fallback?: boolean;
   error?: string;
@@ -140,7 +138,6 @@ export type WebhookProvider = 'slack' | 'teams' | 'gchat';
 /** Display-safe webhook settings returned by getWebhookConfig / saveWebhookConfig. */
 export interface WebhookConfigResponse {
   ok?: boolean;
-  projectKey?: string;
   configured: boolean;
   enabled: boolean;
   provider: WebhookProvider | null;

@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const lightTableDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+async function loadProductionEngines() {
+  const requireFromLightTable = createRequire(path.join(lightTableDir, 'package.json'));
+  const esbuild = requireFromLightTable('esbuild');
+  const bundle = await esbuild.build({
+    stdin: {
+      contents: `
+        export { groupTokensIntoBlocks, decodeDataUriToUint8Array } from './pdfEngine.ts';
+        export {
+          clampDiffDimensions,
+          pixelRgbaDiff,
+          evaluateFreezeZonesFromBuffers,
+          buildDiffHeatmapRgba,
+          renderCertificatePng,
+          MAX_DIFF_DIMENSION,
+          PIXEL_DIFF_THRESHOLD
+        } from './pixelDiff.ts';
+      `,
+      resolveDir: path.join(lightTableDir, 'src'),
+      loader: 'ts'
+    },
+    bundle: true,
+    format: 'esm',
+    target: 'es2022',
+    write: false,
+    logLevel: 'silent',
+    plugins: [
+      {
+        name: 'stub-pdfjs',
+        setup(build) {
+          build.onResolve({ filter: /^pdfjs-dist(\/.*)?$/ }, (args) => ({
+            path: args.path,
+            namespace: 'stub-pdfjs'
+          }));
+          build.onLoad({ filter: /.*/, namespace: 'stub-pdfjs' }, () => ({
+            contents: `
+              export const GlobalWorkerOptions = { workerSrc: '' };
+              export const PDFWorker = { create: () => ({}) };
+              export const Util = { transform: () => [1, 0, 0, 1, 0, 0] };
+              export const getDocument = () => { throw new Error('stub'); };
+              export default '/stub-worker.mjs';
+            `,
+            loader: 'js'
+          }));
+        }
+      }
+    ]
+  });
+
+  const code = bundle.outputFiles[0].text;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+  return import(dataUrl);
+}
+
+test('pdfEngine.groupTokensIntoBlocks preserves strict reading order on skewed-Y tokens', async () => {
+  const { groupTokensIntoBlocks } = await loadProductionEngines();
+
+  // Adversarially shuffled tokens with slight vertical skew across two lines.
+  // A non-transitive comparator (abs(a.y - b.y) <= tol) scrambles these under TimSort.
+  const tokens = [
+    { text: 'FDIC.', x: 250, endX: 295, y: 106, centerY: 100, fontHeight: 16 },
+    { text: 'Equal', x: 10, endX: 58, y: 142, centerY: 136, fontHeight: 16 },
+    { text: 'Subject', x: 10, endX: 72, y: 100, centerY: 94, fontHeight: 16 },
+    { text: 'Lender.', x: 130, endX: 195, y: 145, centerY: 139, fontHeight: 16 },
+    { text: 'Member', x: 180, endX: 242, y: 104, centerY: 98, fontHeight: 16 },
+    { text: 'to', x: 80, endX: 98, y: 102, centerY: 96, fontHeight: 16 },
+    { text: 'Housing', x: 64, endX: 124, y: 140, centerY: 134, fontHeight: 16 },
+    { text: 'approval.', x: 104, endX: 174, y: 103, centerY: 97, fontHeight: 16 }
+  ];
+
+  const blocks = groupTokensIntoBlocks(tokens, 960, 540);
+  assert.equal(blocks.length, 2, `Expected 2 lines, got ${JSON.stringify(blocks)}`);
+  assert.equal(blocks[0].text, 'Subject to approval. Member FDIC.');
+  assert.equal(blocks[1].text, 'Equal Housing Lender.');
+  assert.ok(blocks[0].yPct < blocks[1].yPct, 'First line must appear above second line');
+});
+
+test('pdfEngine.decodeDataUriToUint8Array validates base64 input cleanly', async () => {
+  const { decodeDataUriToUint8Array } = await loadProductionEngines();
+
+  const valid = decodeDataUriToUint8Array('data:application/pdf;base64,JVBERi0=');
+  assert.equal(Buffer.from(valid).toString('utf8'), '%PDF-');
+
+  assert.throws(() => decodeDataUriToUint8Array(''), /Invalid base64 PDF payload/);
+  assert.throws(() => decodeDataUriToUint8Array('data:application/pdf;base64,not!valid!base64'), /Invalid base64 PDF payload/);
+});
+
+test('pixelDiff evaluates 4-channel RGBA parity between freeze zones and heatmap', async () => {
+  const {
+    evaluateFreezeZonesFromBuffers,
+    buildDiffHeatmapRgba,
+    clampDiffDimensions,
+    MAX_DIFF_DIMENSION
+  } = await loadProductionEngines();
+
+  const width = 10;
+  const height = 10;
+  const baseData = new Uint8ClampedArray(width * height * 4);
+  const activeData = new Uint8ClampedArray(width * height * 4);
+
+  // Fill both images with identical RGB (120, 120, 120, 255).
+  for (let i = 0; i < baseData.length; i += 4) {
+    baseData[i] = 120;
+    baseData[i + 1] = 120;
+    baseData[i + 2] = 120;
+    baseData[i + 3] = 255;
+
+    activeData[i] = 120;
+    activeData[i + 1] = 120;
+    activeData[i + 2] = 120;
+    activeData[i + 3] = 255;
+  }
+
+  // Change ONLY the alpha channel (255 -> 180, delta = 75 > 36) in the top-left 5x5 quadrant.
+  for (let y = 0; y < 5; y++) {
+    for (let x = 0; x < 5; x++) {
+      const idx = (y * width + x) * 4;
+      activeData[idx + 3] = 180;
+    }
+  }
+
+  const zones = [
+    {
+      id: 'alpha-zone',
+      label: 'Alpha region',
+      owner: 'Legal',
+      xPct: 0,
+      yPct: 0,
+      wPct: 50,
+      hPct: 50,
+      tolerancePct: 1.5,
+      driftPct: 0,
+      violated: false,
+      baselineAttachmentId: 'v1'
+    },
+    {
+      id: 'unchanged-zone',
+      label: 'Clean region',
+      owner: 'Brand',
+      xPct: 50,
+      yPct: 50,
+      wPct: 50,
+      hPct: 50,
+      tolerancePct: 1.5,
+      driftPct: 0,
+      violated: false,
+      baselineAttachmentId: 'v1'
+    }
+  ];
+
+  const evaluated = evaluateFreezeZonesFromBuffers(baseData, activeData, width, height, zones);
+  assert.equal(evaluated[0].driftPct, 100);
+  assert.equal(evaluated[0].violated, true);
+  assert.equal(evaluated[1].driftPct, 0);
+  assert.equal(evaluated[1].violated, false);
+
+  const heatmap = new Uint8ClampedArray(width * height * 4);
+  buildDiffHeatmapRgba(baseData, activeData, heatmap);
+
+  // Top-left pixel (alpha-only change) must be highlighted crimson (244, 63, 94) in heatmap too!
+  assert.equal(heatmap[0], 244);
+  assert.equal(heatmap[1], 63);
+  assert.equal(heatmap[2], 94);
+  assert.ok(heatmap[3] >= 185);
+
+  // Bottom-right pixel (unchanged) must be dimmed grayscale (floor(120 * 0.35) = 42).
+  const unchangedIdx = (9 * width + 9) * 4;
+  assert.equal(heatmap[unchangedIdx], 42);
+  assert.equal(heatmap[unchangedIdx + 1], 42);
+  assert.equal(heatmap[unchangedIdx + 2], 42);
+  assert.equal(heatmap[unchangedIdx + 3], 255);
+
+  // Verify dimension clamp caps oversized images at MAX_DIFF_DIMENSION while keeping aspect ratio.
+  const clamped = clampDiffDimensions(4096, 2048);
+  assert.equal(clamped.width, MAX_DIFF_DIMENSION);
+  assert.equal(clamped.height, MAX_DIFF_DIMENSION / 2);
+});
+
+test('pixelDiff.renderCertificatePng clamps tag X and footer maxWidth on narrow images and zeroes canvas', async () => {
+  const { renderCertificatePng } = await loadProductionEngines();
+
+  const fillRectCalls = [];
+  const fillTextCalls = [];
+  let createdCanvas = null;
+
+  const mockCtx = {
+    strokeStyle: '',
+    fillStyle: '',
+    lineWidth: 1,
+    font: '',
+    drawImage() {},
+    strokeRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+    measureText(text) {
+      return { width: text.length * 8 };
+    },
+    fillRect(x, y, w, h) {
+      fillRectCalls.push({ x, y, w, h });
+    },
+    fillText(text, x, y, maxWidth) {
+      fillTextCalls.push({ text, x, y, maxWidth });
+    }
+  };
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      createdCanvas = {
+        width: 0,
+        height: 0,
+        getContext() {
+          return mockCtx;
+        },
+        toDataURL() {
+          return 'data:image/png;base64,MOCK';
+        }
+      };
+      return createdCanvas;
+    }
+  };
+
+  try {
+    const narrowWidth = 220;
+    const narrowImg = { naturalWidth: narrowWidth, naturalHeight: 160 };
+    const zones = [
+      {
+        id: 'fz-right',
+        label: 'Very Long Compliance Disclaimer Label',
+        owner: 'Legal',
+        xPct: 82,
+        yPct: 25,
+        wPct: 16,
+        hPct: 20,
+        tolerancePct: 1.5,
+        driftPct: 0,
+        violated: false,
+        baselineAttachmentId: 'v1'
+      }
+    ];
+
+    const uri = renderCertificatePng(narrowImg, 'MKT-42', 'narrow_banner.png', zones, '2026-12-13T00:00:00.000Z');
+    assert.equal(uri, 'data:image/png;base64,MOCK');
+
+    // First fillRect is the zone tag background (second is the footer bar).
+    const tagRect = fillRectCalls[0];
+    assert.ok(tagRect.x >= 0, `tagX must be >= 0, got ${tagRect.x}`);
+    assert.ok(tagRect.x + tagRect.w <= narrowWidth, `tag right edge ${tagRect.x + tagRect.w} must be <= ${narrowWidth}`);
+
+    // All three fillText calls (zone tag + 2 footer lines) must pass a bounded maxWidth.
+    assert.equal(fillTextCalls.length, 3);
+    for (const call of fillTextCalls) {
+      assert.equal(typeof call.maxWidth, 'number', `fillText("${call.text}") must pass maxWidth`);
+      assert.ok(call.maxWidth > 0 && call.maxWidth <= narrowWidth, `maxWidth ${call.maxWidth} out of bounds`);
+    }
+    assert.equal(fillTextCalls[1].maxWidth, narrowWidth - 48);
+    assert.equal(fillTextCalls[2].maxWidth, narrowWidth - 48);
+
+    // Temp canvas dimensions must be zeroed in finally.
+    assert.equal(createdCanvas.width, 0);
+    assert.equal(createdCanvas.height, 0);
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});

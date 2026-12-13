@@ -1,22 +1,168 @@
 import type { FreezeZone } from './types';
 
+export const MAX_DIFF_DIMENSION = 2048;
+export const PIXEL_DIFF_THRESHOLD = 36;
+
 export function loadImage(dataUri: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = (e) => reject(e);
+    img.onerror = () => reject(new Error('Failed to decode proof image'));
     img.src = dataUri;
   });
 }
 
+export function clampDiffDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxDim = MAX_DIFF_DIMENSION
+): { width: number; height: number } {
+  const rawW = naturalWidth > 0 ? naturalWidth : 960;
+  const rawH = naturalHeight > 0 ? naturalHeight : 540;
+  const longest = Math.max(rawW, rawH);
+  if (longest <= maxDim) {
+    return { width: Math.round(rawW), height: Math.round(rawH) };
+  }
+  const scale = maxDim / longest;
+  return {
+    width: Math.max(1, Math.round(rawW * scale)),
+    height: Math.max(1, Math.round(rawH * scale))
+  };
+}
+
 function drawToOffscreen(img: HTMLImageElement, w: number, h: number): Uint8ClampedArray {
   const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Canvas 2D unavailable');
-  ctx.drawImage(img, 0, 0, w, h);
-  return ctx.getImageData(0, 0, w, h).data;
+  try {
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas 2D unavailable');
+    ctx.drawImage(img, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h).data;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+export function pixelRgbaDiff(
+  baseData: Uint8ClampedArray,
+  activeData: Uint8ClampedArray,
+  offset: number
+): number {
+  return (
+    Math.abs(baseData[offset] - activeData[offset]) +
+    Math.abs(baseData[offset + 1] - activeData[offset + 1]) +
+    Math.abs(baseData[offset + 2] - activeData[offset + 2]) +
+    Math.abs(baseData[offset + 3] - activeData[offset + 3])
+  );
+}
+
+export function evaluateFreezeZonesFromBuffers(
+  baseData: Uint8ClampedArray,
+  activeData: Uint8ClampedArray,
+  width: number,
+  height: number,
+  zones: FreezeZone[]
+): FreezeZone[] {
+  return zones.map((zone) => {
+    const x0 = Math.max(0, Math.floor((zone.xPct / 100) * width));
+    const y0 = Math.max(0, Math.floor((zone.yPct / 100) * height));
+    const x1 = Math.min(width, Math.ceil(((zone.xPct + zone.wPct) / 100) * width));
+    const y1 = Math.min(height, Math.ceil(((zone.yPct + zone.hPct) / 100) * height));
+
+    let totalPixels = 0;
+    let changedPixels = 0;
+
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const i = (y * width + x) * 4;
+        totalPixels++;
+        if (pixelRgbaDiff(baseData, activeData, i) > PIXEL_DIFF_THRESHOLD) {
+          changedPixels++;
+        }
+      }
+    }
+
+    const driftPct = totalPixels > 0 ? Number(((changedPixels / totalPixels) * 100).toFixed(2)) : 0;
+    const tol = zone.tolerancePct ?? 1.5;
+    return {
+      ...zone,
+      driftPct,
+      violated: driftPct > tol
+    };
+  });
+}
+
+export function buildDiffHeatmapRgba(
+  baseData: Uint8ClampedArray,
+  activeData: Uint8ClampedArray,
+  outData: Uint8ClampedArray
+): void {
+  for (let i = 0; i < baseData.length; i += 4) {
+    const diff = pixelRgbaDiff(baseData, activeData, i);
+    if (diff > PIXEL_DIFF_THRESHOLD) {
+      outData[i] = 244;
+      outData[i + 1] = 63;
+      outData[i + 2] = 94;
+      outData[i + 3] = Math.min(255, 110 + diff);
+    } else {
+      // Dim unchanged pixels so changes jump off the light-table
+      outData[i] = Math.floor(activeData[i] * 0.35);
+      outData[i + 1] = Math.floor(activeData[i + 1] * 0.35);
+      outData[i + 2] = Math.floor(activeData[i + 2] * 0.35);
+      outData[i + 3] = 255;
+    }
+  }
+}
+
+function renderHeatmapFromBuffers(
+  baseData: Uint8ClampedArray,
+  activeData: Uint8ClampedArray,
+  width: number,
+  height: number
+): string {
+  const canvas = document.createElement('canvas');
+  try {
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    const out = ctx.createImageData(width, height);
+    buildDiffHeatmapRgba(baseData, activeData, out.data);
+    ctx.putImageData(out, 0, 0);
+    return canvas.toDataURL('image/png');
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+/**
+ * Evaluates all Lock Boxes and generates the pixel-diff heatmap from a single pair of
+ * clamped offscreen RGBA buffers so each comparison rasterizes images only once.
+ */
+export function compareProofImages(
+  baseImg: HTMLImageElement,
+  activeImg: HTMLImageElement,
+  zones: FreezeZone[],
+  sameAttachment: boolean
+): { evaluated: FreezeZone[]; diffUri: string | null } {
+  if (sameAttachment) {
+    return {
+      evaluated: zones.map((z) => ({ ...z, driftPct: 0, violated: false })),
+      diffUri: null
+    };
+  }
+
+  const { width, height } = clampDiffDimensions(baseImg.naturalWidth, baseImg.naturalHeight);
+  const baseData = drawToOffscreen(baseImg, width, height);
+  const activeData = drawToOffscreen(activeImg, width, height);
+
+  const evaluated = evaluateFreezeZonesFromBuffers(baseData, activeData, width, height, zones);
+  const diffUri = renderHeatmapFromBuffers(baseData, activeData, width, height) || null;
+  return { evaluated, diffUri };
 }
 
 /**
@@ -33,42 +179,10 @@ export function evaluateFreezeZones(
     return zones.map((z) => ({ ...z, driftPct: 0, violated: false }));
   }
 
-  const W = baseImg.naturalWidth || 960;
-  const H = baseImg.naturalHeight || 540;
-  const baseData = drawToOffscreen(baseImg, W, H);
-  const activeData = drawToOffscreen(activeImg, W, H);
-
-  return zones.map((zone) => {
-    const x0 = Math.max(0, Math.floor((zone.xPct / 100) * W));
-    const y0 = Math.max(0, Math.floor((zone.yPct / 100) * H));
-    const x1 = Math.min(W, Math.ceil(((zone.xPct + zone.wPct) / 100) * W));
-    const y1 = Math.min(H, Math.ceil(((zone.yPct + zone.hPct) / 100) * H));
-
-    let totalPixels = 0;
-    let changedPixels = 0;
-
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) {
-        const i = (y * W + x) * 4;
-        const dr = Math.abs(baseData[i] - activeData[i]);
-        const dg = Math.abs(baseData[i + 1] - activeData[i + 1]);
-        const db = Math.abs(baseData[i + 2] - activeData[i + 2]);
-        const da = Math.abs(baseData[i + 3] - activeData[i + 3]);
-        totalPixels++;
-        if (dr + dg + db + da > 36) {
-          changedPixels++;
-        }
-      }
-    }
-
-    const driftPct = totalPixels > 0 ? Number(((changedPixels / totalPixels) * 100).toFixed(2)) : 0;
-    const tol = zone.tolerancePct ?? 1.5;
-    return {
-      ...zone,
-      driftPct,
-      violated: driftPct > tol
-    };
-  });
+  const { width, height } = clampDiffDimensions(baseImg.naturalWidth, baseImg.naturalHeight);
+  const baseData = drawToOffscreen(baseImg, width, height);
+  const activeData = drawToOffscreen(activeImg, width, height);
+  return evaluateFreezeZonesFromBuffers(baseData, activeData, width, height, zones);
 }
 
 /**
@@ -78,38 +192,10 @@ export function buildDiffHeatmapDataUri(
   baseImg: HTMLImageElement,
   activeImg: HTMLImageElement
 ): string {
-  const W = baseImg.naturalWidth || 960;
-  const H = baseImg.naturalHeight || 540;
-  const baseData = drawToOffscreen(baseImg, W, H);
-  const activeData = drawToOffscreen(activeImg, W, H);
-
-  const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-
-  const out = ctx.createImageData(W, H);
-  for (let i = 0; i < baseData.length; i += 4) {
-    const diff =
-      Math.abs(baseData[i] - activeData[i]) +
-      Math.abs(baseData[i + 1] - activeData[i + 1]) +
-      Math.abs(baseData[i + 2] - activeData[i + 2]);
-    if (diff > 36) {
-      out.data[i] = 244;
-      out.data[i + 1] = 63;
-      out.data[i + 2] = 94;
-      out.data[i + 3] = Math.min(255, 110 + diff);
-    } else {
-      // Dim unchanged pixels so changes jump off the light-table
-      out.data[i] = Math.floor(activeData[i] * 0.35);
-      out.data[i + 1] = Math.floor(activeData[i + 1] * 0.35);
-      out.data[i + 2] = Math.floor(activeData[i + 2] * 0.35);
-      out.data[i + 3] = 255;
-    }
-  }
-  ctx.putImageData(out, 0, 0);
-  return canvas.toDataURL('image/png');
+  const { width, height } = clampDiffDimensions(baseImg.naturalWidth, baseImg.naturalHeight);
+  const baseData = drawToOffscreen(baseImg, width, height);
+  const activeData = drawToOffscreen(activeImg, width, height);
+  return renderHeatmapFromBuffers(baseData, activeData, width, height);
 }
 
 /**
@@ -127,52 +213,63 @@ export function renderCertificatePng(
   const H = activeImg.naturalHeight || 540;
   const footerH = 74;
   const canvas = document.createElement('canvas');
-  canvas.width = W;
-  canvas.height = H + footerH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas 2D unavailable');
 
-  ctx.drawImage(activeImg, 0, 0, W, H);
+  try {
+    canvas.width = W;
+    canvas.height = H + footerH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D unavailable');
 
-  // Draw verified Lock Boxes
-  for (const z of zones) {
-    const x = (z.xPct / 100) * W;
-    const y = (z.yPct / 100) * H;
-    const w = (z.wPct / 100) * W;
-    const h = (z.hPct / 100) * H;
-    ctx.strokeStyle = z.violated ? '#f43f5e' : '#10b981';
-    ctx.lineWidth = 3;
-    ctx.strokeRect(x, y, w, h);
-    ctx.fillStyle = z.violated ? 'rgba(244,63,94,0.88)' : 'rgba(16,185,129,0.9)';
-    const tag = `${z.violated ? 'VIOLATED' : 'LOCKED OK'}: ${z.label} (${z.driftPct.toFixed(1)}% drift)`;
-    ctx.font = 'bold 13px -apple-system, BlinkMacSystemFont, sans-serif';
-    const tw = ctx.measureText(tag).width + 16;
-    ctx.fillRect(x, Math.max(0, y - 24), tw, 24);
-    ctx.fillStyle = '#020617';
-    ctx.fillText(tag, x + 8, Math.max(16, y - 7));
+    ctx.drawImage(activeImg, 0, 0, W, H);
+
+    // Draw verified Lock Boxes
+    for (const z of zones) {
+      const x = (z.xPct / 100) * W;
+      const y = (z.yPct / 100) * H;
+      const w = (z.wPct / 100) * W;
+      const h = (z.hPct / 100) * H;
+      ctx.strokeStyle = z.violated ? '#f43f5e' : '#10b981';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = z.violated ? 'rgba(244,63,94,0.88)' : 'rgba(16,185,129,0.9)';
+      const tag = `${z.violated ? 'VIOLATED' : 'LOCKED OK'}: ${z.label} (${z.driftPct.toFixed(1)}% drift)`;
+      ctx.font = 'bold 13px -apple-system, BlinkMacSystemFont, sans-serif';
+      const tw = Math.min(W, ctx.measureText(tag).width + 16);
+      const tagX = Math.max(0, Math.min(x, W - tw));
+      const tagY = Math.max(0, y - 24);
+      ctx.fillRect(tagX, tagY, tw, 24);
+      ctx.fillStyle = '#020617';
+      const maxTagTextWidth = Math.max(0, tw - 16);
+      ctx.fillText(tag, tagX + 8, Math.max(16, y - 7), maxTagTextWidth);
+    }
+
+    // Certificate footer bar
+    ctx.fillStyle = '#0b1120';
+    ctx.fillRect(0, H, W, footerH);
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(W, H);
+    ctx.stroke();
+
+    const footerMaxWidth = Math.max(0, W - 48);
+    ctx.fillStyle = '#10b981';
+    ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.fillText(`PROOFLOCK VERIFIED CERTIFICATE  •  ${issueKey}`, 24, H + 30, footerMaxWidth);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '13px ui-monospace, Menlo, monospace';
+    ctx.fillText(
+      `Asset: ${filename}  |  Lock Boxes Verified: ${zones.length}  |  Timestamp: ${timestamp}`,
+      24,
+      H + 54,
+      footerMaxWidth
+    );
+
+    return canvas.toDataURL('image/png');
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  // Certificate footer bar
-  ctx.fillStyle = '#0b1120';
-  ctx.fillRect(0, H, W, footerH);
-  ctx.strokeStyle = '#10b981';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(0, H);
-  ctx.lineTo(W, H);
-  ctx.stroke();
-
-  ctx.fillStyle = '#10b981';
-  ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(`PROOFLOCK VERIFIED CERTIFICATE  •  ${issueKey}`, 24, H + 30);
-
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = '13px ui-monospace, Menlo, monospace';
-  ctx.fillText(
-    `Asset: ${filename}  |  Lock Boxes Verified: ${zones.length}  |  Timestamp: ${timestamp}`,
-    24,
-    H + 54
-  );
-
-  return canvas.toDataURL('image/png');
 }

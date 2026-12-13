@@ -12,7 +12,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const lightTable = path.join(repoRoot, 'static/light-table');
 
@@ -104,6 +104,8 @@ const PAGE = `<!doctype html><html><body><script type="module">
     const { v1, v2, zones } = await (await fetch('/input.json')).json();
     const v1p1 = await renderPdfAttachment(v1, 1);
     const v1p2 = await renderPdfAttachment(v1, 2);
+    const v1OutOfRangeHigh = await renderPdfAttachment(v1, 99);
+    const v1OutOfRangeLow = await renderPdfAttachment(v1, 0);
     const v2p1 = await renderPdfAttachment(v2, 1);
     const v2p2 = await renderPdfAttachment(v2, 2);
     const base = await loadImage(v1p2.imageDataUri);
@@ -112,7 +114,8 @@ const PAGE = `<!doctype html><html><body><script type="module">
     // Control: the same page diffed against itself (as a different attachment) must be 0%.
     const selfDiff = evaluateFreezeZones(base, await loadImage(v1p2.imageDataUri), zones, false);
     const pick = (r) => ({ pageCount: r.pageCount, width: r.width, height: r.height, texts: r.blocks.map((b) => b.text) });
-    await send({ ok: true, v1p1: pick(v1p1), v1p2: pick(v1p2), v2p1: pick(v2p1), v2p2: pick(v2p2),
+    await send({ ok: true, v1p1: pick(v1p1), v1p2: pick(v1p2), v1OutOfRangeHigh: pick(v1OutOfRangeHigh),
+      v1OutOfRangeLow: pick(v1OutOfRangeLow), v2p1: pick(v2p1), v2p2: pick(v2p2),
       samePixels: v1p2.imageDataUri === v2p2.imageDataUri, evaluated, selfDiff });
   } catch (err) {
     await send({ ok: false, error: String((err && err.stack) || err) });
@@ -143,7 +146,14 @@ test('Multi-page PDFs: page count, per-page copy extraction, and page-2 Lock Box
       if (req.method === 'POST' && req.url === '/result') {
         let body = '';
         req.on('data', (chunk) => { body += chunk; });
-        req.on('end', () => { res.end('ok'); resolveResult(JSON.parse(body)); });
+        req.on('end', () => {
+          res.end('ok');
+          try {
+            resolveResult(JSON.parse(body));
+          } catch (err) {
+            resolveResult({ ok: false, error: `Invalid JSON from browser: ${err.message}` });
+          }
+        });
         return;
       }
       const routes = {
@@ -201,6 +211,10 @@ test('Multi-page PDFs: page count, per-page copy extraction, and page-2 Lock Box
   assert.ok(result.v1p2.texts.includes('NovaCard Pro - Card Benefits'));
   assert.ok(result.v1p2.texts.some((t) => t.includes('Member FDIC. Equal Housing Lender.')), `v1 page 2: ${JSON.stringify(result.v1p2.texts)}`);
   assert.ok(result.v2p2.texts.includes('*Subject to approval. FDIC.'), `v2 page 2: ${JSON.stringify(result.v2p2.texts)}`);
+
+  // Out-of-range page numbers clamp cleanly to valid bounds.
+  assert.deepEqual(result.v1OutOfRangeHigh.texts, result.v1p2.texts, 'page 99 must clamp to last page');
+  assert.deepEqual(result.v1OutOfRangeLow.texts, result.v1p1.texts, 'page 0 must clamp to page 1');
 
   // Lock Boxes on page 2.
   assert.equal(result.samePixels, false, 'page 2 renders of v1 and v2 must differ');
