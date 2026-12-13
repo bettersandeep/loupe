@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { view } from '@forge/bridge';
 import { MantineProvider, createTheme, type CSSVariablesResolver } from '@mantine/core';
@@ -8,6 +8,8 @@ import '@mantine/core/styles.layer.css';
 import App from './App';
 import ErrorBoundary from './ErrorBoundary';
 import './styles.css';
+
+const CONTEXT_TIMEOUT_MS = 500;
 
 /**
  * Studio theme tuned to Jira Dark Mode surfaces.
@@ -59,62 +61,90 @@ const cssVariablesResolver: CSSVariablesResolver = () => ({
 
 type ColorMode = 'light' | 'dark';
 
-/**
- * Jira reports 'light', 'dark', or 'auto'. Anything except an explicit 'light' maps to 'dark',
- * because the studio was designed dark-first and that is the safest fallback.
- */
-function toColorMode(value: unknown): ColorMode {
-  return value === 'light' ? 'light' : 'dark';
+function prefersLightMedia(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: light)').matches
+    : false;
 }
 
-/** Writes our palette switch. styles.css swaps its tokens under [data-theme="light"]. */
+/**
+ * Jira reports 'light', 'dark', or 'auto'. 'auto' follows the OS prefers-color-scheme media query.
+ * Unknown or missing values fall back to 'dark' (our studio-first default).
+ */
+function toColorMode(value: unknown): ColorMode {
+  if (value === 'light') return 'light';
+  if (value === 'auto') return prefersLightMedia() ? 'light' : 'dark';
+  return 'dark';
+}
+
+/** Writes our custom palette attribute. styles.css swaps tokens under [data-prooflock-theme="light"]. */
 function applyDocumentTheme(mode: ColorMode) {
-  if (document.documentElement.dataset.theme !== mode) {
-    document.documentElement.dataset.theme = mode;
+  if (document.documentElement.dataset.prooflockTheme !== mode) {
+    document.documentElement.dataset.prooflockTheme = mode;
   }
 }
 
-/** Reads Jira's active color mode once at boot. If the host call fails or returns no theme, we stay dark. */
+/** Reads Jira's active color mode once at boot with a 500ms timeout so mount never stalls. */
 async function readJiraColorMode(): Promise<ColorMode> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const context = await view.getContext();
-    return toColorMode(context.theme?.colorMode);
+    const context = await Promise.race([
+      view.getContext(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), CONTEXT_TIMEOUT_MS);
+      })
+    ]);
+    return toColorMode(context?.theme?.colorMode);
   } catch {
     return 'dark';
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
 /**
  * Keeps Mantine and our CSS tokens in sync with Jira's theme, including live switches.
- *
- * `view.theme.enable()` asks Forge to mirror the Jira theme into this iframe. Forge then sets
- * `data-color-mode` on <html> and updates it whenever the user changes theme in Jira.
- * Forge also writes its own `data-theme` value (e.g. "dark:dark light:light"), which would clobber
- * our `data-theme`, so the observer re-asserts ours after every change.
+ * `view.theme.enable()` mirrors Jira's mode onto `data-color-mode` on <html>. Using our own
+ * `data-prooflock-theme` attribute avoids contending with Forge's own `data-theme` attribute.
  */
 function ThemedRoot({ initialMode }: { initialMode: ColorMode }) {
   const [colorMode, setColorMode] = useState<ColorMode>(initialMode);
-  // The observer callback is created once, so it reads the latest mode through a ref.
-  const colorModeRef = useRef<ColorMode>(initialMode);
 
   useEffect(() => {
-    colorModeRef.current = colorMode;
     applyDocumentTheme(colorMode);
   }, [colorMode]);
 
   useEffect(() => {
     const html = document.documentElement;
-    const observer = new MutationObserver(() => {
+    const syncFromHost = () => {
       const live = html.getAttribute('data-color-mode');
-      const next = live ? toColorMode(live) : colorModeRef.current;
-      applyDocumentTheme(next); // no-op unless Forge overwrote our data-theme
+      if (!live) return;
+      const next = toColorMode(live);
+      applyDocumentTheme(next);
       setColorMode(next);
-    });
-    observer.observe(html, { attributes: true, attributeFilter: ['data-color-mode', 'data-theme'] });
+    };
+
+    const observer = new MutationObserver(syncFromHost);
+    observer.observe(html, { attributes: true, attributeFilter: ['data-color-mode'] });
+
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: light)')
+        : null;
+    const onMediaChange = () => {
+      if (html.getAttribute('data-color-mode') === 'auto') {
+        syncFromHost();
+      }
+    };
+    mediaQuery?.addEventListener?.('change', onMediaChange);
+
     view.theme.enable().catch(() => {
       // Theming is optional: if the host refuses, we keep the boot-time mode.
     });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      mediaQuery?.removeEventListener?.('change', onMediaChange);
+    };
   }, []);
 
   return (
@@ -129,7 +159,12 @@ function ThemedRoot({ initialMode }: { initialMode: ColorMode }) {
 // Resolve the theme before the first paint so Light Mode users never see a dark flash.
 readJiraColorMode().then((initialMode) => {
   applyDocumentTheme(initialMode);
-  ReactDOM.createRoot(document.getElementById('root')!).render(
+  const rootEl = document.getElementById('root');
+  if (!rootEl) {
+    console.error('PROOFLOCK mount failed: #root element not found.');
+    return;
+  }
+  ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
       <ThemedRoot initialMode={initialMode} />
     </React.StrictMode>

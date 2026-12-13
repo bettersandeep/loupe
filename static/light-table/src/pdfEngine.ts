@@ -6,6 +6,8 @@ GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 // How long a Web Worker gets to boot and post pdf.js's "ready" message before we give up on it.
 const WORKER_BOOT_TIMEOUT_MS = 10000;
+const MAX_RENDER_DIM = 2400;
+const MAX_RENDER_PIXELS = 4_000_000;
 
 /**
  * Starts the pdf.js Web Worker and resolves once it posts its "ready" message.
@@ -15,19 +17,22 @@ const WORKER_BOOT_TIMEOUT_MS = 10000;
 function bootWebWorker(): Promise<Worker> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(pdfWorkerUrl, { type: 'module' });
+    const onMessage = (event: MessageEvent) => {
+      if (event.data?.action !== 'ready') return;
+      clearTimeout(timer);
+      worker.removeEventListener('message', onMessage);
+      resolve(worker);
+    };
     const fail = (reason: string) => {
       clearTimeout(timer);
+      worker.removeEventListener('message', onMessage);
       worker.terminate();
       reject(new Error(reason));
     };
     const timer = setTimeout(() => fail('pdf.js worker did not start in time'), WORKER_BOOT_TIMEOUT_MS);
     worker.addEventListener('error', () => fail('pdf.js worker failed to load'), { once: true });
     worker.addEventListener('messageerror', () => fail('pdf.js worker message error'), { once: true });
-    worker.addEventListener('message', (event) => {
-      if (event.data?.action !== 'ready') return;
-      clearTimeout(timer);
-      resolve(worker);
-    });
+    worker.addEventListener('message', onMessage);
   });
 }
 
@@ -47,12 +52,26 @@ let pdfWorkerPromise: Promise<PDFWorker | undefined> | null = null;
  */
 function getPdfWorker(): Promise<PDFWorker | undefined> {
   pdfWorkerPromise ??= bootWebWorker()
-    .then((port) => PDFWorker.create({ port }))
+    .then((port) => {
+      try {
+        return PDFWorker.create({ port });
+      } catch (err) {
+        port.terminate();
+        throw err;
+      }
+    })
     .catch(async (err: unknown) => {
       console.warn('[pdfEngine] Web Worker unavailable, parsing PDFs on the main thread:', err);
-      (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = await import('pdfjs-dist/build/pdf.worker.min.mjs');
-      // undefined = let getDocument create its own (fake, main-thread) worker per document.
-      return undefined;
+      try {
+        (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = await import(
+          'pdfjs-dist/build/pdf.worker.min.mjs'
+        );
+        // undefined = let getDocument create its own (fake, main-thread) worker per document.
+        return undefined;
+      } catch (fallbackErr) {
+        pdfWorkerPromise = null;
+        throw fallbackErr;
+      }
     });
   return pdfWorkerPromise;
 }
@@ -65,7 +84,7 @@ export interface PdfRenderResult {
   blocks: CopyBlock[];
 }
 
-interface PositionedToken {
+export interface PositionedToken {
   text: string;
   x: number;
   endX: number;
@@ -74,11 +93,22 @@ interface PositionedToken {
   fontHeight: number;
 }
 
-function decodeDataUriToUint8Array(dataUri: string): Uint8Array {
+export function decodeDataUriToUint8Array(dataUri: string): Uint8Array {
+  if (typeof dataUri !== 'string' || dataUri.length === 0) {
+    throw new Error('Invalid base64 PDF payload: empty input.');
+  }
   const commaIdx = dataUri.indexOf(',');
   const base64 = commaIdx >= 0 ? dataUri.slice(commaIdx + 1) : dataUri;
   const clean = base64.replace(/\s+/g, '');
-  const binary = atob(clean);
+  if (!clean || clean.length % 4 === 1 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    throw new Error('Invalid base64 PDF payload.');
+  }
+  let binary: string;
+  try {
+    binary = atob(clean);
+  } catch {
+    throw new Error('Failed to decode base64 PDF payload.');
+  }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -90,7 +120,7 @@ function clampPct(value: number): number {
   return Number(Math.max(2, Math.min(98, value)).toFixed(1));
 }
 
-function groupTokensIntoBlocks(
+export function groupTokensIntoBlocks(
   tokens: PositionedToken[],
   viewportWidth: number,
   viewportHeight: number
@@ -99,14 +129,39 @@ function groupTokensIntoBlocks(
     return [];
   }
 
-  // Sort roughly top-to-bottom, then left-to-right
-  const sorted = [...tokens].sort((a, b) => {
-    const lineTol = Math.max(a.fontHeight, b.fontHeight) * 0.55;
-    if (Math.abs(a.y - b.y) <= lineTol) {
-      return a.x - b.x;
+  // Strictly transitive Y sort, then cluster into vertical line buckets using each bucket's anchor Y,
+  // then sort each bucket strictly left-to-right by X.
+  const byY = [...tokens].sort((a, b) => a.y - b.y);
+
+  interface VerticalBucket {
+    anchorY: number;
+    maxFontHeight: number;
+    tokens: PositionedToken[];
+  }
+
+  const buckets: VerticalBucket[] = [];
+  for (const tok of byY) {
+    const prevBucket = buckets[buckets.length - 1];
+    if (prevBucket) {
+      const lineTol = Math.max(prevBucket.maxFontHeight, tok.fontHeight, 8) * 0.55;
+      if (Math.abs(tok.y - prevBucket.anchorY) <= lineTol) {
+        prevBucket.tokens.push(tok);
+        prevBucket.maxFontHeight = Math.max(prevBucket.maxFontHeight, tok.fontHeight);
+        continue;
+      }
     }
-    return a.y - b.y;
-  });
+    buckets.push({
+      anchorY: tok.y,
+      maxFontHeight: tok.fontHeight,
+      tokens: [tok]
+    });
+  }
+
+  const ordered: PositionedToken[] = [];
+  for (const bucket of buckets) {
+    bucket.tokens.sort((a, b) => a.x - b.x);
+    ordered.push(...bucket.tokens);
+  }
 
   interface LineGroup {
     text: string;
@@ -120,7 +175,7 @@ function groupTokensIntoBlocks(
 
   const groups: LineGroup[] = [];
 
-  for (const tok of sorted) {
+  for (const tok of ordered) {
     const prev = groups[groups.length - 1];
     if (prev) {
       const refHeight = Math.max(prev.fontHeight, tok.fontHeight, 8);
@@ -169,6 +224,19 @@ function groupTokensIntoBlocks(
     .filter((b) => b.text.length > 0);
 }
 
+function computeClampedRenderScale(baseWidth: number, baseHeight: number): number {
+  let scale = baseWidth > 0 ? Math.min(2.2, Math.max(1.25, 960 / baseWidth)) : 1.5;
+  const maxDim = Math.max(baseWidth, baseHeight);
+  if (maxDim > 0) {
+    scale = Math.min(scale, MAX_RENDER_DIM / maxDim);
+  }
+  const basePixels = baseWidth * baseHeight;
+  if (basePixels > 0) {
+    scale = Math.min(scale, Math.sqrt(MAX_RENDER_PIXELS / basePixels));
+  }
+  return Math.max(0.1, scale);
+}
+
 export async function renderPdfAttachment(
   dataUri: string,
   pageNum = 1
@@ -190,32 +258,38 @@ export async function renderPdfAttachment(
 
     try {
       const baseViewport = page.getViewport({ scale: 1 });
-      const targetScale =
-        baseViewport.width > 0
-          ? Math.min(2.2, Math.max(1.25, 960 / baseViewport.width))
-          : 1.5;
+      const targetScale = computeClampedRenderScale(baseViewport.width, baseViewport.height);
       const viewport = page.getViewport({ scale: targetScale });
 
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(viewport.width));
-      canvas.height = Math.max(1, Math.round(viewport.height));
+      const renderedWidth = Math.max(1, Math.round(viewport.width));
+      const renderedHeight = Math.max(1, Math.round(viewport.height));
+      let imageDataUri = '';
 
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        throw new Error('Could not initialize 2D canvas context for PDF rendering.');
+      try {
+        canvas.width = renderedWidth;
+        canvas.height = renderedHeight;
+
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('Could not initialize 2D canvas context for PDF rendering.');
+        }
+
+        // Paint crisp white paper backdrop before rendering PDF page
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({
+          canvas,
+          canvasContext: ctx,
+          viewport
+        }).promise;
+
+        imageDataUri = canvas.toDataURL('image/png');
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
       }
-
-      // Paint crisp white paper backdrop before rendering PDF page
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      await page.render({
-        canvas,
-        canvasContext: ctx,
-        viewport
-      }).promise;
-
-      const imageDataUri = canvas.toDataURL('image/png');
 
       // Extract real text layer items + exact viewport spatial coordinates
       const textContent = await page.getTextContent();
@@ -255,8 +329,8 @@ export async function renderPdfAttachment(
       return {
         imageDataUri,
         pageCount,
-        width: canvas.width,
-        height: canvas.height,
+        width: renderedWidth,
+        height: renderedHeight,
         blocks
       };
     } finally {

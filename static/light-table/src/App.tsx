@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback, type ReactNode } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { invoke } from '@forge/bridge';
 import {
   ActionIcon,
@@ -6,12 +6,9 @@ import {
   Kbd,
   Loader,
   Menu,
-  Modal,
   NativeSelect,
   SegmentedControl,
   Slider,
-  Textarea,
-  TextInput,
   Tooltip
 } from '@mantine/core';
 import {
@@ -21,63 +18,75 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsLeftRight,
-  CircleCheck,
-  Download,
   Columns2,
   Diff,
   FileText,
   Image as ImageIcon,
-  Info,
   Layers,
   Lock,
   MapPin,
   Maximize,
   Minus,
   MousePointer2,
-  Paperclip,
   Plug,
   Plus,
   ShieldAlert,
-  ShieldCheck,
   Sparkles,
   SquareDashed,
-  Trash2,
   TriangleAlert,
   Upload,
   X
 } from 'lucide-react';
 import type {
+  AuditEntry,
   FreezeZone,
   JiraTransition,
   LinkedIssueInfo,
+  ProjectProofItem,
   ProofAttachment,
   ProofPin,
+  ProofRecord,
   ProofStateResponse
 } from './types';
 import {
   loadImage,
   evaluateFreezeZones,
-  buildDiffHeatmapDataUri,
+  compareProofImages,
   renderCertificatePng
 } from './pixelDiff';
 // Type-only import: the PDF engine (and its large pdfjs-dist dependency) is loaded lazily
 // with a dynamic import() the first time a PDF attachment is rendered.
 import type { PdfRenderResult } from './pdfEngine';
 import ConnectToolsModal from './ConnectToolsModal';
+import IssueContextSidebar from './IssueContextSidebar';
+import ProjectQueue from './ProjectQueue';
+import InspectorPanel from './InspectorPanel';
+import ProofModals from './ProofModals';
+import {
+  BrandMark,
+  EmptyState,
+  formatError,
+  GateBadge,
+  ICON,
+  Lozenge,
+  Toast,
+  type BoxGeometry,
+  type CertificatePreview,
+  type CompareMode,
+  type PinSeverity,
+  type ToastTone,
+  type ToolMode
+} from './shared';
 
-type ToolMode = 'pan' | 'pin' | 'lockbox';
-type CompareMode = 'split' | 'onion' | 'diff';
-type ToastTone = 'info' | 'success' | 'error';
-type PinSeverity = 'info' | 'change' | 'blocker';
 type ViewState = { zoom: number; pan: { x: number; y: number } };
-type BoxGeometry = { xPct: number; yPct: number; wPct: number; hPct: number };
-/** A rendered certificate waiting in the preview modal for Attach or Download. */
-type CertificatePreview = {
-  dataUri: string;
-  issueKey: string;
-  timestamp: string;
-  verifiedCount: number;
-};
+
+interface ProofMutationPayload {
+  activeAttachmentId?: string;
+  baselineAttachmentId?: string;
+  freezeZones?: FreezeZone[];
+  pins?: ProofPin[];
+  auditEntry?: AuditEntry;
+}
 
 /** Smallest Lock Box side (in % of the proof). Matches the draw-a-new-box minimum. */
 const MIN_BOX_PCT = 2;
@@ -87,44 +96,80 @@ const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 2.5;
 const FIT_VIEW: ViewState = { zoom: 1, pan: { x: 0, y: 0 } };
 
-/** Shared props for every lucide icon so stroke weight and size stay uniform. */
-const ICON = { size: 14, strokeWidth: 1.75 } as const;
+/** Upper bound on cached images / PDFs / rendered pages to prevent unbounded memory growth. */
+const MAX_CACHE_ENTRIES = 10;
 
-const SEVERITY_LABEL: Record<PinSeverity, string> = {
-  info: 'Info',
-  change: 'Change',
-  blocker: 'Blocker'
-};
+const TOOL_DATA = [
+  {
+    value: 'pan',
+    label: (
+      <span className="seg-label" title="Inspect (Esc)">
+        <MousePointer2 {...ICON} />
+        Inspect
+      </span>
+    )
+  },
+  {
+    value: 'pin',
+    label: (
+      <span className="seg-label" title="Add a comment pin (P)">
+        <MapPin {...ICON} />
+        Pin
+      </span>
+    )
+  },
+  {
+    value: 'lockbox',
+    label: (
+      <span className="seg-label" title="Draw a Legal Freeze-Magnet (L)">
+        <SquareDashed {...ICON} />
+        Lock box
+      </span>
+    )
+  }
+];
 
-function clampZoom(z: number): number {
-  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(z.toFixed(3))));
-}
+const COMPARE_DATA = [
+  {
+    value: 'split',
+    label: (
+      <span className="seg-label">
+        <Columns2 {...ICON} />
+        Split
+      </span>
+    )
+  },
+  {
+    value: 'onion',
+    label: (
+      <span className="seg-label">
+        <Layers {...ICON} />
+        Onion
+      </span>
+    )
+  },
+  {
+    value: 'diff',
+    label: (
+      <span className="seg-label">
+        <Diff {...ICON} />
+        Diff
+      </span>
+    )
+  }
+];
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function clampZoom(z: number): number {
+  return clamp(Number(z.toFixed(3)), MIN_ZOOM, MAX_ZOOM);
+}
+
 /** Rounds a % coordinate to 2 decimals so stored geometry stays clean. */
 function round2(v: number): number {
   return Math.round(v * 100) / 100;
-}
-
-/**
- * Signature of everything the automatic pixel-diff depends on. The auto-evaluation effect skips
- * work when the signature did not change; a Lock Box edit sets it up front to avoid a second run.
- */
-function freezeEvalSig(
-  issueKey: string,
-  baselineId: string,
-  activeId: string,
-  pdfPage: number,
-  baseUri: string,
-  activeUri: string,
-  zones: FreezeZone[]
-): string {
-  return `${issueKey}:${baselineId}:${activeId}:p${pdfPage}:${baseUri.length}:${activeUri.length}:${zones
-    .map((z) => `${z.id}@${z.xPct},${z.yPct},${z.wPct},${z.hPct}`)
-    .join('|')}`;
 }
 
 function isPdfAttachment(att?: ProofAttachment | null): boolean {
@@ -136,98 +181,53 @@ function isPdfAttachment(att?: ProofAttachment | null): boolean {
   );
 }
 
-function getStatusTone(status?: string, statusCategory?: string): 'done' | 'progress' | 'todo' {
-  const cat = (statusCategory || '').toLowerCase();
-  const s = (status || '').toLowerCase();
-  if (cat === 'done' || /done|approved|published|closed|resolved|complete/.test(s)) {
-    return 'done';
+/** Keys PDFs by `${id}:p${page}` and raster images by `id` so page switches never diff mismatched pages. */
+function imageCacheKey(att: ProofAttachment | undefined | null, page: number): string | null {
+  if (!att) return null;
+  return isPdfAttachment(att) ? `${att.id}:p${page}` : att.id;
+}
+
+/** Inserts into a plain object map while capping total entries (oldest keys evicted first). */
+function putBounded<V>(
+  map: Record<string, V>,
+  key: string,
+  value: V,
+  max = MAX_CACHE_ENTRIES
+): Record<string, V> {
+  const next: Record<string, V> = {};
+  for (const k of Object.keys(map)) {
+    if (k !== key) next[k] = map[k];
   }
-  if (cat === 'indeterminate' || /progress|review|qa|active|working/.test(s)) {
-    return 'progress';
+  next[key] = value;
+  const keys = Object.keys(next);
+  if (keys.length > max) {
+    for (let i = 0; i < keys.length - max; i++) {
+      delete next[keys[i]];
+    }
   }
-  return 'todo';
+  return next;
 }
 
-function formatShortTime(iso?: string): string {
-  if (!iso) return '';
-  try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  } catch {
-    return '';
-  }
-}
-
-/** Jira-style status lozenge (gray = to do, blue = in progress, green = done). */
-function Lozenge({ status, category }: { status: string; category?: string }) {
-  return <span className={`lozenge tone-${getStatusTone(status, category)}`}>{status}</span>;
-}
-
-/** Publish Gate badge. Green only when the gate is really clear; red only when it is blocked. */
-function GateBadge({ allowed, children }: { allowed: boolean; children: ReactNode }) {
-  return (
-    <span className={`gate-badge ${allowed ? 'ok' : 'blocked'}`}>
-      {allowed ? <ShieldCheck size={13} strokeWidth={2} /> : <ShieldAlert size={13} strokeWidth={2} />}
-      {children}
-    </span>
-  );
-}
-
-/** Bespoke ProofLock mark: two interlocking crop-frame clamps locking a center registration pixel. */
-function BrandMark({ compact = false }: { compact?: boolean }) {
-  const px = compact ? 18 : 20;
-  return (
-    <span className="brand">
-      <span className="brand-mark" aria-hidden>
-        <svg width={px} height={px} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M3 13V4.5A1.5 1.5 0 0 1 4.5 3H15v3.5H6.5V13H3Z" fill="currentColor" />
-          <path d="M21 11v8.5a1.5 1.5 0 0 1-1.5 1.5H9v-3.5h8.5V11H21Z" fill="currentColor" />
-          <rect x="9.5" y="9.5" width="5" height="5" rx="0.75" className="brand-mark-seal" />
-        </svg>
-      </span>
-      <span className="brand-name">ProofLock</span>
-    </span>
-  );
-}
-
-/** Centered empty / loading state used by several views. */
-function EmptyState({
-  icon,
-  title,
-  children,
-  action
-}: {
-  icon: ReactNode;
-  title: string;
-  children?: ReactNode;
-  action?: ReactNode;
-}) {
-  return (
-    <div className="empty-state">
-      <span className="empty-icon">{icon}</span>
-      <h2 className="empty-title">{title}</h2>
-      {children && <p className="empty-body">{children}</p>}
-      {action}
-    </div>
-  );
-}
-
-function Toast({ msg, tone }: { msg: string; tone: ToastTone }) {
-  const icon =
-    tone === 'success' ? (
-      <CircleCheck {...ICON} />
-    ) : tone === 'error' ? (
-      <TriangleAlert {...ICON} />
-    ) : (
-      <Info {...ICON} />
-    );
-  return (
-    <div className={`toast ${tone}`} role="status">
-      {icon}
-      <span>{msg}</span>
-    </div>
-  );
+/**
+ * Signature of everything the automatic pixel-diff depends on. Includes image identity keys,
+ * content length/tail fingerprints, and every zone's geometry and tolerance.
+ */
+function freezeEvalSig(
+  issueKey: string,
+  baselineId: string,
+  activeId: string,
+  pdfPage: number,
+  baseKey: string,
+  activeKey: string,
+  baseUri: string,
+  activeUri: string,
+  zones: FreezeZone[]
+): string {
+  const baseFp = `${baseKey}#${baseUri.length}:${baseUri.slice(-24)}`;
+  const activeFp = `${activeKey}#${activeUri.length}:${activeUri.slice(-24)}`;
+  return `${issueKey}:${baselineId}:${activeId}:p${pdfPage}:${baseFp}:${activeFp}:${zones
+    .map((z) => `${z.id}@${z.xPct},${z.yPct},${z.wPct},${z.hPct}:${z.tolerancePct}`)
+    .join('|')}`;
 }
 
 export default function App() {
@@ -237,7 +237,7 @@ export default function App() {
     projectKey: string | null;
   } | null>(null);
   const [selectedIssueKey, setSelectedIssueKey] = useState<string | null>(null);
-  const [projectItems, setProjectItems] = useState<any[]>([]);
+  const [projectItems, setProjectItems] = useState<ProjectProofItem[]>([]);
   const [state, setState] = useState<ProofStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
@@ -248,16 +248,37 @@ export default function App() {
   const [transitioning, setTransitioning] = useState(false);
   const [gateBlockBanner, setGateBlockBanner] = useState<string | null>(null);
 
-  // Image & PDF caches (attachmentId -> rendered PNG dataUri)
+  // Image & PDF caches (keyed by `${att.id}:p${page}` for PDFs, `att.id` for images)
   const [imgCache, setImgCache] = useState<Record<string, string>>({});
   const [diffUri, setDiffUri] = useState<string | null>(null);
   const [pdfPage, setPdfPage] = useState<number>(1);
   const [pdfPageCounts, setPdfPageCounts] = useState<Record<string, number>>({});
+  const imgCacheRef = useRef<Record<string, string>>({});
+  const pdfPageCountsRef = useRef<Record<string, number>>({});
   const rawPdfCacheRef = useRef<Record<string, string>>({});
   const pdfRenderedCacheRef = useRef<Record<string, PdfRenderResult>>({});
   const inFlightRef = useRef<Set<string>>(new Set());
   const savedCopyLayerRef = useRef<Set<string>>(new Set());
   const pdfPageChangedRef = useRef<boolean>(false);
+
+  // Concurrency & cancellation refs
+  const stateRef = useRef<ProofStateResponse | null>(null);
+  stateRef.current = state;
+  const activeIssueKeyRef = useRef<string | null>(null);
+  activeIssueKeyRef.current = selectedIssueKey;
+  const activePdfPageRef = useRef<number>(1);
+  activePdfPageRef.current = pdfPage;
+  const activeLoadIdRef = useRef<number>(0);
+  const activeTransitionLoadIdRef = useRef<number>(0);
+  const evalSeqRef = useRef<number>(0);
+  const mutationQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const lastEvalSig = useRef<string>('');
+
+  // Timers & active window listener cleanup refs
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusPinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusZoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const boxEditCleanupRef = useRef<(() => void) | null>(null);
 
   // Studio interaction state
   const [tool, setTool] = useState<ToolMode>('pan');
@@ -266,9 +287,7 @@ export default function App() {
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [onionOpacity, setOnionOpacity] = useState(55);
 
-  // Canvas camera. Zoom and pan live in ONE state object so a zoom-at-cursor step can update
-  // both atomically. The proof frame is drawn with `translate(pan) scale(zoom)` around its
-  // top-center point, so pins and Lock Boxes (children of the frame) follow automatically.
+  // Canvas camera
   const [view, setView] = useState<ViewState>(FIT_VIEW);
   const { zoom, pan } = view;
   const [isPanning, setIsPanning] = useState(false);
@@ -298,16 +317,11 @@ export default function App() {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [dragCurr, setDragCurr] = useState<{ x: number; y: number } | null>(null);
-  const [pendingBox, setPendingBox] = useState<{
-    xPct: number;
-    yPct: number;
-    wPct: number;
-    hPct: number;
-  } | null>(null);
+  const [pendingBox, setPendingBox] = useState<BoxGeometry | null>(null);
   const [boxLabel, setBoxLabel] = useState('');
+  const [savingBox, setSavingBox] = useState(false);
 
-  // Moving / resizing an existing Lock Box. While the pointer is down we only render the live
-  // geometry (no network, no pixel-diff). Evaluation and persistence run once on pointer up.
+  // Moving / resizing an existing Lock Box
   const [liveBox, setLiveBox] = useState<({ id: string } & BoxGeometry) | null>(null);
 
   // Approved Proof Certificate preview modal
@@ -319,25 +333,145 @@ export default function App() {
   const [pinTitle, setPinTitle] = useState('');
   const [pinText, setPinText] = useState('');
   const [pinSeverity, setPinSeverity] = useState<PinSeverity>('change');
+  const [savingPin, setSavingPin] = useState(false);
+
+  const [resolvedProjectKey, setResolvedProjectKey] = useState<string | null>(null);
+
+  // Cleanup all timers and active window drag listeners on unmount
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (focusPinTimerRef.current) clearTimeout(focusPinTimerRef.current);
+      if (focusZoneTimerRef.current) clearTimeout(focusZoneTimerRef.current);
+      boxEditCleanupRef.current?.();
+      boxEditCleanupRef.current = null;
+    };
+  }, []);
 
   const showToast = useCallback((msg: string, tone: ToastTone = 'info') => {
     setToast({ msg, tone });
-    setTimeout(() => setToast((curr) => (curr?.msg === msg ? null : curr)), 4000);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast((curr) => (curr?.msg === msg ? null : curr));
+    }, 4000);
   }, []);
 
+  // Reset all issue-scoped UI state and caches whenever the active issue changes
+  const prevIssueKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevIssueKeyRef.current === selectedIssueKey) return;
+    prevIssueKeyRef.current = selectedIssueKey;
+
+    boxEditCleanupRef.current?.();
+    boxEditCleanupRef.current = null;
+    evalSeqRef.current += 1;
+    lastEvalSig.current = '';
+    pdfPageChangedRef.current = false;
+
+    imgCacheRef.current = {};
+    pdfPageCountsRef.current = {};
+    rawPdfCacheRef.current = {};
+    pdfRenderedCacheRef.current = {};
+    inFlightRef.current.clear();
+    savedCopyLayerRef.current.clear();
+
+    setImgCache({});
+    setPdfPageCounts({});
+    setPdfPage(1);
+    setView(FIT_VIEW);
+    setTool('pan');
+    setTransitions([]);
+    setGateBlockBanner(null);
+    setSelectedPinId(null);
+    setSelectedZoneId(null);
+    setReplyDrafts({});
+    setPendingPin(null);
+    setPendingBox(null);
+    setLiveBox(null);
+    setCertPreview(null);
+    setDiffUri(null);
+    setDragStart(null);
+    setDragCurr(null);
+    setConnectOpen(false);
+  }, [selectedIssueKey]);
+
+  /**
+   * Serializes all `saveProofMutations` calls per issue so rapid edits never clobber each other
+   * via stale render closures, with centralized error handling and issue-key state guards.
+   */
+  const enqueueProofMutation = useCallback(
+    (
+      issueKey: string,
+      buildPayload: (current: ProofStateResponse | null) => ProofMutationPayload | null | Promise<ProofMutationPayload | null>,
+      options?: {
+        errorPrefix?: string;
+        onError?: (err: unknown) => void;
+      }
+    ): Promise<ProofRecord | null> => {
+      const prevTail = mutationQueueRef.current.get(issueKey) ?? Promise.resolve();
+      const task = prevTail
+        .catch(() => undefined)
+        .then(async (): Promise<ProofRecord | null> => {
+          try {
+            const current = stateRef.current?.issueKey === issueKey ? stateRef.current : null;
+            const payload = await buildPayload(current);
+            if (!payload) return null;
+
+            const saved = (await invoke('saveProofMutations', {
+              issueKey,
+              ...payload
+            })) as { ok?: boolean; error?: string; record?: ProofRecord };
+
+            if (saved?.ok === false) {
+              throw new Error(saved.error || 'Could not save proof changes.');
+            }
+            if (saved?.record) {
+              if (stateRef.current && stateRef.current.issueKey === issueKey) {
+                stateRef.current = { ...stateRef.current, record: saved.record };
+              }
+              setState((prev) =>
+                prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev
+              );
+              return saved.record;
+            }
+            return null;
+          } catch (err: unknown) {
+            options?.onError?.(err);
+            const prefix = options?.errorPrefix || 'Save failed';
+            showToast(`${prefix}: ${formatError(err)}`, 'error');
+            return null;
+          }
+        });
+
+      mutationQueueRef.current.set(issueKey, task);
+      void task.finally(() => {
+        if (mutationQueueRef.current.get(issueKey) === task) {
+          mutationQueueRef.current.delete(issueKey);
+        }
+      });
+      return task;
+    },
+    [showToast]
+  );
+
   const loadTransitions = useCallback(async (issueKey: string) => {
+    const reqId = ++activeTransitionLoadIdRef.current;
     try {
       const res = (await invoke('getIssueTransitions', { issueKey })) as {
         transitions?: JiraTransition[];
       };
+      if (reqId !== activeTransitionLoadIdRef.current || activeIssueKeyRef.current !== issueKey) return;
       setTransitions(Array.isArray(res?.transitions) ? res.transitions : []);
     } catch {
+      if (reqId !== activeTransitionLoadIdRef.current || activeIssueKeyRef.current !== issueKey) return;
       setTransitions([]);
     }
   }, []);
 
   const loadIssueState = useCallback(
     async (issueKey: string) => {
+      const loadId = ++activeLoadIdRef.current;
       setLoading(true);
       setGateBlockBanner(null);
       setPdfPage(1);
@@ -345,18 +479,20 @@ export default function App() {
       pdfPageChangedRef.current = false;
       try {
         const res = (await invoke('getProofState', { issueKey })) as ProofStateResponse;
+        if (loadId !== activeLoadIdRef.current) return;
         setState(res);
         void loadTransitions(issueKey);
-      } catch (err: any) {
-        showToast(`Load error: ${err?.message || err}`, 'error');
+      } catch (err: unknown) {
+        if (loadId !== activeLoadIdRef.current) return;
+        showToast(`Load error: ${formatError(err)}`, 'error');
       } finally {
-        setLoading(false);
+        if (loadId === activeLoadIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [showToast, loadTransitions]
   );
-
-  const [resolvedProjectKey, setResolvedProjectKey] = useState<string | null>(null);
 
   const loadProjectQueue = useCallback(
     async (projectKey?: string | null) => {
@@ -364,11 +500,11 @@ export default function App() {
       try {
         const res = (await invoke('listProjectProofs', {
           projectKey: projectKey || undefined
-        })) as any;
+        })) as { items?: ProjectProofItem[]; projectKey?: string };
         setProjectItems(res?.items || []);
         if (res?.projectKey) setResolvedProjectKey(res.projectKey);
-      } catch (err: any) {
-        showToast(`Queue error: ${err?.message || err}`, 'error');
+      } catch (err: unknown) {
+        showToast(`Queue error: ${formatError(err)}`, 'error');
       } finally {
         setLoading(false);
       }
@@ -379,7 +515,11 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const ctx = (await invoke('getContextInfo')) as any;
+        const ctx = (await invoke('getContextInfo')) as {
+          moduleType: string;
+          issueKey: string | null;
+          projectKey: string | null;
+        };
         setContextInfo(ctx);
         if (ctx?.projectKey) setResolvedProjectKey(ctx.projectKey);
         if (ctx?.issueKey) {
@@ -388,9 +528,9 @@ export default function App() {
         } else {
           await loadProjectQueue(ctx?.projectKey || null);
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         setLoading(false);
-        showToast(`Init failed: ${err?.message || err}`, 'error');
+        showToast(`Init failed: ${formatError(err)}`, 'error');
       }
     })();
   }, [loadIssueState, loadProjectQueue, showToast]);
@@ -402,14 +542,13 @@ export default function App() {
     }
   }, [state?.record?.gate?.allowed]);
 
-  // Direct draggable Split Curtain window listeners.
-  // frameRef's bounding rect already includes the zoom/pan transform, so the math holds at any zoom.
+  // Direct draggable Split Curtain window listeners
   useEffect(() => {
     if (!isDraggingSplit) return;
     const onMove = (ev: MouseEvent) => {
       const rect = frameRef.current?.getBoundingClientRect();
       if (!rect || rect.width <= 0) return;
-      const pct = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
+      const pct = clamp(((ev.clientX - rect.left) / rect.width) * 100, 0, 100);
       setSplitPct(Math.round(pct));
     };
     const onUp = () => setIsDraggingSplit(false);
@@ -421,21 +560,10 @@ export default function App() {
     };
   }, [isDraggingSplit]);
 
-  /**
-   * Zoom the canvas so the point under `anchor` (client coordinates) stays still.
-   *
-   * We work from the frame's *layout* box (offsetLeft/offsetTop/offsetWidth), which ignores CSS
-   * transforms. That keeps the math stable even while the CSS transform transition is running.
-   * With transform-origin at the frame's top-center (ox, oy), a client point c maps to
-   *   c = origin + pan + (local - origin) * zoom
-   * Solving for the new pan that keeps `local` under `c` after the zoom changes gives:
-   *   pan' = d - (d - pan) * next / prev,   where d = c - origin.
-   */
   const zoomTo = useCallback((getNext: (prev: number) => number, anchor?: { x: number; y: number }) => {
     setView((prev) => {
       const next = clampZoom(getNext(prev.zoom));
       if (next === prev.zoom) return prev;
-      // At or below 100% the proof is centered and fully visible, so panning is not needed.
       if (next <= 1) return { zoom: next, pan: { x: 0, y: 0 } };
 
       const vp = viewportRef.current;
@@ -456,9 +584,7 @@ export default function App() {
     });
   }, []);
 
-  // Smooth Ctrl/Cmd + scroll wheel zoom (also catches trackpad pinch, which browsers report as
-  // ctrl+wheel). The listener must be non-passive so preventDefault() stops the browser's own
-  // page zoom. Plain scrolling (no modifier) is left alone so the Jira page still scrolls.
+  // Smooth Ctrl/Cmd + scroll wheel zoom
   const hasCanvas = Boolean(!loading && selectedIssueKey && (state?.attachments?.length || 0) > 0);
   useEffect(() => {
     const el = viewportRef.current;
@@ -466,9 +592,7 @@ export default function App() {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      // Exponential scaling feels uniform at every zoom level. Clamping the delta keeps a
-      // single mouse-wheel notch (~100px) at ~12% while trackpads (tiny deltas) stay fluid.
-      const delta = Math.max(-50, Math.min(50, e.deltaY));
+      const delta = clamp(e.deltaY, -50, 50);
       const factor = Math.exp(-delta * 0.0025);
       zoomTo((z) => z * factor, { x: e.clientX, y: e.clientY });
     };
@@ -476,8 +600,7 @@ export default function App() {
     return () => el.removeEventListener('wheel', onWheel);
   }, [hasCanvas, zoomTo]);
 
-  // Drag-to-pan window listeners (armed by onViewportMouseDown in Inspect mode when zoom > 1).
-  // A 3px dead-zone means simple clicks and double-click-to-pin never turn into a pan.
+  // Drag-to-pan window listeners
   useEffect(() => {
     const onMove = (ev: MouseEvent) => {
       const drag = panDragRef.current;
@@ -518,7 +641,6 @@ export default function App() {
         Boolean(target?.isContentEditable);
 
       if (e.key === 'Escape') {
-        // Mantine modals close themselves on Escape; just make sure we do nothing else.
         if (connectOpen || pendingPin || pendingBox || certPreview) return;
         if (tool !== 'pan') {
           setTool('pan');
@@ -561,8 +683,14 @@ export default function App() {
   const baselineId = state?.record?.baselineAttachmentId || null;
   const activeId = state?.record?.activeAttachmentId || null;
 
-  // Fetch baseline & active attachment binaries via Forge backend resolver (zero CORS taint!)
-  // For PDFs, render the target page locally via pdfjs-dist and persist extracted text blocks once for Rovo Auditing.
+  const setCachedImage = useCallback((cacheKey: string, dataUri: string) => {
+    if (imgCacheRef.current[cacheKey] === dataUri) return;
+    imgCacheRef.current = putBounded(imgCacheRef.current, cacheKey, dataUri, MAX_CACHE_ENTRIES);
+    setImgCache(imgCacheRef.current);
+  }, []);
+
+  // Fetch baseline & active attachment binaries via Forge backend resolver.
+  // Reads caches via refs so writing to cache does not re-trigger the loader effect.
   const ensureAttachmentLoaded = useCallback(
     async (
       att: ProofAttachment,
@@ -574,34 +702,35 @@ export default function App() {
       const pdfMode = isPdfAttachment(att);
 
       if (!pdfMode) {
-        if (imgCache[att.id] || inFlightRef.current.has(att.id)) return;
+        if (imgCacheRef.current[att.id] || inFlightRef.current.has(att.id)) return;
         inFlightRef.current.add(att.id);
         try {
           const res = (await invoke('getAttachmentData', {
             attachmentId: att.id,
             mimeType: att.mimeType
           })) as { attachmentId: string; dataUri: string };
-          setImgCache((prev) => ({ ...prev, [res.attachmentId]: res.dataUri }));
-        } catch (err: any) {
-          showToast(`Image stream error: ${err?.message || err}`, 'error');
+          if (activeIssueKeyRef.current !== issueKey) return;
+          setCachedImage(res.attachmentId, res.dataUri);
+        } catch (err: unknown) {
+          if (activeIssueKeyRef.current === issueKey) {
+            showToast(`Image stream error: ${formatError(err)}`, 'error');
+          }
         } finally {
           inFlightRef.current.delete(att.id);
         }
         return;
       }
 
-      const knownCount = pdfPageCounts[att.id];
-      const clampedPage = knownCount
-        ? Math.max(1, Math.min(knownCount, targetPageNum))
-        : Math.max(1, targetPageNum);
+      const knownCount = pdfPageCountsRef.current[att.id];
+      const clampedPage = knownCount ? clamp(targetPageNum, 1, knownCount) : Math.max(1, targetPageNum);
       const pageKey = `${att.id}:p${clampedPage}`;
 
       const persistPdfBlocks = async (rendered: PdfRenderResult, actualPage: number) => {
         if (!isActiveAttachment || rendered.blocks.length === 0) return;
+        if (activeIssueKeyRef.current !== issueKey || activePdfPageRef.current !== targetPageNum) return;
         const copySig = `${issueKey}:${att.id}:p${actualPage}`;
         if (savedCopyLayerRef.current.has(copySig)) return;
 
-        // Avoid redundant KVS writes when page 1 was already saved on an earlier load
         if (actualPage === 1 && hasSavedCopyLayer && !pdfPageChangedRef.current) {
           savedCopyLayerRef.current.add(copySig);
           return;
@@ -614,25 +743,22 @@ export default function App() {
             attachmentId: att.id,
             blocks: rendered.blocks,
             force: pdfPageChangedRef.current
-          })) as { ok: boolean; skipped?: boolean; record?: any };
+          })) as { ok: boolean; skipped?: boolean; record?: ProofRecord };
           if (saved?.record && !saved.skipped) {
             setState((prev) =>
-              prev && prev.issueKey === issueKey ? { ...prev, record: saved.record } : prev
+              prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev
             );
           }
-        } catch (err: any) {
+        } catch (err: unknown) {
           savedCopyLayerRef.current.delete(copySig);
-          console.warn('saveCopyLayers failed:', err?.message || err);
+          console.warn('saveCopyLayers failed:', formatError(err));
         }
       };
 
       const cachedRender = pdfRenderedCacheRef.current[pageKey];
       if (cachedRender) {
-        setImgCache((prev) =>
-          prev[att.id] === cachedRender.imageDataUri
-            ? prev
-            : { ...prev, [att.id]: cachedRender.imageDataUri }
-        );
+        if (activeIssueKeyRef.current !== issueKey || activePdfPageRef.current !== targetPageNum) return;
+        setCachedImage(pageKey, cachedRender.imageDataUri);
         void persistPdfBlocks(cachedRender, clampedPage);
         return;
       }
@@ -647,30 +773,44 @@ export default function App() {
             attachmentId: att.id,
             mimeType: att.mimeType || 'application/pdf'
           })) as { attachmentId: string; dataUri: string };
+          if (activeIssueKeyRef.current !== issueKey) return;
           rawDataUri = res.dataUri;
-          rawPdfCacheRef.current[att.id] = rawDataUri;
+          rawPdfCacheRef.current = putBounded(rawPdfCacheRef.current, att.id, rawDataUri, MAX_CACHE_ENTRIES);
         }
 
         // Lazy-load pdfjs only when a PDF is actually on screen (keeps the main bundle small).
         const { renderPdfAttachment } = await import('./pdfEngine');
         const rendered = await renderPdfAttachment(rawDataUri, clampedPage);
-        const actualPage = Math.max(1, Math.min(rendered.pageCount, clampedPage));
-        pdfRenderedCacheRef.current[`${att.id}:p${actualPage}`] = rendered;
 
-        setPdfPageCounts((prev) =>
-          prev[att.id] === rendered.pageCount
-            ? prev
-            : { ...prev, [att.id]: rendered.pageCount }
+        // Cancel out-of-order renders if the user switched issues or navigated to another page.
+        if (activeIssueKeyRef.current !== issueKey) return;
+
+        const actualPage = clamp(clampedPage, 1, rendered.pageCount);
+        const actualPageKey = `${att.id}:p${actualPage}`;
+        pdfRenderedCacheRef.current = putBounded(
+          pdfRenderedCacheRef.current,
+          actualPageKey,
+          rendered,
+          MAX_CACHE_ENTRIES
         );
-        setImgCache((prev) => ({ ...prev, [att.id]: rendered.imageDataUri }));
+
+        if (pdfPageCountsRef.current[att.id] !== rendered.pageCount) {
+          pdfPageCountsRef.current = { ...pdfPageCountsRef.current, [att.id]: rendered.pageCount };
+          setPdfPageCounts(pdfPageCountsRef.current);
+        }
+
+        if (activePdfPageRef.current !== targetPageNum) return;
+        setCachedImage(actualPageKey, rendered.imageDataUri);
         await persistPdfBlocks(rendered, actualPage);
-      } catch (err: any) {
-        showToast(`PDF render error: ${err?.message || err}`, 'error');
+      } catch (err: unknown) {
+        if (activeIssueKeyRef.current === issueKey) {
+          showToast(`PDF render error: ${formatError(err)}`, 'error');
+        }
       } finally {
         inFlightRef.current.delete(pageKey);
       }
     },
-    [imgCache, pdfPageCounts, showToast]
+    [setCachedImage, showToast]
   );
 
   useEffect(() => {
@@ -709,35 +849,56 @@ export default function App() {
     const activePages = activeId ? pdfPageCounts[activeId] || 0 : 0;
     const basePages = baselineId ? pdfPageCounts[baselineId] || 0 : 0;
     const maxPages = Math.max(1, activePages, basePages);
-    const clamped = Math.max(1, Math.min(maxPages, nextPage));
+    const clamped = clamp(nextPage, 1, maxPages);
     if (clamped === pdfPage) return;
     pdfPageChangedRef.current = true;
     lastEvalSig.current = '';
+    setDiffUri(null);
     setPdfPage(clamped);
   };
 
-  // Automatically run deterministic pixel-diff across every Legal Freeze-Magnet when images load
-  const lastEvalSig = useRef<string>('');
+  // Automatically run deterministic pixel-diff across every Legal Freeze-Magnet when images load.
+  // Skips evaluation until both baseline and active entries for the current pdfPage exist.
   useEffect(() => {
     if (!state || !baselineId || !activeId) return;
-    const baseUri = imgCache[baselineId];
-    const activeUri = imgCache[activeId];
+    const baseAtt = state.attachments.find((a) => a.id === baselineId);
+    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    const baseKey = imageCacheKey(baseAtt, pdfPage);
+    const activeKey = imageCacheKey(activeAtt, pdfPage);
+    if (!baseKey || !activeKey) return;
+
+    const baseUri = imgCache[baseKey];
+    const activeUri = imgCache[activeKey];
     if (!baseUri || !activeUri) return;
 
+    const issueKey = state.issueKey;
     const zones = state.record.freezeZones || [];
-    const evalSig = freezeEvalSig(state.issueKey, baselineId, activeId, pdfPage, baseUri, activeUri, zones);
+    const evalSig = freezeEvalSig(
+      issueKey,
+      baselineId,
+      activeId,
+      pdfPage,
+      baseKey,
+      activeKey,
+      baseUri,
+      activeUri,
+      zones
+    );
     if (lastEvalSig.current === evalSig) return;
     lastEvalSig.current = evalSig;
 
+    const seq = ++evalSeqRef.current;
+    const pendingVerification = state.record.pendingVerification;
+
     (async () => {
       try {
-        const [baseImg, activeImg] = await Promise.all([
-          loadImage(baseUri),
-          loadImage(activeUri)
-        ]);
+        const [baseImg, activeImg] = await Promise.all([loadImage(baseUri), loadImage(activeUri)]);
+        if (seq !== evalSeqRef.current || activeIssueKeyRef.current !== issueKey) return;
+
         const same = baselineId === activeId;
-        const evaluated = evaluateFreezeZones(baseImg, activeImg, zones, same);
-        setDiffUri(same ? null : buildDiffHeatmapDataUri(baseImg, activeImg));
+        const { evaluated, diffUri: nextDiffUri } = compareProofImages(baseImg, activeImg, zones, same);
+        if (seq !== evalSeqRef.current || activeIssueKeyRef.current !== issueKey) return;
+        setDiffUri(nextDiffUri);
 
         const changed = evaluated.some(
           (ez, idx) =>
@@ -745,20 +906,38 @@ export default function App() {
             Math.abs((ez.driftPct || 0) - (zones[idx]?.driftPct || 0)) > 0.05
         );
 
-        if (changed || state.record.pendingVerification) {
-          const saved = (await invoke('saveProofMutations', {
-            issueKey: state.issueKey,
-            freezeZones: evaluated
-          })) as { ok: boolean; record: any };
-          if (saved?.record) {
-            setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-          }
+        if (changed || pendingVerification) {
+          const evaluatedById = new Map(evaluated.map((z) => [z.id, z]));
+          await enqueueProofMutation(
+            issueKey,
+            (current) => {
+              if (!current || seq !== evalSeqRef.current) return null;
+              const latestZones = current.record.freezeZones || [];
+              // Merge drift/violated only onto zones whose geometry did not change while eval ran.
+              const merged = latestZones.map((lz) => {
+                const ez = evaluatedById.get(lz.id);
+                if (
+                  !ez ||
+                  ez.xPct !== lz.xPct ||
+                  ez.yPct !== lz.yPct ||
+                  ez.wPct !== lz.wPct ||
+                  ez.hPct !== lz.hPct ||
+                  ez.tolerancePct !== lz.tolerancePct
+                ) {
+                  return lz;
+                }
+                return { ...lz, driftPct: ez.driftPct, violated: ez.violated };
+              });
+              return { freezeZones: merged };
+            },
+            { errorPrefix: 'Freeze evaluation save failed' }
+          );
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error('Freeze evaluation error:', err);
       }
     })();
-  }, [state, baselineId, activeId, imgCache, pdfPage]);
+  }, [state, baselineId, activeId, imgCache, pdfPage, enqueueProofMutation]);
 
   const handleSeedDemo = async () => {
     setBusyMsg('Seeding NovaCard Pro v1 + v2 and Legal Freeze-Magnets…');
@@ -766,7 +945,7 @@ export default function App() {
       const res = (await invoke('seedGoldenDemo', {
         issueKey: selectedIssueKey || contextInfo?.issueKey || undefined,
         projectKey: contextInfo?.projectKey || resolvedProjectKey || undefined
-      })) as any;
+      })) as ProofStateResponse;
       if (res?.issueKey) {
         setSelectedIssueKey(res.issueKey);
         lastEvalSig.current = '';
@@ -775,8 +954,8 @@ export default function App() {
         void loadTransitions(res.issueKey);
         showToast(`Seeded the golden demo on ${res.issueKey}.`, 'success');
       }
-    } catch (err: any) {
-      showToast(`Seed failed: ${err?.message || err}`, 'error');
+    } catch (err: unknown) {
+      showToast(`Seed failed: ${formatError(err)}`, 'error');
     } finally {
       setBusyMsg(null);
     }
@@ -784,17 +963,22 @@ export default function App() {
 
   const handleUploadV3Fix = async () => {
     if (!state) return;
+    const issueKey = state.issueKey;
     setBusyMsg('Uploading compliant novacard_banner_v3_fixed.png…');
     try {
-      const res = (await invoke('uploadFixedV3', { issueKey: state.issueKey })) as any;
+      const res = (await invoke('uploadFixedV3', { issueKey })) as ProofStateResponse;
       lastEvalSig.current = '';
-      setState((prev) => ({
-        ...res,
-        linkedIssues: res.linkedIssues || prev?.linkedIssues
-      }));
+      setState((prev) =>
+        prev && prev.issueKey === issueKey
+          ? {
+              ...res,
+              linkedIssues: res.linkedIssues || prev.linkedIssues
+            }
+          : prev
+      );
       showToast('Uploaded v3 fix. Verifying Freeze-Magnets…', 'success');
-    } catch (err: any) {
-      showToast(`Upload v3 failed: ${err?.message || err}`, 'error');
+    } catch (err: unknown) {
+      showToast(`Upload v3 failed: ${formatError(err)}`, 'error');
     } finally {
       setBusyMsg(null);
     }
@@ -802,16 +986,19 @@ export default function App() {
 
   const handleRunBrandAudit = async () => {
     if (!state) return;
+    const issueKey = state.issueKey;
     setBusyMsg('Rovo is checking the Confluence brand guidelines…');
     try {
-      const res = (await invoke('runBrandAudit', { issueKey: state.issueKey })) as any;
+      const res = (await invoke('runBrandAudit', { issueKey })) as {
+        record?: ProofRecord;
+        result?: { findingCount?: number; audited?: boolean; message?: string; guidelineSource?: string };
+      };
       if (res?.record) {
-        setState((prev) => (prev ? { ...prev, record: res.record } : prev));
+        setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
       }
       const count = res?.result?.findingCount ?? 0;
-      // No copy layers yet: nothing was audited, so do not report a false "passed".
       if (res?.result?.audited === false) {
-        showToast(res.result.message, 'info');
+        showToast(res.result.message || 'No copy layers available to audit yet.', 'info');
         return;
       }
       showToast(
@@ -820,21 +1007,23 @@ export default function App() {
           : `Rovo audit passed with 0 findings (${res?.result?.guidelineSource}).`,
         count > 0 ? 'error' : 'success'
       );
-    } catch (err: any) {
-      showToast(`Audit failed: ${err?.message || err}`, 'error');
+    } catch (err: unknown) {
+      showToast(`Audit failed: ${formatError(err)}`, 'error');
     } finally {
       setBusyMsg(null);
     }
   };
 
-  // Step 1: render the stamped certificate locally and open the preview modal.
-  // Nothing is uploaded yet; the reviewer chooses Attach or Download in the modal.
   const handleExportCertificate = async () => {
-    if (!state || !activeId || !imgCache[activeId]) return;
+    if (!state || !activeId) return;
+    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    const activeKey = imageCacheKey(activeAtt, pdfPage);
+    const uri = activeKey ? imgCache[activeKey] : undefined;
+    if (!uri) return;
+
     setBusyMsg('Rendering the proof certificate…');
     try {
-      const activeImg = await loadImage(imgCache[activeId]);
-      const activeAtt = state.attachments.find((a) => a.id === activeId);
+      const activeImg = await loadImage(uri);
       const zones = state.record.freezeZones || [];
       const timestamp = new Date().toISOString();
       const dataUri = renderCertificatePng(
@@ -850,38 +1039,36 @@ export default function App() {
         timestamp,
         verifiedCount: zones.filter((z) => !z.violated).length
       });
-    } catch (err: any) {
-      showToast(`Certificate render failed: ${err?.message || err}`, 'error');
+    } catch (err: unknown) {
+      showToast(`Certificate render failed: ${formatError(err)}`, 'error');
     } finally {
       setBusyMsg(null);
     }
   };
 
-  // Step 2a: upload the previewed PNG to the Jira work item through the attachCertificate resolver.
   const handleAttachCertificate = async () => {
     if (!certPreview) return;
+    const targetIssueKey = certPreview.issueKey;
     setAttachingCert(true);
     try {
       const res = (await invoke('attachCertificate', {
-        issueKey: certPreview.issueKey,
+        issueKey: targetIssueKey,
         dataUri: certPreview.dataUri
-      })) as any;
+      })) as { record?: ProofRecord };
       if (res?.record) {
         setState((prev) =>
-          prev && prev.issueKey === certPreview.issueKey ? { ...prev, record: res.record } : prev
+          prev && prev.issueKey === targetIssueKey ? { ...prev, record: res.record! } : prev
         );
       }
-      showToast(`Attached the ProofLock certificate to ${certPreview.issueKey}.`, 'success');
+      showToast(`Attached the ProofLock certificate to ${targetIssueKey}.`, 'success');
       setCertPreview(null);
-    } catch (err: any) {
-      showToast(`Attach failed: ${err?.message || err}`, 'error');
+    } catch (err: unknown) {
+      showToast(`Attach failed: ${formatError(err)}`, 'error');
     } finally {
       setAttachingCert(false);
     }
   };
 
-  // Step 2b: save the previewed PNG locally. A temporary <a download> is the standard way to
-  // trigger a browser download for a data URI without opening a new tab.
   const handleDownloadCertificate = () => {
     if (!certPreview) return;
     const link = document.createElement('a');
@@ -894,21 +1081,22 @@ export default function App() {
 
   const handleRunTransition = async (tr: JiraTransition) => {
     if (!state) return;
+    const issueKey = state.issueKey;
     setTransitioning(true);
     setGateBlockBanner(null);
     try {
       const res = (await invoke('runIssueTransition', {
-        issueKey: state.issueKey,
+        issueKey,
         transitionId: tr.id,
         transitionName: tr.name
       })) as { ok: boolean; blocked?: boolean; error?: string; newStatus?: string };
 
       if (res?.ok) {
         const nextStatus = res.newStatus || tr.toName || tr.name;
-        setState((prev) => (prev ? { ...prev, status: nextStatus } : prev));
+        setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, status: nextStatus } : prev));
         setGateBlockBanner(null);
-        showToast(`Moved ${state.issueKey} to ${nextStatus}.`, 'success');
-        await loadTransitions(state.issueKey);
+        showToast(`Moved ${issueKey} to ${nextStatus}.`, 'success');
+        await loadTransitions(issueKey);
       } else {
         const errMsg =
           res?.error ||
@@ -917,8 +1105,8 @@ export default function App() {
         setGateBlockBanner(errMsg);
         showToast(errMsg, 'error');
       }
-    } catch (err: any) {
-      const errMsg = err?.message || String(err);
+    } catch (err: unknown) {
+      const errMsg = formatError(err);
       setGateBlockBanner(errMsg);
       showToast(`Transition failed: ${errMsg}`, 'error');
     } finally {
@@ -929,35 +1117,29 @@ export default function App() {
   const selectVersion = async (attId: string) => {
     if (!state) return;
     lastEvalSig.current = '';
-    const saved = (await invoke('saveProofMutations', {
-      issueKey: state.issueKey,
-      activeAttachmentId: attId
-    })) as any;
-    if (saved?.record) {
-      setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-    }
+    await enqueueProofMutation(
+      state.issueKey,
+      () => ({ activeAttachmentId: attId }),
+      { errorPrefix: 'Could not switch version' }
+    );
   };
 
   const setAsBaseline = async (attId: string) => {
     if (!state) return;
     lastEvalSig.current = '';
-    const saved = (await invoke('saveProofMutations', {
-      issueKey: state.issueKey,
-      baselineAttachmentId: attId
-    })) as any;
-    if (saved?.record) {
-      setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-      showToast('Updated the baseline version.');
-    }
+    const saved = await enqueueProofMutation(
+      state.issueKey,
+      () => ({ baselineAttachmentId: attId }),
+      { errorPrefix: 'Could not update baseline' }
+    );
+    if (saved) showToast('Updated the baseline version.');
   };
 
-  // Converts a mouse position to % coordinates inside the proof. getBoundingClientRect() includes
-  // the zoom/pan transform, so pins and Lock Boxes land in the right place at any zoom.
   const getRelativePct = (e: React.MouseEvent) => {
     const rect = frameRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-    const xPct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-    const yPct = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+    const xPct = clamp(((e.clientX - rect.left) / rect.width) * 100, 0, 100);
+    const yPct = clamp(((e.clientY - rect.top) / rect.height) * 100, 0, 100);
     return { xPct, yPct };
   };
 
@@ -1000,14 +1182,12 @@ export default function App() {
     const hPct = Math.abs(dragCurr.y - dragStart.y);
     setDragStart(null);
     setDragCurr(null);
-    if (wPct >= 2 && hPct >= 2) {
+    if (wPct >= MIN_BOX_PCT && hPct >= MIN_BOX_PCT) {
       setPendingBox({ xPct, yPct, wPct, hPct });
       setBoxLabel('');
     }
   };
 
-  // Arms drag-to-pan. Pins, Lock Boxes and the split divider call stopPropagation() on
-  // mousedown, so dragging those never starts a pan. Only Inspect mode at zoom > 1 pans.
   const onViewportMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0 || tool !== 'pan' || zoom <= 1) return;
     e.preventDefault();
@@ -1023,7 +1203,9 @@ export default function App() {
   const focusPin = (pinId: string) => {
     setSelectedZoneId(null);
     setSelectedPinId(pinId);
-    setTimeout(() => {
+    if (focusPinTimerRef.current) clearTimeout(focusPinTimerRef.current);
+    focusPinTimerRef.current = setTimeout(() => {
+      focusPinTimerRef.current = null;
       pinCardRefs.current[pinId]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }, 30);
   };
@@ -1031,13 +1213,16 @@ export default function App() {
   const focusZone = (zoneId: string) => {
     setSelectedPinId(null);
     setSelectedZoneId(zoneId);
-    setTimeout(() => {
+    if (focusZoneTimerRef.current) clearTimeout(focusZoneTimerRef.current);
+    focusZoneTimerRef.current = setTimeout(() => {
+      focusZoneTimerRef.current = null;
       zoneCardRefs.current[zoneId]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }, 30);
   };
 
   const confirmNewLockBox = async () => {
-    if (!state || !pendingBox || !baselineId) return;
+    if (!state || !pendingBox || !baselineId || savingBox) return;
+    const issueKey = state.issueKey;
     const newZone: FreezeZone = {
       id: `fz-${Date.now()}`,
       label: boxLabel.trim() || 'Locked Legal Element',
@@ -1048,101 +1233,156 @@ export default function App() {
       violated: false,
       baselineAttachmentId: baselineId
     };
-    const nextZones = [...(state.record.freezeZones || []), newZone];
-    setPendingBox(null);
-    setTool('pan');
-    lastEvalSig.current = '';
-    const saved = (await invoke('saveProofMutations', {
-      issueKey: state.issueKey,
-      freezeZones: nextZones,
-      auditEntry: {
-        actor: 'Reviewer',
-        action: 'LOCK_BOX_CREATED',
-        detail: `Locked "${newZone.label}".`
+    setSavingBox(true);
+    try {
+      lastEvalSig.current = '';
+      const saved = await enqueueProofMutation(
+        issueKey,
+        (current) => ({
+          freezeZones: [...(current?.record.freezeZones || []), newZone],
+          auditEntry: {
+            actor: 'Reviewer',
+            action: 'LOCK_BOX_CREATED',
+            detail: `Locked "${newZone.label}".`
+          }
+        }),
+        { errorPrefix: 'Could not create Lock Box' }
+      );
+      if (saved) {
+        setPendingBox(null);
+        setTool('pan');
+        focusZone(newZone.id);
+        showToast(`Locked "${newZone.label}" as a Freeze-Magnet.`, 'success');
       }
-    })) as any;
-    if (saved?.record) {
-      setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-      focusZone(newZone.id);
-      showToast(`Locked "${newZone.label}" as a Freeze-Magnet.`, 'success');
+    } finally {
+      setSavingBox(false);
     }
   };
 
   const deleteLockBox = async (zoneId: string) => {
     if (!state) return;
-    const nextZones = (state.record.freezeZones || []).filter((z) => z.id !== zoneId);
     if (selectedZoneId === zoneId) setSelectedZoneId(null);
     lastEvalSig.current = '';
-    const saved = (await invoke('saveProofMutations', {
-      issueKey: state.issueKey,
-      freezeZones: nextZones
-    })) as any;
-    if (saved?.record) {
-      setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-    }
+    await enqueueProofMutation(
+      state.issueKey,
+      (current) => ({
+        freezeZones: (current?.record.freezeZones || []).filter((z) => z.id !== zoneId)
+      }),
+      { errorPrefix: 'Could not remove Lock Box' }
+    );
   };
 
   /**
-   * Persist a moved or resized Lock Box. Runs once on pointer up:
-   *  1. Show the new geometry right away (optimistic update).
-   *  2. Re-run the deterministic pixel-diff for every zone against the new rectangle.
-   *  3. Save the evaluated zones (and an audit entry) through saveProofMutations.
-   * If the save fails, the previous zones come back and the user sees an error toast.
+   * Persist a moved or resized Lock Box via the sequential per-issue queue.
+   * On failure, reverts ONLY the edited `zoneId` geometry without clobbering concurrent edits.
    */
-  const commitZoneGeometry = async (zoneId: string, geom: BoxGeometry, mode: 'move' | 'resize') => {
-    if (!state) return;
-    const issueKey = state.issueKey;
-    const prevZones = state.record.freezeZones || [];
-    let nextZones = prevZones.map((z) => (z.id === zoneId ? { ...z, ...geom } : z));
-    const label = nextZones.find((z) => z.id === zoneId)?.label || 'Lock box';
-    const baseUri = baselineId ? imgCache[baselineId] : undefined;
-    const activeUri = activeId ? imgCache[activeId] : undefined;
+  const commitZoneGeometry = async (
+    zoneId: string,
+    geom: BoxGeometry,
+    prevGeom: BoxGeometry,
+    mode: 'move' | 'resize'
+  ) => {
+    const currentState = stateRef.current;
+    if (!currentState) return;
+    const issueKey = currentState.issueKey;
+    const baseAtt = currentState.attachments.find((a) => a.id === currentState.record.baselineAttachmentId);
+    const activeAtt = currentState.attachments.find((a) => a.id === currentState.record.activeAttachmentId);
+    const baseKey = imageCacheKey(baseAtt, activePdfPageRef.current);
+    const activeKey = imageCacheKey(activeAtt, activePdfPageRef.current);
+    const baseUri = baseKey ? imgCacheRef.current[baseKey] : undefined;
+    const activeUri = activeKey ? imgCacheRef.current[activeKey] : undefined;
 
-    // Tell the auto-evaluation effect that these coordinates are handled here, so the
-    // optimistic update below does not start a second, racing evaluation + save.
-    if (baselineId && activeId && baseUri && activeUri) {
-      lastEvalSig.current = freezeEvalSig(issueKey, baselineId, activeId, pdfPage, baseUri, activeUri, nextZones);
+    const optimisticZones = (currentState.record.freezeZones || []).map((z) =>
+      z.id === zoneId ? { ...z, ...geom } : z
+    );
+    if (
+      currentState.record.baselineAttachmentId &&
+      currentState.record.activeAttachmentId &&
+      baseKey &&
+      activeKey &&
+      baseUri &&
+      activeUri
+    ) {
+      lastEvalSig.current = freezeEvalSig(
+        issueKey,
+        currentState.record.baselineAttachmentId,
+        currentState.record.activeAttachmentId,
+        activePdfPageRef.current,
+        baseKey,
+        activeKey,
+        baseUri,
+        activeUri,
+        optimisticZones
+      );
     }
+
     setState((prev) =>
       prev && prev.issueKey === issueKey
-        ? { ...prev, record: { ...prev.record, freezeZones: nextZones } }
+        ? {
+            ...prev,
+            record: {
+              ...prev.record,
+              freezeZones: (prev.record.freezeZones || []).map((z) =>
+                z.id === zoneId ? { ...z, ...geom } : z
+              )
+            }
+          }
         : prev
     );
     setLiveBox(null);
 
-    try {
-      if (baseUri && activeUri) {
-        const [baseImg, activeImg] = await Promise.all([loadImage(baseUri), loadImage(activeUri)]);
-        nextZones = evaluateFreezeZones(baseImg, activeImg, nextZones, baselineId === activeId);
-      }
-      const saved = (await invoke('saveProofMutations', {
-        issueKey,
-        freezeZones: nextZones,
-        auditEntry: {
-          actor: 'Reviewer',
-          action: mode === 'move' ? 'LOCK_BOX_MOVED' : 'LOCK_BOX_RESIZED',
-          detail: `${mode === 'move' ? 'Moved' : 'Resized'} "${label}".`
+    await enqueueProofMutation(
+      issueKey,
+      async (latest) => {
+        if (!latest) return null;
+        let nextZones = (latest.record.freezeZones || []).map((z) =>
+          z.id === zoneId ? { ...z, ...geom } : z
+        );
+        const label = nextZones.find((z) => z.id === zoneId)?.label || 'Lock box';
+        if (baseUri && activeUri) {
+          const [baseImg, activeImg] = await Promise.all([loadImage(baseUri), loadImage(activeUri)]);
+          nextZones = evaluateFreezeZones(
+            baseImg,
+            activeImg,
+            nextZones,
+            latest.record.baselineAttachmentId === latest.record.activeAttachmentId
+          );
         }
-      })) as any;
-      if (saved?.record) {
-        setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: saved.record } : prev));
+        return {
+          freezeZones: nextZones,
+          auditEntry: {
+            actor: 'Reviewer',
+            action: mode === 'move' ? 'LOCK_BOX_MOVED' : 'LOCK_BOX_RESIZED',
+            detail: `${mode === 'move' ? 'Moved' : 'Resized'} "${label}".`
+          }
+        };
+      },
+      {
+        errorPrefix: 'Could not save the Lock Box',
+        onError: () => {
+          lastEvalSig.current = '';
+          setState((prev) =>
+            prev && prev.issueKey === issueKey
+              ? {
+                  ...prev,
+                  record: {
+                    ...prev.record,
+                    freezeZones: (prev.record.freezeZones || []).map((z) =>
+                      z.id === zoneId ? { ...z, ...prevGeom } : z
+                    )
+                  }
+                }
+              : prev
+          );
+        }
       }
-    } catch (err: any) {
-      lastEvalSig.current = '';
-      setState((prev) =>
-        prev && prev.issueKey === issueKey
-          ? { ...prev, record: { ...prev.record, freezeZones: prevZones } }
-          : prev
-      );
-      showToast(`Could not save the Lock Box: ${err?.message || err}`, 'error');
-    }
+    );
   };
 
   /**
    * Starts a move (drag the box body) or a resize (drag the bottom-right handle) in Inspect mode.
-   * Window-level listeners keep tracking even if the pointer leaves the box. A 3px dead zone keeps
-   * a plain click as "select only", so nothing is saved unless the box really changed.
-   * stopPropagation() stops the viewport from starting a canvas pan at the same time.
+   * Tracks active listeners in `boxEditCleanupRef` so they are cleaned up on re-trigger,
+   * issue switch, or unmount.
    */
   const startBoxEdit = (e: React.MouseEvent, zone: FreezeZone, mode: 'move' | 'resize') => {
     if (e.button !== 0 || tool !== 'pan') return;
@@ -1150,7 +1390,9 @@ export default function App() {
     e.stopPropagation();
     if (selectedZoneId !== zone.id) focusZone(zone.id);
 
-    // The frame rect already includes zoom/pan, so pixel deltas convert straight to % deltas.
+    boxEditCleanupRef.current?.();
+    boxEditCleanupRef.current = null;
+
     const rect = frameRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return;
     const startX = e.clientX;
@@ -1168,37 +1410,44 @@ export default function App() {
         mode === 'move'
           ? {
               ...orig,
-              // Keep the whole box inside the proof (0..100%).
               xPct: round2(clamp(orig.xPct + dx, 0, 100 - orig.wPct)),
               yPct: round2(clamp(orig.yPct + dy, 0, 100 - orig.hPct))
             }
           : {
               ...orig,
-              // The top-left corner stays fixed; the bottom-right corner follows the pointer.
               wPct: round2(clamp(orig.wPct + dx, MIN_BOX_PCT, 100 - orig.xPct)),
               hPct: round2(clamp(orig.hPct + dy, MIN_BOX_PCT, 100 - orig.yPct))
             };
       setLiveBox({ id: zone.id, ...next });
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (boxEditCleanupRef.current === cleanup) {
+        boxEditCleanupRef.current = null;
+      }
+    };
+
+    const onUp = () => {
+      cleanup();
       const changed =
         next.xPct !== orig.xPct || next.yPct !== orig.yPct || next.wPct !== orig.wPct || next.hPct !== orig.hPct;
       if (!moved || !changed) {
         setLiveBox(null);
         return;
       }
-      void commitZoneGeometry(zone.id, next, mode);
+      void commitZoneGeometry(zone.id, next, orig, mode);
     };
 
+    boxEditCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
 
   const confirmNewPin = async () => {
-    if (!state || !pendingPin) return;
+    if (!state || !pendingPin || savingPin) return;
+    const issueKey = state.issueKey;
     const newPin: ProofPin = {
       id: `pin-${Date.now()}`,
       attachmentId: activeId,
@@ -1213,96 +1462,106 @@ export default function App() {
       createdAt: new Date().toISOString(),
       replies: []
     };
-    const nextPins = [...(state.record.pins || []), newPin];
-    setPendingPin(null);
-    setTool('pan');
-    const saved = (await invoke('saveProofMutations', {
-      issueKey: state.issueKey,
-      pins: nextPins
-    })) as any;
-    if (saved?.record) {
-      setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-      focusPin(newPin.id);
-      showToast('Pin added to the proof.', 'success');
+    setSavingPin(true);
+    try {
+      const saved = await enqueueProofMutation(
+        issueKey,
+        (current) => ({
+          pins: [...(current?.record.pins || []), newPin]
+        }),
+        { errorPrefix: 'Could not save pin' }
+      );
+      if (saved) {
+        setPendingPin(null);
+        setTool('pan');
+        focusPin(newPin.id);
+        showToast('Pin added to the proof.', 'success');
+      }
+    } finally {
+      setSavingPin(false);
     }
   };
 
   const togglePinResolved = async (pinId: string) => {
     if (!state) return;
-    const nextPins = (state.record.pins || []).map((p) =>
-      p.id === pinId ? { ...p, resolved: !p.resolved } : p
+    await enqueueProofMutation(
+      state.issueKey,
+      (current) => ({
+        pins: (current?.record.pins || []).map((p) =>
+          p.id === pinId ? { ...p, resolved: !p.resolved } : p
+        )
+      }),
+      { errorPrefix: 'Could not update pin' }
     );
-    const saved = (await invoke('saveProofMutations', {
-      issueKey: state.issueKey,
-      pins: nextPins
-    })) as any;
-    if (saved?.record) {
-      setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-    }
   };
 
   const deletePin = async (pinId: string) => {
     if (!state) return;
-    const nextPins = (state.record.pins || []).filter((p) => p.id !== pinId);
     if (selectedPinId === pinId) setSelectedPinId(null);
-    const saved = (await invoke('saveProofMutations', {
-      issueKey: state.issueKey,
-      pins: nextPins
-    })) as any;
-    if (saved?.record) {
-      setState((prev) => (prev ? { ...prev, record: saved.record } : prev));
-    }
+    await enqueueProofMutation(
+      state.issueKey,
+      (current) => ({
+        pins: (current?.record.pins || []).filter((p) => p.id !== pinId)
+      }),
+      { errorPrefix: 'Could not delete pin' }
+    );
   };
 
   const handleAddPinReply = async (pinId: string) => {
     if (!state) return;
+    const issueKey = state.issueKey;
     const text = (replyDrafts[pinId] || '').trim();
     if (!text) return;
     setSubmittingReplyFor(pinId);
     try {
       const res = (await invoke('addPinReply', {
-        issueKey: state.issueKey,
+        issueKey,
         pinId,
         text
-      })) as { ok: boolean; record?: any };
+      })) as { ok: boolean; record?: ProofRecord };
       if (res?.record) {
-        setState((prev) => (prev ? { ...prev, record: res.record } : prev));
+        setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
         setReplyDrafts((prev) => ({ ...prev, [pinId]: '' }));
         showToast('Reply added.', 'success');
       }
-    } catch (err: any) {
-      showToast(`Reply failed: ${err?.message || err}`, 'error');
+    } catch (err: unknown) {
+      showToast(`Reply failed: ${formatError(err)}`, 'error');
     } finally {
       setSubmittingReplyFor(null);
     }
   };
 
-  const handleCreateLinkedTaskForPin = async (pin: ProofPin) => {
+  const createLinkedTask = async (params: {
+    keyTag: string;
+    payload: { pinId?: string; freezeZoneId?: string };
+    summary: string;
+    description: string;
+    successNoun: string;
+    errorPrefix: string;
+  }) => {
     if (!state) return;
-    const keyTag = `pin:${pin.id}`;
-    setCreatingTaskFor(keyTag);
-    const summary = `Fix proof feedback: ${pin.title}`;
-    const description = `Spawned from PROOFLOCK spatial pin on ${state.issueKey}.\n\nSeverity: ${pin.severity.toUpperCase()}\nAuthor: ${pin.author}\nNotes: ${pin.text}`;
+    const issueKey = state.issueKey;
+    setCreatingTaskFor(params.keyTag);
     try {
       const res = (await invoke('createLinkedJiraTask', {
-        issueKey: state.issueKey,
-        pinId: pin.id,
-        summary,
-        description
+        issueKey,
+        ...params.payload,
+        summary: params.summary,
+        description: params.description
       })) as {
         ok: boolean;
         linkedIssueKey: string;
         linkedIssueStatus?: string;
-        record?: any;
+        record?: ProofRecord;
       };
       if (res?.ok && res.linkedIssueKey) {
         const linkedInfo: LinkedIssueInfo = {
           key: res.linkedIssueKey,
-          summary,
+          summary: params.summary,
           status: res.linkedIssueStatus || 'To Do'
         };
         setState((prev) =>
-          prev
+          prev && prev.issueKey === issueKey
             ? {
                 ...prev,
                 record: res.record || prev.record,
@@ -1313,258 +1572,75 @@ export default function App() {
               }
             : prev
         );
-        showToast(`Created linked task ${res.linkedIssueKey}.`, 'success');
+        showToast(`Created ${params.successNoun} ${res.linkedIssueKey}.`, 'success');
       }
-    } catch (err: any) {
-      showToast(`Create task failed: ${err?.message || err}`, 'error');
+    } catch (err: unknown) {
+      showToast(`${params.errorPrefix}: ${formatError(err)}`, 'error');
     } finally {
       setCreatingTaskFor(null);
     }
   };
 
-  const handleCreateLinkedTaskForZone = async (zone: FreezeZone) => {
+  const handleCreateLinkedTaskForPin = (pin: ProofPin) => {
     if (!state) return;
-    const keyTag = `zone:${zone.id}`;
-    setCreatingTaskFor(keyTag);
-    const summary = `Fix Freeze-Magnet violation: ${zone.label}`;
-    const description = `PROOFLOCK detected ${zone.driftPct.toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Legal Freeze-Magnet "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`;
-    try {
-      const res = (await invoke('createLinkedJiraTask', {
-        issueKey: state.issueKey,
-        freezeZoneId: zone.id,
-        summary,
-        description
-      })) as {
-        ok: boolean;
-        linkedIssueKey: string;
-        linkedIssueStatus?: string;
-        record?: any;
-      };
-      if (res?.ok && res.linkedIssueKey) {
-        const linkedInfo: LinkedIssueInfo = {
-          key: res.linkedIssueKey,
-          summary,
-          status: res.linkedIssueStatus || 'To Do'
-        };
-        setState((prev) =>
-          prev
-            ? {
-                ...prev,
-                record: res.record || prev.record,
-                linkedIssues: {
-                  ...(prev.linkedIssues || {}),
-                  [res.linkedIssueKey]: linkedInfo
-                }
-              }
-            : prev
-        );
-        showToast(`Created linked fix ticket ${res.linkedIssueKey}.`, 'success');
-      }
-    } catch (err: any) {
-      showToast(`Create fix ticket failed: ${err?.message || err}`, 'error');
-    } finally {
-      setCreatingTaskFor(null);
-    }
+    void createLinkedTask({
+      keyTag: `pin:${pin.id}`,
+      payload: { pinId: pin.id },
+      summary: `Fix proof feedback: ${pin.title}`,
+      description: `Spawned from PROOFLOCK spatial pin on ${state.issueKey}.\n\nSeverity: ${pin.severity.toUpperCase()}\nAuthor: ${pin.author}\nNotes: ${pin.text}`,
+      successNoun: 'linked task',
+      errorPrefix: 'Create task failed'
+    });
   };
 
-  /** Linked Jira issue chip: monospace key + status lozenge, Jira-style. */
-  const renderLinkedBadge = (linkedKey?: string | null) => {
-    if (!linkedKey) return null;
-    const info = state?.linkedIssues?.[linkedKey];
-    const statusText = info?.status || 'To Do';
-    return (
-      <span
-        className="linked-chip"
-        title={info?.summary ? `${linkedKey}: ${info.summary} (${statusText})` : `${linkedKey} · ${statusText}`}
-      >
-        <span className="linked-key">{linkedKey}</span>
-        <Lozenge status={statusText} category={info?.statusCategory} />
-      </span>
-    );
+  const handleCreateLinkedTaskForZone = (zone: FreezeZone) => {
+    if (!state) return;
+    void createLinkedTask({
+      keyTag: `zone:${zone.id}`,
+      payload: { freezeZoneId: zone.id },
+      summary: `Fix Freeze-Magnet violation: ${zone.label}`,
+      description: `PROOFLOCK detected ${zone.driftPct.toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Legal Freeze-Magnet "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`,
+      successNoun: 'linked fix ticket',
+      errorPrefix: 'Create fix ticket failed'
+    });
   };
 
   const isFullPage =
     contextInfo?.moduleType === 'jira:globalPage' ||
     contextInfo?.moduleType === 'jira:projectPage';
-  const shellClass = `studio-shell ${isFullPage ? 'full-page' : 'panel-mode'}`;
+  const shellClass = isFullPage ? 'studio-shell full-page' : 'studio-shell';
   const toastNode = toast && <Toast msg={toast.msg} tone={toast.tone} />;
 
-  // ---------------------------------------------------------------------------
   // View 1: compact always-visible sidebar (jira:issueContext)
-  // ---------------------------------------------------------------------------
   if (contextInfo?.moduleType === 'jira:issueContext' && state) {
-    const rec = state.record;
-    const g = rec?.gate;
-    const atts = state.attachments || [];
-    const hasV2 = atts.some((a) => a.filename === 'novacard_banner_v2_agency.png');
-    const hasV3 = atts.some((a) => a.filename === 'novacard_banner_v3_fixed.png');
-    const openPins = (rec?.pins || []).filter((p) => !p.resolved).length;
     return (
-      <div className="sidebar">
-        <div className="sidebar-head">
-          <BrandMark compact />
-          {g && <GateBadge allowed={g.allowed}>{g.allowed ? 'Cleared' : 'Blocked'}</GateBadge>}
-        </div>
-
-        <div className={`card ${g && !g.allowed ? 'is-danger' : ''}`}>
-          <div className="card-title">{g?.summary || 'No proofs on this work item yet.'}</div>
-          <div className="meta">
-            {atts.length} proof{atts.length === 1 ? '' : 's'} · {rec?.freezeZones?.length || 0} Freeze-Magnet
-            {(rec?.freezeZones?.length || 0) === 1 ? '' : 's'} · {openPins} open pin{openPins === 1 ? '' : 's'}
-          </div>
-        </div>
-
-        {(rec?.freezeZones || []).length > 0 && (
-          <div className="sidebar-list">
-            {(rec?.freezeZones || []).map((z) => (
-              <div key={z.id} className="sidebar-row">
-                <span className={`zone-icon ${z.violated ? 'danger' : 'ok'}`}>
-                  {z.violated ? <TriangleAlert size={13} strokeWidth={2} /> : <Lock size={13} strokeWidth={2} />}
-                </span>
-                <span className="sidebar-row-label">{z.label}</span>
-                <span className={`drift ${z.violated ? 'danger' : ''}`}>{z.driftPct.toFixed(1)}%</span>
-                {z.linkedIssueKey && <div className="sidebar-row-link">{renderLinkedBadge(z.linkedIssueKey)}</div>}
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div className="sidebar-actions">
-          {atts.length === 0 ? (
-            <Button fullWidth size="xs" onClick={handleSeedDemo} loading={Boolean(busyMsg)}>
-              Seed golden demo
-            </Button>
-          ) : (
-            <>
-              <Button
-                size="xs"
-                variant="light"
-                color="violet"
-                leftSection={<Sparkles {...ICON} />}
-                onClick={handleRunBrandAudit}
-                disabled={Boolean(busyMsg)}
-                style={{ flex: 1 }}
-              >
-                Rovo audit
-              </Button>
-              {hasV2 && !hasV3 && (
-                <Button
-                  size="xs"
-                  variant="default"
-                  leftSection={<Upload {...ICON} />}
-                  onClick={handleUploadV3Fix}
-                  disabled={Boolean(busyMsg)}
-                  style={{ flex: 1 }}
-                >
-                  Upload v3 fix
-                </Button>
-              )}
-            </>
-          )}
-        </div>
-        {busyMsg && (
-          <div className="meta busy-line">
-            <Loader size={12} /> {busyMsg}
-          </div>
-        )}
-
-        <p className="meta sidebar-help">
-          Open the full canvas from <strong>Apps</strong> next to the issue title → <strong>PROOFLOCK Light-Table</strong>,
-          or from <strong>Apps → PROOFLOCK Studio</strong> in the sidebar.
-        </p>
-        {toastNode}
-      </div>
+      <IssueContextSidebar
+        state={state}
+        busyMsg={busyMsg}
+        onSeedDemo={() => void handleSeedDemo()}
+        onRunBrandAudit={() => void handleRunBrandAudit()}
+        onUploadV3Fix={() => void handleUploadV3Fix()}
+        toastNode={toastNode}
+      />
     );
   }
 
-  // ---------------------------------------------------------------------------
   // View 2: Global / Project page campaign queue (opened outside an issue)
-  // ---------------------------------------------------------------------------
   if (!selectedIssueKey) {
     return (
-      <div className={shellClass}>
-        <header className="topbar">
-          <div className="topbar-left">
-            <BrandMark />
-            {resolvedProjectKey && (
-              <>
-                <span className="crumb-sep">/</span>
-                <span className="issue-key">{resolvedProjectKey}</span>
-              </>
-            )}
-          </div>
-          <div className="topbar-right">
-            <Button size="xs" onClick={handleSeedDemo} loading={Boolean(busyMsg)} leftSection={<Plus {...ICON} />}>
-              Create demo proof
-            </Button>
-          </div>
-        </header>
-
-        {loading ? (
-          <EmptyState icon={<Loader size="sm" />} title="Loading the proof queue…" />
-        ) : projectItems.length > 0 ? (
-          <main className="queue">
-            <div className="queue-head">
-              <h1 className="queue-title">Creative proof queue</h1>
-              <p className="queue-sub">
-                Open a work item to compare versions, inspect Legal Freeze-Magnets, and run a Rovo brand audit.
-              </p>
-            </div>
-            <div className="queue-list" role="list">
-              {projectItems.map((item) => {
-                const open = () => {
-                  setSelectedIssueKey(item.issueKey);
-                  void loadIssueState(item.issueKey);
-                };
-                return (
-                  <div key={item.issueKey} className="queue-row" role="listitem">
-                    <div className="queue-main">
-                      <div className="queue-line">
-                        <span className="issue-key">{item.issueKey}</span>
-                        <span className="queue-summary" title={item.summary}>
-                          {item.summary}
-                        </span>
-                      </div>
-                      <div className="meta">
-                        <ImageIcon size={12} strokeWidth={1.75} /> {item.imageCount ?? 0} proof
-                        {(item.imageCount ?? 0) === 1 ? '' : 's'}
-                        {item.gate?.summary ? ` · ${item.gate.summary}` : ' · No proofs yet'}
-                      </div>
-                    </div>
-                    <div className="queue-aside">
-                      {item.status && <Lozenge status={item.status} />}
-                      {item.gate && typeof item.gate.allowed === 'boolean' && (
-                        <GateBadge allowed={item.gate.allowed}>{item.gate.allowed ? 'Cleared' : 'Blocked'}</GateBadge>
-                      )}
-                      <Button
-                        size="xs"
-                        variant="default"
-                        rightSection={<ChevronRight {...ICON} />}
-                        onClick={open}
-                      >
-                        Open
-                      </Button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </main>
-        ) : (
-          <EmptyState
-            icon={<Layers size={20} strokeWidth={1.5} />}
-            title="No creative proofs yet"
-            action={
-              <Button onClick={handleSeedDemo} loading={Boolean(busyMsg)}>
-                Launch the NovaCard Pro demo
-              </Button>
-            }
-          >
-            Create a demo work item with a baseline banner, an agency edit, and two Legal Freeze-Magnets.
-          </EmptyState>
-        )}
-        {toastNode}
-      </div>
+      <ProjectQueue
+        shellClass={shellClass}
+        resolvedProjectKey={resolvedProjectKey}
+        loading={loading}
+        busyMsg={busyMsg}
+        projectItems={projectItems}
+        onSeedDemo={() => void handleSeedDemo()}
+        onOpenIssue={(issueKey) => {
+          setSelectedIssueKey(issueKey);
+          void loadIssueState(issueKey);
+        }}
+        toastNode={toastNode}
+      />
     );
   }
 
@@ -1576,14 +1652,16 @@ export default function App() {
     );
   }
 
-  // ---------------------------------------------------------------------------
   // View 3: the Light-Table (issue panel / full page)
-  // ---------------------------------------------------------------------------
   const attachments = state?.attachments || [];
   const record = state?.record;
   const gate = record?.gate;
-  const baseUri = baselineId ? imgCache[baselineId] : null;
-  const activeUri = activeId ? imgCache[activeId] : null;
+  const baseAtt = attachments.find((a) => a.id === baselineId);
+  const activeAtt = attachments.find((a) => a.id === activeId);
+  const baseKey = imageCacheKey(baseAtt, pdfPage);
+  const activeKey = imageCacheKey(activeAtt, pdfPage);
+  const baseUri = baseKey ? imgCache[baseKey] : null;
+  const activeUri = activeKey ? imgCache[activeKey] : null;
   const activePdfPages = activeId ? pdfPageCounts[activeId] || 0 : 0;
   const basePdfPages = baselineId ? pdfPageCounts[baselineId] || 0 : 0;
   const totalPdfPages = Math.max(activePdfPages, basePdfPages);
@@ -1591,8 +1669,6 @@ export default function App() {
   const hasDemoV3 = attachments.some((a) => a.filename === 'novacard_banner_v3_fixed.png');
   const zoomed = zoom > 1;
 
-  // The frame keeps its "fit" layout size; zoom and pan are a pure CSS transform.
-  // --inv-zoom lets pins and tags counter-scale so they stay a constant on-screen size.
   const frameStyle = {
     transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
     '--inv-zoom': String(1 / zoom)
@@ -1610,69 +1686,8 @@ export default function App() {
             ? 'grab'
             : 'default';
 
-  const toolData = [
-    {
-      value: 'pan',
-      label: (
-        <span className="seg-label" title="Inspect (Esc)">
-          <MousePointer2 {...ICON} />
-          Inspect
-        </span>
-      )
-    },
-    {
-      value: 'pin',
-      label: (
-        <span className="seg-label" title="Add a comment pin (P)">
-          <MapPin {...ICON} />
-          Pin
-        </span>
-      )
-    },
-    {
-      value: 'lockbox',
-      label: (
-        <span className="seg-label" title="Draw a Legal Freeze-Magnet (L)">
-          <SquareDashed {...ICON} />
-          Lock box
-        </span>
-      )
-    }
-  ];
-
-  const compareData = [
-    {
-      value: 'split',
-      label: (
-        <span className="seg-label">
-          <Columns2 {...ICON} />
-          Split
-        </span>
-      )
-    },
-    {
-      value: 'onion',
-      label: (
-        <span className="seg-label">
-          <Layers {...ICON} />
-          Onion
-        </span>
-      )
-    },
-    {
-      value: 'diff',
-      label: (
-        <span className="seg-label">
-          <Diff {...ICON} />
-          Diff
-        </span>
-      )
-    }
-  ];
-
   return (
     <div className={shellClass}>
-      {/* Top studio bar */}
       <header className="topbar">
         <div className="topbar-left">
           {!contextInfo?.issueKey && (
@@ -1698,7 +1713,6 @@ export default function App() {
             </>
           )}
 
-          {/* Live Jira status + workflow transition menu */}
           {state?.status && (
             <span className="status-control">
               <Lozenge status={state.status} />
@@ -1747,7 +1761,7 @@ export default function App() {
               size="xs"
               value={tool}
               onChange={(v) => setTool(v as ToolMode)}
-              data={toolData}
+              data={TOOL_DATA}
               aria-label="Canvas tool"
             />
           )}
@@ -1784,7 +1798,6 @@ export default function App() {
               }
               withArrow
             >
-              {/* Wrapper span keeps the tooltip working while the button is disabled. */}
               <span>
                 <Button
                   size="xs"
@@ -1810,7 +1823,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Publish Gate block banner after a refused Jira transition */}
       {gateBlockBanner && (
         <div className="gate-banner" role="alert">
           <ShieldAlert size={16} strokeWidth={1.75} />
@@ -1850,7 +1862,6 @@ export default function App() {
         </EmptyState>
       ) : (
         <div className="workspace">
-          {/* Center Light-Table canvas */}
           <section className="stage">
             <div className="compare-bar">
               <div className="compare-left">
@@ -1858,7 +1869,7 @@ export default function App() {
                   size="xs"
                   value={compareMode}
                   onChange={(v) => setCompareMode(v as CompareMode)}
-                  data={compareData}
+                  data={COMPARE_DATA}
                   aria-label="Compare mode"
                 />
                 {compareMode === 'split' && (
@@ -1965,7 +1976,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Mode strip: active tool explanation, or quiet shortcut hints in Inspect mode */}
             {tool === 'pan' ? (
               <div className="hint-bar">
                 <span>Double-click to pin</span>
@@ -2031,7 +2041,6 @@ export default function App() {
                   onMouseUp={onCanvasMouseUp}
                   onDoubleClick={onCanvasDoubleClick}
                 >
-                  {/* Base layer */}
                   {compareMode === 'diff' && diffUri ? (
                     <img src={diffUri} alt="Pixel diff heatmap" className="proof-img" />
                   ) : compareMode === 'split' && baseUri && baselineId !== activeId ? (
@@ -2078,12 +2087,10 @@ export default function App() {
                     <img src={activeUri} alt="Active proof" className="proof-img" />
                   )}
 
-                  {/* Legal Freeze-Magnets & spatial pins layer */}
                   <div className="overlay-layer">
                     {(record?.freezeZones || []).map((z) => {
                       const isSelected = selectedZoneId === z.id;
                       const isEditing = liveBox?.id === z.id;
-                      // While dragging, draw the live geometry; otherwise the saved one.
                       const g = liveBox && isEditing ? liveBox : z;
                       const canEdit = tool === 'pan' && isSelected;
                       return (
@@ -2109,7 +2116,6 @@ export default function App() {
                             if (tool === 'pan') e.stopPropagation();
                           }}
                           onDoubleClick={(e) => {
-                            // A double-click on a Lock Box selects it; it must not drop a pin.
                             if (tool === 'pan') e.stopPropagation();
                           }}
                         >
@@ -2160,7 +2166,6 @@ export default function App() {
                       );
                     })}
 
-                    {/* Draft Lock Box while dragging */}
                     {dragStart && dragCurr && (
                       <div
                         className="draft-rect"
@@ -2182,7 +2187,6 @@ export default function App() {
               )}
             </div>
 
-            {/* Version filmstrip */}
             <div className="filmstrip">
               <span className="filmstrip-label">Versions</span>
               {attachments.map((att) => {
@@ -2194,7 +2198,7 @@ export default function App() {
                   <div
                     key={att.id}
                     className={`version ${isActive ? 'active' : ''}`}
-                    onClick={() => selectVersion(att.id)}
+                    onClick={() => void selectVersion(att.id)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
@@ -2235,474 +2239,54 @@ export default function App() {
             </div>
           </section>
 
-          {/* Inspector */}
-          <aside className="inspector">
-            <section className="inspector-section">
-              <h3 className="section-title">Publish gate</h3>
-              <div className={`card gate-card ${gate?.allowed ? 'is-ok' : 'is-danger'}`}>
-                <span className={`zone-icon ${gate?.allowed ? 'ok' : 'danger'}`}>
-                  {gate?.allowed ? <ShieldCheck size={15} strokeWidth={1.75} /> : <ShieldAlert size={15} strokeWidth={1.75} />}
-                </span>
-                <div>
-                  <div className="card-title">{gate?.allowed ? 'Ready to publish' : 'Transition blocked'}</div>
-                  <div className="meta">{gate?.summary}</div>
-                </div>
-              </div>
-            </section>
-
-            <section className="inspector-section">
-              <h3 className="section-title">
-                <span>
-                  Freeze-Magnets <span className="count">{record?.freezeZones?.length || 0}</span>
-                </span>
-                <Button
-                  size="compact-xs"
-                  variant="subtle"
-                  color="gray"
-                  leftSection={<Plus size={12} strokeWidth={2} />}
-                  onClick={() => setTool('lockbox')}
-                >
-                  Draw
-                </Button>
-              </h3>
-              {(record?.freezeZones || []).length === 0 ? (
-                <p className="meta">
-                  Choose <strong>Lock box</strong> (or press <Kbd size="xs">L</Kbd>) and drag over a disclaimer, price,
-                  or logo to lock its pixels.
-                </p>
-              ) : (
-                (record?.freezeZones || []).map((z) => {
-                  const isSelected = selectedZoneId === z.id;
-                  const isCreating = creatingTaskFor === `zone:${z.id}`;
-                  return (
-                    <div
-                      key={z.id}
-                      ref={(el) => {
-                        zoneCardRefs.current[z.id] = el;
-                      }}
-                      className={`card clickable ${z.violated ? 'is-danger' : ''} ${isSelected ? 'selected' : ''}`}
-                      onClick={() => focusZone(z.id)}
-                    >
-                      <div className="card-row">
-                        <span className={`zone-icon ${z.violated ? 'danger' : 'ok'}`}>
-                          {z.violated ? <TriangleAlert size={13} strokeWidth={2} /> : <Lock size={13} strokeWidth={2} />}
-                        </span>
-                        <span className="card-title grow">{z.label}</span>
-                        <Tooltip label="Remove lock box" withArrow>
-                          <ActionIcon
-                            variant="subtle"
-                            color="gray"
-                            size="sm"
-                            aria-label="Remove lock box"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void deleteLockBox(z.id);
-                            }}
-                          >
-                            <Trash2 size={13} strokeWidth={1.75} />
-                          </ActionIcon>
-                        </Tooltip>
-                      </div>
-                      <div className="meta">
-                        Drift <span className={`num ${z.violated ? 'danger' : ''}`}>{z.driftPct.toFixed(2)}%</span> of{' '}
-                        {z.tolerancePct}% allowed · {z.owner}
-                      </div>
-                      {z.linkedIssueKey && <div className="card-foot">{renderLinkedBadge(z.linkedIssueKey)}</div>}
-                      {z.violated && !z.linkedIssueKey && (
-                        <div className="card-foot">
-                          <Button
-                            size="compact-xs"
-                            variant="light"
-                            color="red"
-                            loading={isCreating}
-                            leftSection={<Plus size={12} strokeWidth={2} />}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleCreateLinkedTaskForZone(z);
-                            }}
-                          >
-                            Create fix ticket
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </section>
-
-            <section className="inspector-section">
-              <h3 className="section-title">
-                <span>
-                  Pins <span className="count">{record?.pins?.length || 0}</span>
-                </span>
-                <Button
-                  size="compact-xs"
-                  variant="subtle"
-                  color="gray"
-                  leftSection={<Plus size={12} strokeWidth={2} />}
-                  onClick={() => setTool('pin')}
-                >
-                  Pin
-                </Button>
-              </h3>
-              {(record?.pins || []).length === 0 ? (
-                <p className="meta">
-                  Press <Kbd size="xs">P</Kbd>, double-click the proof, or run a Rovo audit to add findings.
-                </p>
-              ) : (
-                (record?.pins || []).map((p, idx) => {
-                  const isSelected = selectedPinId === p.id;
-                  const replies = p.replies || [];
-                  const draft = replyDrafts[p.id] || '';
-                  const isReplying = submittingReplyFor === p.id;
-                  const isCreating = creatingTaskFor === `pin:${p.id}`;
-                  const isRovo = p.authorType === 'rovo';
-                  return (
-                    <div
-                      key={p.id}
-                      ref={(el) => {
-                        pinCardRefs.current[p.id] = el;
-                      }}
-                      className={`card clickable ${isRovo ? 'is-rovo' : ''} ${
-                        !p.resolved && p.severity === 'blocker' ? 'is-danger' : ''
-                      } ${isSelected ? 'selected' : ''} ${p.resolved ? 'is-resolved' : ''}`}
-                      onClick={() => focusPin(p.id)}
-                    >
-                      <div className="card-row">
-                        <span className={`pin-dot ${isRovo ? 'rovo' : p.severity}`}>
-                          {isRovo ? <Sparkles size={10} strokeWidth={2.25} /> : idx + 1}
-                        </span>
-                        <span className="card-title grow">{p.title}</span>
-                        <Tooltip label={p.resolved ? 'Reopen' : 'Resolve'} withArrow>
-                          <ActionIcon
-                            variant="subtle"
-                            color={p.resolved ? 'teal' : 'gray'}
-                            size="sm"
-                            aria-label={p.resolved ? 'Reopen pin' : 'Resolve pin'}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void togglePinResolved(p.id);
-                            }}
-                          >
-                            <CircleCheck size={14} strokeWidth={1.75} />
-                          </ActionIcon>
-                        </Tooltip>
-                        <Tooltip label="Delete pin" withArrow>
-                          <ActionIcon
-                            variant="subtle"
-                            color="gray"
-                            size="sm"
-                            aria-label="Delete pin"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void deletePin(p.id);
-                            }}
-                          >
-                            <Trash2 size={13} strokeWidth={1.75} />
-                          </ActionIcon>
-                        </Tooltip>
-                      </div>
-                      <div className="card-text">{p.text}</div>
-                      <div className="meta card-tags">
-                        {isRovo ? (
-                          <span className="sev rovo">Rovo</span>
-                        ) : (
-                          <span className={`sev ${p.severity}`}>{SEVERITY_LABEL[p.severity]}</span>
-                        )}
-                        <span>{p.author}</span>
-                        {replies.length > 0 && (
-                          <span>
-                            · {replies.length} repl{replies.length === 1 ? 'y' : 'ies'}
-                          </span>
-                        )}
-                        {p.resolved && <span>· Resolved</span>}
-                      </div>
-
-                      {p.linkedIssueKey && <div className="card-foot">{renderLinkedBadge(p.linkedIssueKey)}</div>}
-
-                      {/* Thread drawer (opens when the pin is selected) */}
-                      {isSelected ? (
-                        <div className="thread" onClick={(e) => e.stopPropagation()}>
-                          {!p.linkedIssueKey && (
-                            <div>
-                              <Button
-                                size="compact-xs"
-                                variant="default"
-                                loading={isCreating}
-                                leftSection={<Plus size={12} strokeWidth={2} />}
-                                onClick={() => void handleCreateLinkedTaskForPin(p)}
-                              >
-                                Create Jira task
-                              </Button>
-                            </div>
-                          )}
-
-                          {replies.length > 0 ? (
-                            replies.map((r) => (
-                              <div key={r.id} className="reply">
-                                <div className="reply-meta">
-                                  <strong>{r.author}</strong>
-                                  <span>{formatShortTime(r.createdAt)}</span>
-                                </div>
-                                <div>{r.text}</div>
-                              </div>
-                            ))
-                          ) : (
-                            <div className="meta">No replies yet.</div>
-                          )}
-
-                          <form
-                            className="reply-form"
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              void handleAddPinReply(p.id);
-                            }}
-                          >
-                            <TextInput
-                              size="xs"
-                              placeholder="Write a reply…"
-                              value={draft}
-                              disabled={isReplying}
-                              onChange={(e) => {
-                                const value = e.currentTarget.value;
-                                setReplyDrafts((prev) => ({ ...prev, [p.id]: value }));
-                              }}
-                              style={{ flex: 1, minWidth: 0 }}
-                            />
-                            <Button type="submit" size="xs" loading={isReplying} disabled={!draft.trim()}>
-                              Reply
-                            </Button>
-                          </form>
-                        </div>
-                      ) : (
-                        <div className="card-foot">
-                          {!p.linkedIssueKey && (
-                            <Button
-                              size="compact-xs"
-                              variant="subtle"
-                              color="gray"
-                              loading={isCreating}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleCreateLinkedTaskForPin(p);
-                              }}
-                            >
-                              Create Jira task
-                            </Button>
-                          )}
-                          <Button
-                            size="compact-xs"
-                            variant="subtle"
-                            color="gray"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              focusPin(p.id);
-                            }}
-                          >
-                            {replies.length > 0 ? `Thread (${replies.length})` : 'Reply'}
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </section>
-
-            {(record?.auditLog || []).length > 0 && (
-              <section className="inspector-section">
-                <h3 className="section-title">Audit trail</h3>
-                <ol className="audit">
-                  {(record?.auditLog || []).slice(0, 6).map((a, i) => (
-                    <li key={i}>
-                      <span className="audit-action">{a.action}</span>
-                      <span className="meta">
-                        {a.actor} · {a.detail}
-                      </span>
-                    </li>
-                  ))}
-                </ol>
-              </section>
-            )}
-          </aside>
+          <InspectorPanel
+            record={record}
+            linkedIssues={state?.linkedIssues}
+            selectedZoneId={selectedZoneId}
+            selectedPinId={selectedPinId}
+            replyDrafts={replyDrafts}
+            submittingReplyFor={submittingReplyFor}
+            creatingTaskFor={creatingTaskFor}
+            zoneCardRefs={zoneCardRefs}
+            pinCardRefs={pinCardRefs}
+            onSetTool={setTool}
+            onFocusZone={focusZone}
+            onDeleteLockBox={(zoneId) => void deleteLockBox(zoneId)}
+            onCreateLinkedTaskForZone={handleCreateLinkedTaskForZone}
+            onFocusPin={focusPin}
+            onTogglePinResolved={(pinId) => void togglePinResolved(pinId)}
+            onDeletePin={(pinId) => void deletePin(pinId)}
+            onCreateLinkedTaskForPin={handleCreateLinkedTaskForPin}
+            onReplyDraftChange={(pinId, value) => setReplyDrafts((prev) => ({ ...prev, [pinId]: value }))}
+            onAddPinReply={(pinId) => void handleAddPinReply(pinId)}
+          />
         </div>
       )}
 
-      {/* Modal: name a new Lock Box */}
-      <Modal
-        opened={Boolean(pendingBox)}
-        onClose={() => setPendingBox(null)}
-        title={
-          <span className="modal-title">
-            <SquareDashed size={16} strokeWidth={1.75} />
-            New Legal Freeze-Magnet
-          </span>
-        }
-        size={400}
-        centered
-        radius="lg"
-        classNames={{ content: 'studio-modal', header: 'studio-modal-header', body: 'studio-modal-body' }}
-      >
-        <div className="modal-stack">
-          <p className="meta">A pixel change above 1.5% inside this box on any later version blocks publishing.</p>
-          <TextInput
-            data-autofocus
-            label="Label"
-            placeholder="e.g. FDIC disclaimer or $59/mo price badge"
-            value={boxLabel}
-            onChange={(e) => setBoxLabel(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void confirmNewLockBox();
-              }
-            }}
-          />
-          <div className="modal-actions">
-            <Button variant="default" onClick={() => setPendingBox(null)}>
-              Cancel
-            </Button>
-            <Button leftSection={<Lock {...ICON} />} onClick={confirmNewLockBox}>
-              Lock region
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      <ProofModals
+        pendingBox={Boolean(pendingBox)}
+        boxLabel={boxLabel}
+        savingBox={savingBox}
+        onBoxLabelChange={setBoxLabel}
+        onCloseBox={() => setPendingBox(null)}
+        onConfirmBox={() => void confirmNewLockBox()}
+        pendingPin={Boolean(pendingPin)}
+        pinTitle={pinTitle}
+        pinText={pinText}
+        pinSeverity={pinSeverity}
+        savingPin={savingPin}
+        onPinTitleChange={setPinTitle}
+        onPinTextChange={setPinText}
+        onPinSeverityChange={setPinSeverity}
+        onClosePin={() => setPendingPin(null)}
+        onConfirmPin={() => void confirmNewPin()}
+        certPreview={certPreview}
+        attachingCert={attachingCert}
+        onCloseCert={() => setCertPreview(null)}
+        onDownloadCert={handleDownloadCertificate}
+        onAttachCert={() => void handleAttachCertificate()}
+      />
 
-      {/* Modal: new spatial pin */}
-      <Modal
-        opened={Boolean(pendingPin)}
-        onClose={() => setPendingPin(null)}
-        title={
-          <span className="modal-title">
-            <MapPin size={16} strokeWidth={1.75} />
-            New pin
-          </span>
-        }
-        size={420}
-        centered
-        radius="lg"
-        classNames={{ content: 'studio-modal', header: 'studio-modal-header', body: 'studio-modal-body' }}
-      >
-        <div className="modal-stack">
-          <TextInput
-            data-autofocus
-            label="Title"
-            placeholder="e.g. Fix CTA contrast"
-            value={pinTitle}
-            onChange={(e) => setPinTitle(e.currentTarget.value)}
-          />
-          <Textarea
-            label="Comment"
-            placeholder="What needs to change?"
-            autosize
-            minRows={3}
-            value={pinText}
-            onChange={(e) => setPinText(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                e.preventDefault();
-                void confirmNewPin();
-              }
-            }}
-          />
-          <div>
-            <span className="field-label">Severity</span>
-            <SegmentedControl
-              fullWidth
-              size="xs"
-              value={pinSeverity}
-              onChange={(v) => setPinSeverity(v as PinSeverity)}
-              data={[
-                { value: 'info', label: 'Info' },
-                { value: 'change', label: 'Change' },
-                { value: 'blocker', label: 'Blocker' }
-              ]}
-            />
-            <p className="meta">
-              {pinSeverity === 'blocker'
-                ? 'Blocker pins block the Publish Gate until resolved.'
-                : pinSeverity === 'change'
-                  ? 'Requests a change. Does not block publishing.'
-                  : 'A note for the team. Does not block publishing.'}
-            </p>
-          </div>
-          <div className="modal-actions">
-            <Button variant="default" onClick={() => setPendingPin(null)}>
-              Cancel
-            </Button>
-            <Button onClick={confirmNewPin}>Save pin</Button>
-          </div>
-        </div>
-      </Modal>
-
-      {/* Modal: Approved Proof Certificate preview with Attach / Download */}
-      <Modal
-        opened={Boolean(certPreview)}
-        onClose={() => {
-          if (!attachingCert) setCertPreview(null);
-        }}
-        title={
-          <span className="modal-title">
-            <Award size={16} strokeWidth={1.75} />
-            Approved proof certificate
-            {certPreview && <span className="modal-title-meta">{certPreview.issueKey}</span>}
-          </span>
-        }
-        size={720}
-        centered
-        radius="lg"
-        classNames={{ content: 'studio-modal', header: 'studio-modal-header', body: 'studio-modal-body' }}
-      >
-        {certPreview && (
-          <div className="modal-stack">
-            <img src={certPreview.dataUri} alt={`ProofLock certificate for ${certPreview.issueKey}`} className="cert-preview" />
-            <dl className="cert-meta">
-              <div>
-                <dt>Work item</dt>
-                <dd>{certPreview.issueKey}</dd>
-              </div>
-              <div>
-                <dt>Verified Freeze-Magnets</dt>
-                <dd>{certPreview.verifiedCount}</dd>
-              </div>
-              <div>
-                <dt>Timestamp</dt>
-                <dd>{certPreview.timestamp}</dd>
-              </div>
-            </dl>
-            <div className="modal-actions">
-              <Button
-                variant="default"
-                leftSection={<Download {...ICON} />}
-                onClick={handleDownloadCertificate}
-                disabled={attachingCert}
-              >
-                Download PNG
-              </Button>
-              <Button
-                data-autofocus
-                leftSection={<Paperclip {...ICON} />}
-                loading={attachingCert}
-                onClick={handleAttachCertificate}
-              >
-                Attach to Jira issue
-              </Button>
-            </div>
-            {/*
-              Jira hosts this UI in a sandboxed iframe, and some browsers block <a download>
-              there with no visible error. This note tells users how to get the file anyway,
-              so a blocked download never looks like a silent failure.
-            */}
-            <p className="panel-note" style={{ textAlign: 'right' }}>
-              If Jira's iframe blocks direct downloads, right-click the preview image to save or use Attach to Jira issue.
-            </p>
-          </div>
-        )}
-      </Modal>
-
-      {/* Connect Tools modal. Keyed by issue so credentials never leak across work items. */}
       {state?.issueKey && (
         <ConnectToolsModal
           key={state.issueKey}

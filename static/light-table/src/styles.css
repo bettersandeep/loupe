@@ -1,6 +1,6 @@
 /*
  * ProofLock studio styles.
- * Palette follows Jira Dark Mode surfaces by default, with a Jira Light Mode token set under [data-theme="light"]. Color is reserved for real status:
+ * Palette follows Jira Dark Mode surfaces by default, with a Jira Light Mode token set under [data-prooflock-theme="light"]. Color is reserved for real status:
  *   green = cleared / locked OK, red = violated / blocked, violet = Rovo AI, blue = primary action & focus.
  * Mantine component styles live in `@layer mantine`, so these unlayered rules win where they overlap.
  */
@@ -36,14 +36,15 @@
   --label-scrim: rgba(22, 26, 29, 0.78);
   --lozenge-progress-text: #85b8ff;
   --lozenge-done-text: #7ee2b8;
+  --brand-seal: #e0462e;
 }
 
 /*
  * Jira Cloud Light Mode palette.
- * main.tsx sets <html data-theme="light"> when Jira reports theme.colorMode === 'light'.
+ * main.tsx sets <html data-prooflock-theme="light"> when Jira reports light mode.
  * Only tokens are swapped here; every rule below reads these variables, so no rule needs a light twin.
  */
-[data-theme="light"] {
+[data-prooflock-theme="light"] {
   color-scheme: light;
   --surface-sunken: #f7f8f9;
   --surface: #ffffff;
@@ -75,6 +76,7 @@
   --label-scrim: rgba(255, 255, 255, 0.9);
   --lozenge-progress-text: #0055cc;
   --lozenge-done-text: #216e4e;
+  --brand-seal: #c9372c;
 }
 
 * {
@@ -95,7 +97,6 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-/* ---------- Shell ---------- */
 .studio-shell {
   display: flex;
   flex-direction: column;
@@ -109,7 +110,6 @@ body,
   min-height: 620px;
 }
 
-/* ---------- Top bar ---------- */
 .topbar {
   display: flex;
   align-items: center;
@@ -160,11 +160,7 @@ body,
 }
 
 .brand-mark-seal {
-  fill: #e0462e;
-}
-
-:root[data-theme='light'] .brand-mark-seal {
-  fill: #c9372c;
+  fill: var(--brand-seal);
 }
 
 .sidebar .brand-mark {
@@ -283,7 +279,7 @@ body,
   overflow-wrap: anywhere;
 }
 
-/* ---------- Workspace: side-by-side >= 960px, stacked below ---------- */
+/* Side-by-side >= 960px, stacked below */
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 320px;
@@ -408,7 +404,6 @@ body,
   min-width: 0;
 }
 
-/* ---------- Canvas ---------- */
 .viewport {
   flex: 1;
   position: relative;
@@ -533,7 +528,7 @@ body,
 .split-track.dragging .split-knob {
   background: var(--blue);
   border-color: var(--blue);
-  color: #1d2125;
+  color: #ffffff;
 }
 
 .layer-tag {
@@ -701,7 +696,6 @@ body,
   z-index: 11;
 }
 
-/* ---------- Filmstrip ---------- */
 .filmstrip {
   display: flex;
   align-items: center;
@@ -797,7 +791,6 @@ body,
   flex-shrink: 0;
 }
 
-/* ---------- Inspector ---------- */
 .inspector {
   background: var(--surface);
   border-left: 1px solid var(--border);
@@ -1058,7 +1051,6 @@ body,
   vertical-align: -2px;
 }
 
-/* ---------- Empty / loading states ---------- */
 .empty-state {
   flex: 1;
   display: flex;
@@ -1102,7 +1094,6 @@ body,
   justify-content: center;
 }
 
-/* ---------- Queue (global / project page) ---------- */
 .queue {
   width: 100%;
   max-width: 920px;
@@ -1183,7 +1174,6 @@ body,
   flex-wrap: wrap;
 }
 
-/* ---------- Compact issue-context sidebar ---------- */
 .sidebar {
   padding: 12px;
   min-height: 220px;
@@ -1269,7 +1259,6 @@ body,
   font-weight: 600;
 }
 
-/* ---------- Toast ---------- */
 .toast {
   position: fixed;
   bottom: 16px;
@@ -1302,7 +1291,6 @@ body,
   color: var(--red);
 }
 
-/* ---------- Modals ---------- */
 .studio-modal {
   background: var(--surface-raised);
   border: 1px solid var(--border);
@@ -1347,10 +1335,6 @@ body,
 
 .modal-stack .meta {
   margin: 0;
-}
-
-.modal-stack .meta + * {
-  margin-top: 0;
 }
 
 .modal-actions {
@@ -1409,10 +1393,6 @@ body,
 }
 
 /* Connect tools */
-.connect-modal-root {
-  --modal-size: 720px !important;
-}
-
 .connect-tabs {
   margin-bottom: 4px;
   flex-wrap: nowrap;
@@ -1754,7 +1734,7 @@ body,
   color: var(--amber);
 }
 
-/* ---------- Stacked layout for narrow issue panels ---------- */
+/* Stacked layout for narrow issue panels */
 @media (max-width: 959px) {
   .studio-shell.full-page {
     height: auto;

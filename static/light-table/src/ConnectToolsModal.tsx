@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { invoke } from '@forge/bridge';
 import {
   ActionIcon,
@@ -40,6 +40,29 @@ import type {
 
 type Notify = (msg: string, tone?: 'info' | 'success' | 'error') => void;
 
+function formatError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object' && 'message' in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err);
+}
+
+/** Auto-disarms a two-step confirmation flag after `ms` milliseconds. */
+function useAutoDisarm(active: boolean, disarm: () => void, ms = 4000) {
+  useEffect(() => {
+    if (!active) return;
+    const t = setTimeout(disarm, ms);
+    return () => clearTimeout(t);
+  }, [active, disarm, ms]);
+}
+
+/** Single-quote escapes a value for safe interpolation in POSIX shells. */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
  * Copy text to the clipboard.
  * Forge Custom UI runs in a sandboxed iframe where `navigator.clipboard` can be blocked
@@ -51,15 +74,19 @@ async function copyText(text: string): Promise<boolean> {
     return true;
   } catch {
     const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
+    try {
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+    }
   }
 }
 
@@ -74,10 +101,22 @@ function maskSecret(secret: string): string {
  */
 function CopyAction({ value, label, notify }: { value: string; label: string; notify: Notify }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
   const onCopy = async () => {
     if (await copyText(value)) {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 1500);
     } else {
       notify(`Could not copy ${label}. Select the text and copy it manually.`, 'error');
     }
@@ -112,7 +151,7 @@ function CredentialField({
   extra?: ReactNode;
 }) {
   return (
-    <div className="cred-field">
+    <div>
       <span className="field-label">{label}</span>
       <div className="cred-row">
         <code className="cred-value" title={display}>
@@ -154,11 +193,11 @@ function buildCurl(url: string, token: string, issueKey: string): string {
     'FILE=./banner.png   # any .png, .jpg, .webp or .pdf up to 3 MB',
     `COPY_BLOCKS='[]'    # optional: '[{"text":"Only $59/mo","xPct":12,"yPct":80}]'`,
     '',
-    `printf '{"issueKey":"%s","filename":"%s","source":"Agency CLI","copyBlocks":%s,"base64Data":"%s"}' \\`,
-    `  "${issueKey}" "$(basename "$FILE")" "$COPY_BLOCKS" "$(base64 < "$FILE" | tr -d '\\n')" \\`,
-    `| curl -sS -X POST "${url}" \\`,
-    `    -H "Authorization: Bearer ${token}" \\`,
-    `    -H "Content-Type: application/json" \\`,
+    `printf '{"issueKey":%s,"filename":"%s","source":"Agency CLI","copyBlocks":%s,"base64Data":"%s"}' \\`,
+    `  ${shellQuote(JSON.stringify(issueKey))} "$(basename "$FILE" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g')" "$COPY_BLOCKS" "$(base64 < "$FILE" | tr -d '\\n')" \\`,
+    `| curl -sS -X POST ${shellQuote(url)} \\`,
+    `    -H ${shellQuote(`Authorization: Bearer ${token}`)} \\`,
+    `    -H 'Content-Type: application/json' \\`,
     '    --data-binary @-'
   ].join('\n');
 }
@@ -166,8 +205,8 @@ function buildCurl(url: string, token: string, issueKey: string): string {
 /** One-line raw binary upload: the file bytes are the body, metadata travels in headers. */
 function buildBinaryCurl(url: string, token: string, issueKey: string): string {
   return (
-    `curl -sS -X POST "${url}" -H "Authorization: Bearer ${token}" -H "X-ProofLock-Issue: ${issueKey}" ` +
-    `-H "X-ProofLock-Filename: banner_v2.png" -H "X-ProofLock-Source: cli" -H "Content-Type: image/png" ` +
+    `curl -sS -X POST ${shellQuote(url)} -H ${shellQuote(`Authorization: Bearer ${token}`)} -H ${shellQuote(`X-ProofLock-Issue: ${issueKey}`)} ` +
+    `-H 'X-ProofLock-Filename: banner_v2.png' -H 'X-ProofLock-Source: cli' -H 'Content-Type: image/png' ` +
     '--data-binary @banner_v2.png'
   );
 }
@@ -296,26 +335,35 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
   // Load once, the first time the Chat alerts tab becomes visible.
   useEffect(() => {
     if (!active || settings || loadError) return;
+    let cancelled = false;
     (invoke('getWebhookConfig', { issueKey }) as Promise<WebhookConfigResponse>)
-      .then(applySettings)
-      .catch((err: any) => setLoadError(err?.message || String(err)));
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok === false) {
+          setLoadError(res.error || 'Could not load webhook settings.');
+          return;
+        }
+        applySettings(res);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setLoadError(formatError(err));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [active, settings, loadError, issueKey]);
 
-  // Disarm the remove confirmation automatically after a few seconds.
-  useEffect(() => {
-    if (!confirmRemove) return;
-    const t = setTimeout(() => setConfirmRemove(false), 4000);
-    return () => clearTimeout(t);
-  }, [confirmRemove]);
+  const disarmRemove = useCallback(() => setConfirmRemove(false), []);
+  useAutoDisarm(confirmRemove, disarmRemove);
 
   // Shared wrapper: runs one resolver call with a busy flag and turns errors into inline feedback.
-  const run = async (kind: 'save' | 'test' | 'remove', fn: () => Promise<void>) => {
+  const executeAction = async (kind: 'save' | 'test' | 'remove', fn: () => Promise<void>) => {
     setBusy(kind);
     setFeedback(null);
     try {
       await fn();
-    } catch (err: any) {
-      setFeedback({ tone: 'danger', text: err?.message || String(err) });
+    } catch (err: unknown) {
+      setFeedback({ tone: 'danger', text: formatError(err) });
     } finally {
       setBusy(null);
     }
@@ -327,7 +375,7 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
   const canSave = newUrl.length > 0 || (configured && enabled !== settings?.enabled);
 
   const onSave = () =>
-    run('save', async () => {
+    executeAction('save', async () => {
       const res = (await invoke('saveWebhookConfig', {
         issueKey,
         ...(newUrl ? { url: newUrl } : {}),
@@ -348,7 +396,7 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
     });
 
   const onTest = () =>
-    run('test', async () => {
+    executeAction('test', async () => {
       const res = (await invoke('sendTestWebhook', { issueKey })) as WebhookTestResponse;
       setFeedback(
         res.ok
@@ -363,8 +411,12 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
       return;
     }
     setConfirmRemove(false);
-    void run('remove', async () => {
+    void executeAction('remove', async () => {
       const res = (await invoke('saveWebhookConfig', { issueKey, url: '' })) as WebhookConfigResponse;
+      if (res.ok === false) {
+        setFeedback({ tone: 'danger', text: res.error || 'Could not remove the webhook.' });
+        return;
+      }
       applySettings(res);
       setFeedback({ tone: 'success', text: 'Webhook removed. No more alerts are sent.' });
     });
@@ -416,7 +468,7 @@ function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean
       {settings && (
         <>
           {configured && settings.maskedUrl && (
-            <div className="cred-field">
+            <div>
               <span className="field-label">Current webhook</span>
               <div className="cred-row">
                 <code className="cred-value" title={settings.maskedUrl}>
@@ -528,34 +580,36 @@ export default function ConnectToolsModal({
   // Calls the `getIngestConfig` resolver. `regenerate: true` issues a new per-issue token.
   const loadConfig = useCallback(
     async (regenerate = false) => {
+      if (!regenerate) setLoading(true);
       setError(null);
       try {
         const res = (await invoke('getIngestConfig', {
           issueKey,
           ...(regenerate ? { regenerate: true } : {})
         })) as IngestConfigResponse;
+        if (res.ok === false) {
+          setError(res.error || 'Could not load connection details.');
+          return false;
+        }
         setConfig(res);
         return true;
-      } catch (err: any) {
-        setError(err?.message || String(err));
+      } catch (err: unknown) {
+        setError(formatError(err));
         return false;
+      } finally {
+        if (!regenerate) setLoading(false);
       }
     },
     [issueKey]
   );
 
   useEffect(() => {
-    if (!opened || config || loading) return;
-    setLoading(true);
-    void loadConfig().finally(() => setLoading(false));
-  }, [opened, config, loading, loadConfig]);
+    if (!opened || config || loading || error) return;
+    void loadConfig();
+  }, [opened, config, loading, error, loadConfig]);
 
-  // Disarm the rotate confirmation automatically after a few seconds.
-  useEffect(() => {
-    if (!confirmRotate) return;
-    const t = setTimeout(() => setConfirmRotate(false), 4000);
-    return () => clearTimeout(t);
-  }, [confirmRotate]);
+  const disarmRotate = useCallback(() => setConfirmRotate(false), []);
+  useAutoDisarm(confirmRotate, disarmRotate);
 
   const onRotate = async () => {
     if (!confirmRotate) {
@@ -575,8 +629,8 @@ export default function ConnectToolsModal({
     try {
       const res = (await invoke('seedConfluenceBrandGuide')) as SeedConfluenceResponse;
       setSeedResult(res);
-    } catch (err: any) {
-      setSeedResult({ ok: false, error: err?.message || String(err) });
+    } catch (err: unknown) {
+      setSeedResult({ ok: false, error: formatError(err) });
     } finally {
       setSeeding(false);
     }
@@ -618,9 +672,10 @@ export default function ConnectToolsModal({
     <Modal
       opened={opened}
       onClose={onClose}
-      size={760}
+      size={720}
       centered
       radius="lg"
+      styles={{ content: { width: 720, maxWidth: 'calc(100vw - 32px)' } }}
       title={
         <span className="modal-title">
           <Plug size={16} strokeWidth={1.75} />
@@ -629,7 +684,6 @@ export default function ConnectToolsModal({
         </span>
       }
       classNames={{
-        root: 'connect-modal-root',
         content: 'studio-modal',
         header: 'studio-modal-header',
         body: 'studio-modal-body'
