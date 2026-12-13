@@ -21,17 +21,27 @@ function sanitizeFilename(name) {
     .replace(/\.[a-z0-9]{2,5}$/i, '')
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 100);
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 100)
+    .replace(/[._-]+$/g, '');
   return `${stem || 'photoshop_document'}.png`;
 }
 
 function readFontSize(textItem) {
-  const style = textItem && textItem.characterStyle;
-  const size = toNumber(style && style.size);
-  if (size !== null && size > 0) return size;
-  const legacy = toNumber(textItem && textItem.size);
-  return legacy !== null && legacy > 0 ? legacy : null;
+  if (!textItem) return null;
+  try {
+    const style = textItem.characterStyle;
+    const size = toNumber(style && style.size);
+    if (size !== null && size > 0) return size;
+  } catch (err) {
+    // Some Photoshop builds throw on characterStyle for mixed-range or corrupted text layers.
+  }
+  try {
+    const legacy = toNumber(textItem.size);
+    return legacy !== null && legacy > 0 ? legacy : null;
+  } catch (err) {
+    return null;
+  }
 }
 
 function extractPhotoshopTextLayers(doc) {
@@ -52,22 +62,47 @@ function extractPhotoshopTextLayers(doc) {
           textItem = null;
         }
       }
-      const isText = layer.kind === 'text' || Boolean(textItem && textItem.contents);
+      let rawContents = '';
+      if (textItem) {
+        try {
+          rawContents = textItem.contents;
+        } catch (err) {
+          rawContents = '';
+        }
+      }
+      const isText = layer.kind === 'text' || Boolean(rawContents);
       if (isText) {
         // Photoshop uses \r for line breaks inside text layers.
-        const text = String((textItem && textItem.contents) || '').replace(/\r\n?/g, '\n').trim();
+        const text = String(rawContents || '').replace(/\r\n?/g, '\n').trim();
         if (text) {
-          const b = layer.boundsNoEffects || layer.bounds;
+          let b = null;
+          try {
+            b = layer.boundsNoEffects;
+          } catch (err) {
+            b = null;
+          }
+          if (!b) {
+            try {
+              b = layer.bounds;
+            } catch (err) {
+              b = null;
+            }
+          }
           let xPct = 50;
           let yPct = 50;
           if (b && docW > 0 && docH > 0) {
-            const left = toNumber(b.left);
-            const top = toNumber(b.top);
-            const right = toNumber(b.right);
-            const bottom = toNumber(b.bottom);
-            if ([left, top, right, bottom].every((v) => v !== null)) {
-              xPct = Math.max(0, Math.min(100, Number(((((left + right) / 2) / docW) * 100).toFixed(1))));
-              yPct = Math.max(0, Math.min(100, Number(((((top + bottom) / 2) / docH) * 100).toFixed(1))));
+            try {
+              const left = toNumber(b.left);
+              const top = toNumber(b.top);
+              const right = toNumber(b.right);
+              const bottom = toNumber(b.bottom);
+              if ([left, top, right, bottom].every((v) => v !== null)) {
+                xPct = Math.max(0, Math.min(100, Number(((((left + right) / 2) / docW) * 100).toFixed(1))));
+                yPct = Math.max(0, Math.min(100, Number(((((top + bottom) / 2) / docH) * 100).toFixed(1))));
+              }
+            } catch (err) {
+              xPct = 50;
+              yPct = 50;
             }
           }
           blocks.push({ text, fontSize: readFontSize(textItem), xPct, yPct });
@@ -143,7 +178,9 @@ async function exportActiveDocument(ps, uxp) {
     if (file && typeof file.delete === 'function') {
       await Promise.resolve()
         .then(() => file.delete())
-        .catch(() => {});
+        .catch((deleteErr) => {
+          console.warn('PROOFLOCK: failed to delete temporary PNG:', deleteErr);
+        });
     }
   }
 }
@@ -273,9 +310,12 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
   }
 
   function clearCredentials() {
+    if (busy) return;
     urlInput.value = '';
     issueInput.value = '';
     tokenInput.value = '';
+    tokenInput.type = 'password';
+    if (toggleTokenBtn) toggleTokenBtn.textContent = 'Show';
     try {
       if (typeof localStorage.removeItem === 'function') {
         localStorage.removeItem(STORAGE_KEY);
@@ -307,6 +347,7 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
     if (busy) return;
     busy = true;
     sendBtn.disabled = true;
+    if (clearBtn) clearBtn.disabled = true;
     try {
       const config = validateIngestConfig({
         url: urlInput.value,
@@ -324,12 +365,17 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
       let res;
+      let data;
       try {
         res = await fetch(req.url, {
           method: req.method,
           headers: req.headers,
           body: req.body,
           signal: controller ? controller.signal : undefined
+        });
+        data = await res.json().catch((jsonErr) => {
+          if (jsonErr && jsonErr.name === 'AbortError') throw jsonErr;
+          return { ok: false, error: `Invalid JSON response (HTTP ${res.status})` };
         });
       } catch (err) {
         if (err && err.name === 'AbortError') {
@@ -340,7 +386,6 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
         if (timer !== null) clearTimeout(timer);
       }
 
-      const data = await res.json().catch(() => ({ ok: false, error: `Invalid JSON response (HTTP ${res.status})` }));
       if (!res.ok || !data || !data.ok) {
         throw new Error((data && data.error) || `Upload failed with HTTP ${res.status}`);
       }
@@ -351,6 +396,7 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
     } finally {
       busy = false;
       sendBtn.disabled = false;
+      if (clearBtn) clearBtn.disabled = false;
       sendBtn.textContent = 'Send Active Document to Jira';
       refreshDocument();
     }
@@ -374,7 +420,10 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
   }
   refreshDocument();
 
+  let disposed = false;
   function dispose() {
+    if (disposed) return;
+    disposed = true;
     if (ps.action && typeof ps.action.removeNotificationListener === 'function') {
       ps.action.removeNotificationListener(NOTIFICATION_EVENTS, refreshDocument);
     }
@@ -398,5 +447,24 @@ if (typeof module !== 'undefined' && module.exports) {
 }
 
 if (typeof document !== 'undefined' && typeof require === 'function') {
-  startPanel({ document, localStorage, fetch: (...args) => fetch(...args), ps: require('photoshop'), uxp: require('uxp') });
+  const uxp = require('uxp');
+  const panel = startPanel({ document, localStorage, fetch: (...args) => fetch(...args), ps: require('photoshop'), uxp });
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('unload', () => panel.dispose());
+  }
+  if (uxp && uxp.entrypoints && typeof uxp.entrypoints.setup === 'function') {
+    try {
+      uxp.entrypoints.setup({
+        panels: {
+          prooflockPanel: {
+            destroy() {
+              panel.dispose();
+            }
+          }
+        }
+      });
+    } catch (err) {
+      console.warn('PROOFLOCK: failed to register UXP panel destroy hook:', err);
+    }
+  }
 }

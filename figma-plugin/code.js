@@ -32,8 +32,9 @@ function sanitizeFilename(name) {
     .replace(/\.[a-z0-9]{2,5}$/i, '')
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 100);
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 100)
+    .replace(/[._-]+$/g, '');
   return `${stem || 'figma_frame'}.png`;
 }
 

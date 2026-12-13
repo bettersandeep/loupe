@@ -418,6 +418,7 @@
     function setBusy(nextBusy, label) {
       busy = nextBusy;
       sendBtn.disabled = nextBusy;
+      clearBtn.disabled = nextBusy;
       sendBtn.textContent = label || 'Send Selected Frame to Jira';
     }
 
@@ -439,9 +440,12 @@
     });
 
     clearBtn.addEventListener('click', () => {
+      if (busy) return;
       urlInput.value = '';
       issueInput.value = '';
       tokenInput.value = '';
+      tokenInput.type = 'password';
+      toggleTokenBtn.textContent = 'Show';
       pendingCredentials = null;
       saveConfig();
       statusBox.className = 'status-box';
@@ -515,6 +519,7 @@
         // sends a CORS simple request without failing on preflight gateways, while the
         // Forge webtrigger also supports JSON + Authorization: Bearer and OPTIONS 204.
         let res;
+        let data;
         try {
           res = await fetch(creds.url, {
             method: 'POST',
@@ -524,14 +529,16 @@
             body: JSON.stringify(payload),
             signal: controller ? controller.signal : undefined
           });
+          data = await res.json().catch((err) => {
+            if (err && err.name === 'AbortError') throw err;
+            return { ok: false, error: 'Invalid JSON response (' + res.status + ')' };
+          });
         } catch (fetchErr) {
           if (fetchErr && fetchErr.name === 'AbortError') {
             throw new Error('Request timed out after 30s. Check your network and try again.');
           }
           throw fetchErr;
         }
-
-        const data = await res.json().catch(() => ({ ok: false, error: 'Invalid JSON response (' + res.status + ')' }));
         if (!res.ok || !data || !data.ok) {
           throw new Error((data && data.error) || 'Upload failed with HTTP ' + res.status);
         }
