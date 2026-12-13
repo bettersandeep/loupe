@@ -52,6 +52,8 @@ import {
   loadImage,
   evaluateFreezeZones,
   compareProofImages,
+  buildDiffHeatmapDataUri,
+  computeDataUriSha256,
   renderCertificatePng
 } from './pixelDiff';
 // Type-only import: the PDF engine (and its large pdfjs-dist dependency) is loaded lazily
@@ -99,6 +101,9 @@ const FIT_VIEW: ViewState = { zoom: 1, pan: { x: 0, y: 0 } };
 
 /** Upper bound on cached images / PDFs / rendered pages to prevent unbounded memory growth. */
 const MAX_CACHE_ENTRIES = 10;
+
+/** Maximum direct upload file size enforced client-side (3 MB). */
+const MAX_UPLOAD_BYTES = 3 * 1024 * 1024;
 
 const TOOL_DATA = [
   {
@@ -216,6 +221,16 @@ function putBounded<V>(
   return next;
 }
 
+function getGatedActiveId(res: ProofStateResponse | null): string | null {
+  if (!res) return null;
+  return (
+    res.latestAttachmentId ||
+    res.record?.activeAttachmentId ||
+    res.attachments?.[res.attachments.length - 1]?.id ||
+    null
+  );
+}
+
 /**
  * Signature of everything the automatic pixel-diff depends on. Includes image identity keys,
  * content length/tail fingerprints, and every zone's geometry and tolerance.
@@ -234,7 +249,7 @@ function freezeEvalSig(
   const baseFp = `${baseKey}#${baseUri.length}:${baseUri.slice(-24)}`;
   const activeFp = `${activeKey}#${activeUri.length}:${activeUri.slice(-24)}`;
   return `${issueKey}:${baselineId}:${activeId}:p${pdfPage}:${baseFp}:${activeFp}:${zones
-    .map((z) => `${z.id}@${z.xPct},${z.yPct},${z.wPct},${z.hPct}:${z.tolerancePct}`)
+    .map((z) => `${z.id}@p${z.page || 1}:${z.xPct},${z.yPct},${z.wPct},${z.hPct}:${z.tolerancePct}`)
     .join('|')}`;
 }
 
@@ -261,8 +276,12 @@ export default function App() {
   // Image & PDF caches (keyed by `${att.id}:p${page}` for PDFs, `att.id` for images)
   const [imgCache, setImgCache] = useState<Record<string, string>>({});
   const [diffUri, setDiffUri] = useState<string | null>(null);
+  const [viewingAttachmentId, setViewingAttachmentId] = useState<string | null>(null);
   const [pdfPage, setPdfPage] = useState<number>(1);
   const [pdfPageCounts, setPdfPageCounts] = useState<Record<string, number>>({});
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const viewingAttachmentIdRef = useRef<string | null>(null);
+  viewingAttachmentIdRef.current = viewingAttachmentId;
   const imgCacheRef = useRef<Record<string, string>>({});
   const pdfPageCountsRef = useRef<Record<string, number>>({});
   const rawPdfCacheRef = useRef<Record<string, string>>({});
@@ -396,6 +415,7 @@ export default function App() {
 
     setImgCache({});
     setPdfPageCounts({});
+    setViewingAttachmentId(null);
     setPdfPage(1);
     setView(FIT_VIEW);
     setTool('pan');
@@ -505,6 +525,7 @@ export default function App() {
       setLoading(true);
       setLoadError(null);
       setGateBlockBanner(null);
+      setViewingAttachmentId(null);
       setPdfPage(1);
       setView(FIT_VIEW);
       pdfPageChangedRef.current = false;
@@ -756,18 +777,28 @@ export default function App() {
   }, [tool, pendingPin, pendingBox, connectOpen, certPreview]);
 
   const baselineId = state?.record?.baselineAttachmentId || null;
-  const activeId = state?.record?.activeAttachmentId || null;
+  const gatedActiveId = getGatedActiveId(state);
+  const activeId =
+    (viewingAttachmentId && state?.attachments?.some((a) => a.id === viewingAttachmentId)
+      ? viewingAttachmentId
+      : gatedActiveId) || null;
+  const isViewingOlderVersion = Boolean(activeId && gatedActiveId && activeId !== gatedActiveId);
 
   const getProtectedImageKeys = useCallback((): string[] => {
     const cur = stateRef.current;
     if (!cur) return [];
+    const curGatedId = getGatedActiveId(cur);
+    const curViewingId = viewingAttachmentIdRef.current;
     const baseAtt = cur.attachments.find((a) => a.id === cur.record.baselineAttachmentId);
-    const activeAtt = cur.attachments.find((a) => a.id === cur.record.activeAttachmentId);
+    const gatedAtt = cur.attachments.find((a) => a.id === curGatedId);
+    const viewingAtt = curViewingId ? cur.attachments.find((a) => a.id === curViewingId) : undefined;
     const keys: string[] = [];
     const bk = imageCacheKey(baseAtt, activePdfPageRef.current);
-    const ak = imageCacheKey(activeAtt, activePdfPageRef.current);
+    const gk = imageCacheKey(gatedAtt, activePdfPageRef.current);
+    const vk = imageCacheKey(viewingAtt, activePdfPageRef.current);
     if (bk) keys.push(bk);
-    if (ak) keys.push(ak);
+    if (gk) keys.push(gk);
+    if (vk) keys.push(vk);
     return keys;
   }, []);
 
@@ -945,7 +976,8 @@ export default function App() {
   useEffect(() => {
     if (!state) return;
     const baseAtt = state.attachments.find((a) => a.id === baselineId);
-    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    const gatedAtt = state.attachments.find((a) => a.id === gatedActiveId);
+    const viewingAtt = state.attachments.find((a) => a.id === activeId);
     const copyLayers = state.record?.copyLayers || {};
 
     if (baseAtt) {
@@ -955,29 +987,35 @@ export default function App() {
         pdfPage,
         state.issueKey,
         hasSaved,
-        baseAtt.id === activeId
+        baseAtt.id === gatedActiveId
       );
     }
-    if (activeAtt && activeAtt.id !== baseAtt?.id) {
-      const hasSaved = Boolean(copyLayers[activeAtt.id]?.blocks?.length);
-      void ensureAttachmentLoaded(activeAtt, pdfPage, state.issueKey, hasSaved, true);
+    if (gatedAtt && gatedAtt.id !== baseAtt?.id) {
+      const hasSaved = Boolean(copyLayers[gatedAtt.id]?.blocks?.length);
+      void ensureAttachmentLoaded(gatedAtt, pdfPage, state.issueKey, hasSaved, true);
     }
-  }, [state, baselineId, activeId, pdfPage, ensureAttachmentLoaded]);
+    if (viewingAtt && viewingAtt.id !== baseAtt?.id && viewingAtt.id !== gatedAtt?.id) {
+      const hasSaved = Boolean(copyLayers[viewingAtt.id]?.blocks?.length);
+      void ensureAttachmentLoaded(viewingAtt, pdfPage, state.issueKey, hasSaved, false);
+    }
+  }, [state, baselineId, gatedActiveId, activeId, pdfPage, ensureAttachmentLoaded]);
 
   // Clamp pdfPage if switching to a PDF with fewer pages
   useEffect(() => {
     const activePages = activeId ? pdfPageCounts[activeId] || 0 : 0;
+    const gatedPages = gatedActiveId ? pdfPageCounts[gatedActiveId] || 0 : 0;
     const basePages = baselineId ? pdfPageCounts[baselineId] || 0 : 0;
-    const maxPages = Math.max(activePages, basePages);
+    const maxPages = Math.max(activePages, gatedPages, basePages);
     if (maxPages > 0 && pdfPage > maxPages) {
       setPdfPage(maxPages);
     }
-  }, [activeId, baselineId, pdfPageCounts, pdfPage]);
+  }, [activeId, gatedActiveId, baselineId, pdfPageCounts, pdfPage]);
 
   const handlePdfPageChange = (nextPage: number) => {
     const activePages = activeId ? pdfPageCounts[activeId] || 0 : 0;
+    const gatedPages = gatedActiveId ? pdfPageCounts[gatedActiveId] || 0 : 0;
     const basePages = baselineId ? pdfPageCounts[baselineId] || 0 : 0;
-    const maxPages = Math.max(1, activePages, basePages);
+    const maxPages = Math.max(1, activePages, gatedPages, basePages);
     const clamped = clamp(nextPage, 1, maxPages);
     if (clamped === pdfPage) return;
     pdfPageChangedRef.current = true;
@@ -987,31 +1025,34 @@ export default function App() {
   };
 
   // Automatically run deterministic pixel-diff across every Legal Freeze-Magnet when images load.
-  // Skips evaluation until both baseline and active entries for the current pdfPage exist.
+  // Always evaluates baselineAttachmentId vs gatedActiveId (never cleared by viewing older versions).
+  // Evaluates ONLY Lock Boxes on the current page, preserving other pages' driftPct and violated.
   useEffect(() => {
-    if (!state || !baselineId || !activeId) return;
+    if (!state || !baselineId || !gatedActiveId) return;
     const baseAtt = state.attachments.find((a) => a.id === baselineId);
-    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    const gatedAtt = state.attachments.find((a) => a.id === gatedActiveId);
     const baseKey = imageCacheKey(baseAtt, pdfPage);
-    const activeKey = imageCacheKey(activeAtt, pdfPage);
-    if (!baseKey || !activeKey) return;
+    const gatedKey = imageCacheKey(gatedAtt, pdfPage);
+    if (!baseKey || !gatedKey) return;
 
     const baseUri = imgCache[baseKey];
-    const activeUri = imgCache[activeKey];
-    if (!baseUri || !activeUri) return;
+    const gatedUri = imgCache[gatedKey];
+    if (!baseUri || !gatedUri) return;
 
     const issueKey = state.issueKey;
-    const zones = state.record.freezeZones || [];
+    const currentPage = isPdfAttachment(gatedAtt) ? pdfPage : 1;
+    const allZones = state.record.freezeZones || [];
+    const pageZones = allZones.filter((z) => (z.page || 1) === currentPage);
     const evalSig = freezeEvalSig(
       issueKey,
       baselineId,
-      activeId,
-      pdfPage,
+      gatedActiveId,
+      currentPage,
       baseKey,
-      activeKey,
+      gatedKey,
       baseUri,
-      activeUri,
-      zones
+      gatedUri,
+      pageZones
     );
     if (lastEvalSig.current === evalSig) return;
     lastEvalSig.current = evalSig;
@@ -1021,18 +1062,20 @@ export default function App() {
 
     (async () => {
       try {
-        const [baseImg, activeImg] = await Promise.all([loadImage(baseUri), loadImage(activeUri)]);
+        const [baseImg, gatedImg] = await Promise.all([loadImage(baseUri), loadImage(gatedUri)]);
         if (seq !== evalSeqRef.current || activeIssueKeyRef.current !== issueKey) return;
 
-        const same = baselineId === activeId;
-        const { evaluated, diffUri: nextDiffUri } = compareProofImages(baseImg, activeImg, zones, same);
+        const same = baselineId === gatedActiveId;
+        const { evaluated, diffUri: nextDiffUri } = compareProofImages(baseImg, gatedImg, pageZones, same);
         if (seq !== evalSeqRef.current || activeIssueKeyRef.current !== issueKey) return;
-        setDiffUri(nextDiffUri);
+        if (!viewingAttachmentIdRef.current || viewingAttachmentIdRef.current === gatedActiveId) {
+          setDiffUri(nextDiffUri);
+        }
 
         const changed = evaluated.some(
           (ez, idx) =>
-            ez.violated !== zones[idx]?.violated ||
-            Math.abs((ez.driftPct || 0) - (zones[idx]?.driftPct || 0)) > 0.05
+            ez.violated !== pageZones[idx]?.violated ||
+            Math.abs((ez.driftPct || 0) - (pageZones[idx]?.driftPct || 0)) > 0.05
         );
 
         if (changed || pendingVerification) {
@@ -1040,16 +1083,19 @@ export default function App() {
           await enqueueProofMutation(
             issueKey,
             (current) => {
+              const currentGatedId = getGatedActiveId(current);
               if (
                 seq !== evalSeqRef.current ||
-                current.record.activeAttachmentId !== activeId ||
+                currentGatedId !== gatedActiveId ||
                 current.record.baselineAttachmentId !== baselineId
               ) {
                 return null;
               }
               const latestZones = current.record.freezeZones || [];
-              // Merge drift/violated only onto zones whose geometry did not change while eval ran.
+              // Merge drift/violated only onto zones on currentPage whose geometry did not change.
+              // Zones on other PDF pages keep their existing driftPct and violated untouched.
               const merged = latestZones.map((lz) => {
+                if ((lz.page || 1) !== currentPage) return lz;
                 const ez = evaluatedById.get(lz.id);
                 if (
                   !ez ||
@@ -1065,9 +1111,7 @@ export default function App() {
               });
               return {
                 freezeZones: merged,
-                ...(current.record.activeAttachmentId
-                  ? { evaluatedAttachmentId: current.record.activeAttachmentId }
-                  : {})
+                evaluatedAttachmentId: gatedActiveId
               };
             },
             { errorPrefix: 'Freeze evaluation save failed' }
@@ -1077,7 +1121,38 @@ export default function App() {
         console.error('Freeze evaluation error:', err);
       }
     })();
-  }, [state, baselineId, activeId, imgCache, pdfPage, enqueueProofMutation]);
+  }, [state, baselineId, gatedActiveId, imgCache, pdfPage, enqueueProofMutation]);
+
+  // Generate visual diff heatmap when inspecting an older version without mutating gate state.
+  useEffect(() => {
+    if (!isViewingOlderVersion || !state || !baselineId || !activeId) return;
+    const baseAtt = state.attachments.find((a) => a.id === baselineId);
+    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    const baseKey = imageCacheKey(baseAtt, pdfPage);
+    const activeKey = imageCacheKey(activeAtt, pdfPage);
+    if (!baseKey || !activeKey) return;
+    if (baselineId === activeId) {
+      setDiffUri(null);
+      return;
+    }
+    const baseUri = imgCache[baseKey];
+    const activeUri = imgCache[activeKey];
+    if (!baseUri || !activeUri) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const [baseImg, activeImg] = await Promise.all([loadImage(baseUri), loadImage(activeUri)]);
+        if (cancelled) return;
+        setDiffUri(buildDiffHeatmapDataUri(baseImg, activeImg) || null);
+      } catch {
+        // Ignore preview heatmap errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [state, baselineId, activeId, imgCache, pdfPage]);
 
   const armSeedOverwriteConfirm = (msg: string) => {
     setConfirmSeedOverwrite(true);
@@ -1122,6 +1197,7 @@ export default function App() {
       }
       if (res?.issueKey) {
         setSelectedIssueKey(res.issueKey);
+        setViewingAttachmentId(null);
         lastEvalSig.current = '';
         stateRef.current = res;
         setState(res);
@@ -1151,6 +1227,7 @@ export default function App() {
     try {
       await enqueueIssueAction(issueKey, async () => {
         const res = (await invoke('uploadFixedV3', { issueKey })) as ProofStateResponse;
+        setViewingAttachmentId(null);
         lastEvalSig.current = '';
         setDiffUri(null);
         if (stateRef.current && stateRef.current.issueKey === issueKey) {
@@ -1211,6 +1288,56 @@ export default function App() {
     }
   };
 
+  const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !state?.issueKey) return;
+
+    if (file.size > MAX_UPLOAD_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      showToast(`File is too large (${sizeMb} MB). Maximum upload size is 3 MB.`, 'error');
+      return;
+    }
+
+    const issueKey = state.issueKey;
+    setBusyMsg(`Uploading ${file.name}…`);
+    try {
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') {
+            resolve(reader.result);
+          } else {
+            reject(new Error('Could not read file as base64 data URI.'));
+          }
+        };
+        reader.onerror = () => reject(reader.error || new Error('File read failed.'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = (await invoke('uploadProofFile', {
+        issueKey,
+        filename: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        base64Data
+      })) as { ok?: boolean; error?: string };
+
+      if (res?.ok === false) {
+        throw new Error(res.error || 'Upload failed.');
+      }
+
+      setViewingAttachmentId(null);
+      lastEvalSig.current = '';
+      setDiffUri(null);
+      await loadIssueState(issueKey);
+      showToast(`Uploaded ${file.name}. Verifying Freeze-Magnets…`, 'success');
+    } catch (err: unknown) {
+      showToast(`Upload failed: ${formatError(err)}`, 'error');
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
   const handleExportCertificate = async () => {
     if (!state || !activeId) return;
     const activeAtt = state.attachments.find((a) => a.id === activeId);
@@ -1220,21 +1347,27 @@ export default function App() {
 
     setBusyMsg('Rendering the proof certificate…');
     try {
-      const activeImg = await loadImage(uri);
-      const zones = state.record.freezeZones || [];
+      const [activeImg, sha256] = await Promise.all([loadImage(uri), computeDataUriSha256(uri)]);
+      const allZones = state.record.freezeZones || [];
+      const currentPage = isPdfAttachment(activeAtt) ? pdfPage : 1;
+      const pageZones = allZones.filter((z) => (z.page || 1) === currentPage);
+      const approverName = state.currentUserName || 'Jira User';
       const timestamp = new Date().toISOString();
       const dataUri = renderCertificatePng(
         activeImg,
         state.issueKey,
         activeAtt?.filename || 'proof.png',
-        zones,
-        timestamp
+        pageZones,
+        timestamp,
+        { approverName, sha256 }
       );
       setCertPreview({
         dataUri,
         issueKey: state.issueKey,
         timestamp,
-        verifiedCount: zones.filter((z) => !z.violated).length
+        verifiedCount: allZones.filter((z) => !z.violated).length,
+        approverName,
+        sha256
       });
     } catch (err: unknown) {
       showToast(`Certificate render failed: ${formatError(err)}`, 'error');
@@ -1250,7 +1383,8 @@ export default function App() {
     try {
       const res = (await invoke('attachCertificate', {
         issueKey: targetIssueKey,
-        dataUri: certPreview.dataUri
+        dataUri: certPreview.dataUri,
+        sha256: certPreview.sha256
       })) as { record?: ProofRecord };
       if (res?.record) {
         setState((prev) =>
@@ -1311,19 +1445,19 @@ export default function App() {
     }
   };
 
-  const selectVersion = async (attId: string) => {
+  const selectVersion = (attId: string) => {
     if (!state) return;
-    lastEvalSig.current = '';
     setDiffUri(null);
-    await enqueueProofMutation(
-      state.issueKey,
-      () => ({ activeAttachmentId: attId }),
-      { errorPrefix: 'Could not switch version' }
-    );
+    setViewingAttachmentId(attId === gatedActiveId ? null : attId);
   };
 
   const setAsBaseline = async (attId: string) => {
     if (!state) return;
+    const hasViolated = (state.record.freezeZones || []).some((z) => z.violated);
+    if (attId === gatedActiveId && hasViolated) {
+      showToast('Cannot reset baseline to a violated version.', 'error');
+      return;
+    }
     lastEvalSig.current = '';
     setDiffUri(null);
     const saved = await enqueueProofMutation(
@@ -1394,6 +1528,11 @@ export default function App() {
   const focusZone = (zoneId: string) => {
     setSelectedPinId(null);
     setSelectedZoneId(zoneId);
+    const zone = stateRef.current?.record?.freezeZones?.find((z) => z.id === zoneId);
+    const targetPage = zone?.page || 1;
+    if (zone && targetPage !== activePdfPageRef.current) {
+      handlePdfPageChange(targetPage);
+    }
     if (focusZoneTimerRef.current) clearTimeout(focusZoneTimerRef.current);
     focusZoneTimerRef.current = setTimeout(() => {
       focusZoneTimerRef.current = null;
@@ -1404,15 +1543,19 @@ export default function App() {
   const confirmNewLockBox = async () => {
     if (!state || !pendingBox || !baselineId || savingBox) return;
     const issueKey = state.issueKey;
+    const currentUser = state.currentUserName || 'Jira User';
+    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    const activeIsPdf = isPdfAttachment(activeAtt);
     const newZone: FreezeZone = {
       id: `fz-${Date.now()}`,
       label: boxLabel.trim() || 'Locked Legal Element',
-      owner: 'Reviewer',
+      owner: currentUser,
       ...pendingBox,
       tolerancePct: 1.5,
       driftPct: 0,
       violated: false,
-      baselineAttachmentId: baselineId
+      baselineAttachmentId: baselineId,
+      page: activeIsPdf ? pdfPage : 1
     };
     setSavingBox(true);
     try {
@@ -1422,7 +1565,7 @@ export default function App() {
         (current) => ({
           freezeZones: [...(current?.record.freezeZones || []), newZone],
           auditEntry: {
-            actor: 'Reviewer',
+            actor: current?.currentUserName || 'Jira User',
             action: 'LOCK_BOX_CREATED',
             detail: `Locked "${newZone.label}".`
           }
@@ -1466,34 +1609,37 @@ export default function App() {
     const currentState = stateRef.current;
     if (!currentState) return;
     const issueKey = currentState.issueKey;
+    const currentGatedId = getGatedActiveId(currentState);
     const baseAtt = currentState.attachments.find((a) => a.id === currentState.record.baselineAttachmentId);
-    const activeAtt = currentState.attachments.find((a) => a.id === currentState.record.activeAttachmentId);
+    const gatedAtt = currentState.attachments.find((a) => a.id === currentGatedId);
+    const currentPage = isPdfAttachment(gatedAtt) ? activePdfPageRef.current : 1;
     const baseKey = imageCacheKey(baseAtt, activePdfPageRef.current);
-    const activeKey = imageCacheKey(activeAtt, activePdfPageRef.current);
+    const gatedKey = imageCacheKey(gatedAtt, activePdfPageRef.current);
     const baseUri = baseKey ? imgCacheRef.current[baseKey] : undefined;
-    const activeUri = activeKey ? imgCacheRef.current[activeKey] : undefined;
+    const gatedUri = gatedKey ? imgCacheRef.current[gatedKey] : undefined;
 
     const optimisticZones = (currentState.record.freezeZones || []).map((z) =>
       z.id === zoneId ? { ...z, ...geom } : z
     );
+    const optimisticPageZones = optimisticZones.filter((z) => (z.page || 1) === currentPage);
     if (
       currentState.record.baselineAttachmentId &&
-      currentState.record.activeAttachmentId &&
+      currentGatedId &&
       baseKey &&
-      activeKey &&
+      gatedKey &&
       baseUri &&
-      activeUri
+      gatedUri
     ) {
       lastEvalSig.current = freezeEvalSig(
         issueKey,
         currentState.record.baselineAttachmentId,
-        currentState.record.activeAttachmentId,
-        activePdfPageRef.current,
+        currentGatedId,
+        currentPage,
         baseKey,
-        activeKey,
+        gatedKey,
         baseUri,
-        activeUri,
-        optimisticZones
+        gatedUri,
+        optimisticPageZones
       );
     }
 
@@ -1515,42 +1661,48 @@ export default function App() {
     await enqueueProofMutation(
       issueKey,
       async (latest) => {
+        const latestGatedId = getGatedActiveId(latest);
         const latestBaseAtt = latest.attachments.find(
           (a) => a.id === latest.record.baselineAttachmentId
         );
-        const latestActiveAtt = latest.attachments.find(
-          (a) => a.id === latest.record.activeAttachmentId
-        );
+        const latestGatedAtt = latest.attachments.find((a) => a.id === latestGatedId);
+        const latestPage = isPdfAttachment(latestGatedAtt) ? activePdfPageRef.current : 1;
         const latestBaseKey = imageCacheKey(latestBaseAtt, activePdfPageRef.current);
-        const latestActiveKey = imageCacheKey(latestActiveAtt, activePdfPageRef.current);
+        const latestGatedKey = imageCacheKey(latestGatedAtt, activePdfPageRef.current);
         const latestBaseUri = latestBaseKey ? imgCacheRef.current[latestBaseKey] : undefined;
-        const latestActiveUri = latestActiveKey ? imgCacheRef.current[latestActiveKey] : undefined;
+        const latestGatedUri = latestGatedKey ? imgCacheRef.current[latestGatedKey] : undefined;
 
         let nextZones = (latest.record.freezeZones || []).map((z) =>
           z.id === zoneId ? { ...z, ...geom } : z
         );
         const label = nextZones.find((z) => z.id === zoneId)?.label || 'Lock box';
         let evaluatedActiveId: string | undefined;
-        if (latestBaseUri && latestActiveUri) {
-          const [baseImg, activeImg] = await Promise.all([
+        if (latestBaseUri && latestGatedUri && latestGatedId) {
+          const [baseImg, gatedImg] = await Promise.all([
             loadImage(latestBaseUri),
-            loadImage(latestActiveUri)
+            loadImage(latestGatedUri)
           ]);
-          nextZones = evaluateFreezeZones(
+          const pageZones = nextZones.filter((z) => (z.page || 1) === latestPage);
+          const evaluatedPageZones = evaluateFreezeZones(
             baseImg,
-            activeImg,
-            nextZones,
-            latest.record.baselineAttachmentId === latest.record.activeAttachmentId
+            gatedImg,
+            pageZones,
+            latest.record.baselineAttachmentId === latestGatedId
           );
-          if (latest.record.activeAttachmentId) {
-            evaluatedActiveId = latest.record.activeAttachmentId;
-          }
+          const evaluatedById = new Map(evaluatedPageZones.map((z) => [z.id, z]));
+          // Preserve other pages' driftPct and violated untouched.
+          nextZones = nextZones.map((z) => {
+            if ((z.page || 1) !== latestPage) return z;
+            const ez = evaluatedById.get(z.id);
+            return ez ? { ...z, driftPct: ez.driftPct, violated: ez.violated } : z;
+          });
+          evaluatedActiveId = latestGatedId;
         }
         return {
           freezeZones: nextZones,
           ...(evaluatedActiveId ? { evaluatedAttachmentId: evaluatedActiveId } : {}),
           auditEntry: {
-            actor: 'Reviewer',
+            actor: latest.currentUserName || 'Jira User',
             action: mode === 'move' ? 'LOCK_BOX_MOVED' : 'LOCK_BOX_RESIZED',
             detail: `${mode === 'move' ? 'Moved' : 'Resized'} "${label}".`
           }
@@ -1664,7 +1816,7 @@ export default function App() {
       xPct: pendingPin.xPct,
       yPct: pendingPin.yPct,
       severity: pinSeverity,
-      author: 'Reviewer',
+      author: state.currentUserName || 'Jira User',
       authorType: 'human',
       title: pinTitle.trim() || 'Review Note',
       text: pinText.trim() || 'Please check this region.',
@@ -1938,13 +2090,21 @@ export default function App() {
   const gate = record?.gate;
   const baseAtt = attachments.find((a) => a.id === baselineId);
   const activeAtt = attachments.find((a) => a.id === activeId);
+  const gatedAtt = attachments.find((a) => a.id === gatedActiveId);
+  const activeIsPdf = isPdfAttachment(activeAtt);
+  const currentCanvasPage = activeIsPdf ? pdfPage : 1;
+  const visibleFreezeZones = (record?.freezeZones || []).filter(
+    (z) => (z.page || 1) === currentCanvasPage
+  );
+  const hasViolatedZone = (record?.freezeZones || []).some((z) => z.violated);
   const baseKey = imageCacheKey(baseAtt, pdfPage);
   const activeKey = imageCacheKey(activeAtt, pdfPage);
   const baseUri = baseKey ? imgCache[baseKey] : null;
   const activeUri = activeKey ? imgCache[activeKey] : null;
   const activePdfPages = activeId ? pdfPageCounts[activeId] || 0 : 0;
+  const gatedPdfPages = gatedActiveId ? pdfPageCounts[gatedActiveId] || 0 : 0;
   const basePdfPages = baselineId ? pdfPageCounts[baselineId] || 0 : 0;
-  const totalPdfPages = Math.max(activePdfPages, basePdfPages);
+  const totalPdfPages = Math.max(activePdfPages, gatedPdfPages, basePdfPages);
   const hasDemoV2 = attachments.some((a) => a.filename === 'novacard_banner_v2_agency.png');
   const hasDemoV3 = attachments.some((a) => a.filename === 'novacard_banner_v3_fixed.png');
   const zoomed = zoom > 1;
@@ -1968,6 +2128,13 @@ export default function App() {
 
   return (
     <div className={shellClass}>
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+        style={{ display: 'none' }}
+        onChange={(e) => void handleFileSelected(e)}
+      />
       <header className="topbar">
         <div className="topbar-left">
           {!contextInfo?.issueKey && (
@@ -2091,6 +2258,17 @@ export default function App() {
               </span>
             </Tooltip>
           )}
+          {attachments.length > 0 && (
+            <Button
+              size="xs"
+              variant="default"
+              leftSection={<Upload {...ICON} />}
+              onClick={() => fileInputRef.current?.click()}
+              disabled={Boolean(busyMsg) || !state?.issueKey}
+            >
+              Upload proof
+            </Button>
+          )}
           <Button
             size="xs"
             variant="default"
@@ -2128,10 +2306,18 @@ export default function App() {
           action={
             <div className="empty-actions">
               <Button
+                variant="filled"
+                leftSection={<Upload {...ICON} />}
+                onClick={() => fileInputRef.current?.click()}
+                disabled={Boolean(busyMsg) || !state?.issueKey}
+              >
+                Upload proof
+              </Button>
+              <Button
                 onClick={handleSeedDemo}
                 loading={Boolean(busyMsg)}
                 color={confirmSeedOverwrite ? 'red' : undefined}
-                variant={confirmSeedOverwrite ? 'light' : 'filled'}
+                variant={confirmSeedOverwrite ? 'light' : 'default'}
               >
                 {confirmSeedOverwrite ? 'Confirm overwrite & seed' : 'Seed the NovaCard Pro demo'}
               </Button>
@@ -2371,7 +2557,7 @@ export default function App() {
                   )}
 
                   <div className="overlay-layer">
-                    {(record?.freezeZones || []).map((z) => {
+                    {visibleFreezeZones.map((z) => {
                       const isSelected = selectedZoneId === z.id;
                       const isEditing = liveBox?.id === z.id;
                       const g = liveBox && isEditing ? liveBox : z;
@@ -2472,22 +2658,42 @@ export default function App() {
 
             <div className="filmstrip">
               <span className="filmstrip-label">Versions</span>
+              {isViewingOlderVersion && activeAtt && gatedAtt && (
+                <span className="tag-neutral">
+                  Viewing v{activeAtt.versionNumber} · Gate checks v{gatedAtt.versionNumber}
+                </span>
+              )}
               {attachments.map((att) => {
-                const isActive = att.id === activeId;
+                const isViewing = att.id === activeId;
+                const isGatedLatest = att.id === gatedActiveId;
                 const isBase = att.id === baselineId;
                 const attIsPdf = isPdfAttachment(att);
                 const attPages = pdfPageCounts[att.id];
+                const disableSetBase = isGatedLatest && hasViolatedZone;
+                const statusLabel = isBase
+                  ? isViewing && !isGatedLatest
+                    ? 'Baseline · Viewing older'
+                    : 'Baseline'
+                  : isGatedLatest
+                    ? isViewing
+                      ? 'Latest (Gated)'
+                      : 'Gated latest'
+                    : isViewing
+                      ? 'Viewing older'
+                      : attIsPdf
+                        ? 'PDF'
+                        : 'Image';
                 return (
                   <div
                     key={att.id}
-                    className={`version ${isActive ? 'active' : ''}`}
-                    onClick={() => void selectVersion(att.id)}
+                    className={`version ${isViewing ? 'active' : ''}`}
+                    onClick={() => selectVersion(att.id)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        void selectVersion(att.id);
+                        selectVersion(att.id);
                       }
                     }}
                   >
@@ -2497,24 +2703,36 @@ export default function App() {
                         {att.filename}
                       </span>
                       <span className="version-meta">
-                        {isBase ? 'Baseline' : isActive ? 'Viewing' : attIsPdf ? 'PDF' : 'Image'}
+                        {statusLabel}
                         {attIsPdf && attPages ? ` · ${attPages} pages` : ''}
                       </span>
                     </div>
+                    {isGatedLatest && !isBase && attachments.length > 1 && (
+                      <span className="tag-neutral">Latest</span>
+                    )}
                     {isBase ? (
                       <span className="tag-neutral">Base</span>
                     ) : (
-                      <Button
-                        size="compact-xs"
-                        variant="subtle"
-                        color="gray"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void setAsBaseline(att.id);
-                        }}
+                      <Tooltip
+                        label="Cannot reset baseline to a violated version"
+                        disabled={!disableSetBase}
+                        withArrow
                       >
-                        Set base
-                      </Button>
+                        <span onClick={(e) => e.stopPropagation()}>
+                          <Button
+                            size="compact-xs"
+                            variant="subtle"
+                            color="gray"
+                            disabled={disableSetBase}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void setAsBaseline(att.id);
+                            }}
+                          >
+                            Set base
+                          </Button>
+                        </span>
+                      </Tooltip>
                     )}
                   </div>
                 );
@@ -2525,6 +2743,7 @@ export default function App() {
           <InspectorPanel
             record={record}
             linkedIssues={state?.linkedIssues}
+            isMultiPagePdf={totalPdfPages > 1}
             selectedZoneId={selectedZoneId}
             selectedPinId={selectedPinId}
             replyDrafts={replyDrafts}

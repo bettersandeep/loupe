@@ -49,6 +49,7 @@ export interface FreezeZone {
   violated: boolean;
   baselineAttachmentId: string;
   linkedIssueKey?: string | null;
+  page?: number;
 }
 
 export interface ProofPin {
@@ -98,6 +99,8 @@ export interface ProofStateResponse {
   status: string;
   attachments: ProofAttachment[];
   record: ProofRecord;
+  latestAttachmentId?: string | null;
+  currentUserName?: string;
   linkedIssues?: Record<string, LinkedIssueInfo>;
   error?: string;
 }

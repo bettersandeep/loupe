@@ -18,6 +18,7 @@ async function loadProductionEngines() {
           pixelRgbaDiff,
           evaluateFreezeZonesFromBuffers,
           buildDiffHeatmapRgba,
+          computeDataUriSha256,
           renderCertificatePng,
           MAX_DIFF_DIMENSION,
           PIXEL_DIFF_THRESHOLD
@@ -345,6 +346,118 @@ test('pixelDiff.renderCertificatePng clamps high-res proof dimensions to MAX_DIF
     assert.deepEqual(drawImageArgs, { x: 0, y: 0, w: MAX_DIFF_DIMENSION, h: MAX_DIFF_DIMENSION / 2 });
 
     // Temp canvas must still be zeroed in finally.
+    assert.equal(createdCanvas.width, 0);
+    assert.equal(createdCanvas.height, 0);
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});
+
+test('pixelDiff.computeDataUriSha256 returns exact lowercase 64-char SHA-256 hex digest', async () => {
+  const { computeDataUriSha256 } = await loadProductionEngines();
+
+  // Known SHA-256 vector for ASCII "hello" (base64: aGVsbG8=)
+  const helloHash = await computeDataUriSha256('data:text/plain;base64,aGVsbG8=');
+  assert.equal(
+    helloHash,
+    '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+  );
+  assert.equal(helloHash.length, 64);
+
+  // Known SHA-256 vector for empty byte sequence
+  const emptyHash = await computeDataUriSha256('data:application/octet-stream;base64,');
+  assert.equal(
+    emptyHash,
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  );
+});
+
+test('pixelDiff.renderCertificatePng stamps approverName and truncated SHA-256 with clamped maxWidth', async () => {
+  const { renderCertificatePng } = await loadProductionEngines();
+
+  const fillTextCalls = [];
+  let maxAssignedHeight = 0;
+  let createdCanvas = null;
+
+  const mockCtx = {
+    strokeStyle: '',
+    fillStyle: '',
+    lineWidth: 1,
+    font: '',
+    drawImage() {},
+    strokeRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {},
+    measureText(text) {
+      return { width: text.length * 8 };
+    },
+    fillRect() {},
+    fillText(text, x, y, maxWidth) {
+      fillTextCalls.push({ text, x, y, maxWidth });
+    }
+  };
+
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      let width = 0;
+      let height = 0;
+      createdCanvas = {
+        get width() {
+          return width;
+        },
+        set width(v) {
+          width = v;
+        },
+        get height() {
+          return height;
+        },
+        set height(v) {
+          height = v;
+          if (v > maxAssignedHeight) maxAssignedHeight = v;
+        },
+        getContext() {
+          return mockCtx;
+        },
+        toDataURL() {
+          return 'data:image/png;base64,CERT_SHA';
+        }
+      };
+      return createdCanvas;
+    }
+  };
+
+  try {
+    const imgWidth = 260;
+    const imgHeight = 140;
+    const sampleSha = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
+    const uri = renderCertificatePng(
+      { naturalWidth: imgWidth, naturalHeight: imgHeight },
+      'MKT-77',
+      'campaign_final.png',
+      [],
+      '2026-12-14T00:00:00.000Z',
+      { approverName: 'Alex Rivera', sha256: sampleSha }
+    );
+
+    assert.equal(uri, 'data:image/png;base64,CERT_SHA');
+    assert.equal(maxAssignedHeight, imgHeight + 96);
+    assert.equal(fillTextCalls.length, 3);
+
+    const auditLine = fillTextCalls[2];
+    assert.ok(auditLine.text.includes('Approved by: Alex Rivera'), `Expected approver in "${auditLine.text}"`);
+    assert.ok(
+      auditLine.text.includes('SHA-256: 2cf24dba5fb0a30e...'),
+      `Expected truncated SHA-256 in "${auditLine.text}"`
+    );
+
+    for (const call of fillTextCalls) {
+      assert.equal(call.maxWidth, imgWidth - 48);
+    }
+
     assert.equal(createdCanvas.width, 0);
     assert.equal(createdCanvas.height, 0);
   } finally {
