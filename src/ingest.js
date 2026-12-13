@@ -7,7 +7,7 @@ import {
   uploadJiraAttachment
 } from './storage';
 import {
-  getRawIngestMime,
+  normalizeProofMime,
   parseIngestAuth,
   parseRawIngestAuth,
   validateIngestFile,
@@ -66,7 +66,7 @@ export async function handler(req) {
 
   try {
     const headers = req?.headers;
-    const rawMime = getRawIngestMime(getHeader(headers, 'content-type'));
+    const rawMime = normalizeProofMime(getHeader(headers, 'content-type'));
     const authHeader = getHeader(headers, 'authorization');
 
     // Authenticate BEFORE inspecting file fields so unauthenticated callers learn nothing about payload validation.

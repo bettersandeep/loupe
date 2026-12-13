@@ -87,7 +87,7 @@ export function isProofAttachment(att) {
   const mime = String(att.mimeType || '').toLowerCase();
   const name = String(att.filename || '').toLowerCase();
   return (
-    mime.startsWith('image/') ||
+    Boolean(normalizeProofMime(mime)) ||
     /\.(png|jpg|jpeg|webp|gif)$/i.test(name) ||
     isPdfAttachment(att)
   );
@@ -192,7 +192,7 @@ export function validateFreezeZones(zones) {
   });
 }
 
-const VALID_PIN_SEVERITIES = new Set(['blocker', 'info', 'warning']);
+const VALID_PIN_SEVERITIES = new Set(['info', 'change', 'blocker', 'warning']);
 
 export function validatePins(pins) {
   if (!Array.isArray(pins)) {
@@ -241,10 +241,6 @@ export function extractAddedAttachments(changelogItems) {
       id: item.to != null ? String(item.to).trim() : null,
       name: item.toString.trim()
     }));
-}
-
-export function extractAddedAttachmentNames(changelogItems) {
-  return extractAddedAttachments(changelogItems).map((entry) => entry.name);
 }
 
 export function appendPinReply(pins, { pinId, text, author, now, id } = {}) {
@@ -443,6 +439,10 @@ export function validateIngestFile(parsed) {
       error: `filename extension (${extMime}) does not match mimeType (${resolvedMime}).`
     };
   }
+  const resolvedExt = PROOF_EXT_BY_MIME[resolvedMime];
+  const resolvedFilename = extMime
+    ? sanitizedFilename
+    : `${sanitizedFilename.slice(0, 175)}.${resolvedExt}`;
 
   if (typeof parsed.base64Data !== 'string' || parsed.base64Data.trim().length === 0) {
     return { ok: false, status: 400, error: 'base64Data is required.' };
@@ -492,7 +492,7 @@ export function validateIngestFile(parsed) {
   return {
     ok: true,
     value: {
-      filename: sanitizedFilename,
+      filename: resolvedFilename,
       mimeType: resolvedMime,
       buffer,
       sizeBytes: buffer.length,
@@ -511,10 +511,6 @@ export function validateIngestPayload(body, authHeader) {
     ok: true,
     value: { issueKey: auth.value.issueKey, token: auth.value.token, ...file.value }
   };
-}
-
-export function getRawIngestMime(contentType) {
-  return normalizeProofMime(contentType);
 }
 
 export function parseRawIngestAuth({ authorization, tokenHeader, issueHeader } = {}) {

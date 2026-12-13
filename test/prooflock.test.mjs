@@ -13,7 +13,10 @@ import {
   isProofAttachment,
   matchesMagicBytes,
   normalizeCopyBlocks,
-  extractAddedAttachmentNames,
+  normalizeProofMime,
+  validateFreezeZones,
+  validatePins,
+  extractAddedAttachments,
   appendPinReply,
   collectLinkedIssueKeys,
   mapLinkedIssuesResponse,
@@ -23,7 +26,6 @@ import {
   parseIngestAuth,
   parseRawIngestAuth,
   validateRawIngestFile,
-  getRawIngestMime,
   verifyIngestToken,
   findUndersizedDisclaimers,
   MAX_INGEST_BYTES,
@@ -419,25 +421,28 @@ test('Production bundled pixelDiff.ts catches FDIC drift in v2 while Price Badge
   assert.equal(v3Price.violated, false, `Price badge MUST pass in v3 (got ${v3Price.driftPct}%)`);
 });
 
-test('extractAddedAttachmentNames ignores missing/non-string toString and never yields function toString()', () => {
+test('extractAddedAttachments ignores missing/non-string toString and never yields function toString()', () => {
   const items = [
     { field: 'Attachment' },
     { field: 'Attachment', toString: null },
     { field: 'Attachment', toString: '' },
     { field: 'Attachment', toString: '   ' },
     { field: 'status', toString: 'Done' },
-    { field: 'Attachment', toString: 'novacard_banner_v2.png' },
-    { field: 'Attachment', toString: '  hero_v3.png  ' }
+    { field: 'Attachment', to: '101', toString: 'novacard_banner_v2.png' },
+    { field: 'Attachment', to: 102, toString: '  hero_v3.png  ' }
   ];
 
-  const names = extractAddedAttachmentNames(items);
-  assert.deepEqual(names, ['novacard_banner_v2.png', 'hero_v3.png']);
-  for (const name of names) {
-    assert.ok(!name.includes('function toString'), 'must never leak Object.prototype.toString');
+  const added = extractAddedAttachments(items);
+  assert.deepEqual(added, [
+    { id: '101', name: 'novacard_banner_v2.png' },
+    { id: '102', name: 'hero_v3.png' }
+  ]);
+  for (const entry of added) {
+    assert.ok(!entry.name.includes('function toString'), 'must never leak Object.prototype.toString');
   }
 
-  assert.deepEqual(extractAddedAttachmentNames([{ field: 'Attachment', fromString: 'old.png' }]), []);
-  assert.deepEqual(extractAddedAttachmentNames(null), []);
+  assert.deepEqual(extractAddedAttachments([{ field: 'Attachment', fromString: 'old.png' }]), []);
+  assert.deepEqual(extractAddedAttachments(null), []);
 });
 
 test('appendPinReply initializes replies array, preserves existing replies, uses UUID IDs, and defaults author', () => {
@@ -545,6 +550,9 @@ test('isProofAttachment and isPdfAttachment classify proofs and normalizeCopyBlo
   assert.equal(isProofAttachment({ filename: 'brochure.PDF', mimeType: 'application/octet-stream' }), true);
   assert.equal(isProofAttachment({ filename: 'export', mimeType: 'application/pdf' }), true);
   assert.equal(isProofAttachment({ filename: 'photo.webp', mimeType: '' }), true);
+  assert.equal(isProofAttachment({ filename: 'logo.svg', mimeType: 'image/svg+xml' }), false);
+  assert.equal(isProofAttachment({ filename: 'scan.tiff', mimeType: 'image/tiff' }), false);
+  assert.equal(isProofAttachment({ filename: 'photo.heic', mimeType: 'image/heic' }), false);
   assert.equal(isProofAttachment({ filename: 'notes.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), false);
   assert.equal(isProofAttachment({ filename: 'archive.zip', mimeType: 'application/zip' }), false);
   assert.equal(isProofAttachment(null), false);
@@ -815,10 +823,10 @@ test('parseIngestAuth returns 401 before file validation and ingest handler migr
 });
 
 test('raw binary ingest helpers and handler enforce auth-first, magic bytes, 3 MB cap, and exact upload bytes', async (t) => {
-  assert.equal(getRawIngestMime('image/png'), 'image/png');
-  assert.equal(getRawIngestMime('IMAGE/JPG; charset=binary'), 'image/jpeg');
-  assert.equal(getRawIngestMime('image/gif'), 'image/gif');
-  assert.equal(getRawIngestMime('application/json'), '');
+  assert.equal(normalizeProofMime('image/png'), 'image/png');
+  assert.equal(normalizeProofMime('IMAGE/JPG; charset=binary'), 'image/jpeg');
+  assert.equal(normalizeProofMime('image/gif'), 'image/gif');
+  assert.equal(normalizeProofMime('application/json'), '');
 
   assert.deepEqual(
     parseRawIngestAuth({ authorization: 'Bearer abc', tokenHeader: 'other', issueHeader: ' mkt-1 ' }),
@@ -939,6 +947,7 @@ test('fetchConfluenceBrandGuidelines queries limit=50 and parses multiple BANNED
   t.after(() => { delete globalThis.__forgeMock; });
 
   const guide = await fetchConfluenceBrandGuidelines();
+  assert.match(requestedUrl, /status=current/);
   assert.match(requestedUrl, /limit=50/);
   const bannedRule = guide.rules.find((r) => r.id === 'rule-confluence-banned');
   assert.ok(bannedRule, 'must build dynamic banned-terms rule');
@@ -1153,7 +1162,10 @@ test('seedGoldenDemo refuses to overwrite existing proof data without confirmOve
   let failSync = false;
   globalThis.__forgeMock = {
     kvs: kvsMap,
-    requestJira: async () => (failSync ? jsonRes(503, { errorMessages: ['Unavailable'] }) : jsonRes(204)),
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      return failSync ? jsonRes(503, { errorMessages: ['Unavailable'] }) : jsonRes(204);
+    },
     requestConfluence: async () => jsonRes(404)
   };
   t.after(() => { delete globalThis.__forgeMock; });
@@ -1353,12 +1365,12 @@ test('webhook resolvers enforce permissions, persist lastNotifiedSig only after 
   const failedSave = await handler.saveProofMutations(violate);
   assert.equal(failedSave.ok, true, 'save still succeeds when webhook fails');
   assert.equal(posts.length, 0);
-  assert.equal(kvsMap.get('proof:MKT-1').lastNotifiedSig, undefined, 'lastNotifiedSig must NOT be set on failed delivery');
+  assert.equal(kvsMap.get('webhook_notified:MKT-1'), undefined, 'webhook_notified must NOT be set on failed delivery');
 
   webhookOk = true;
   await handler.saveProofMutations(violate);
   assert.equal(posts.length, 1, 'next save retries alert after transient failure');
-  assert.equal(kvsMap.get('proof:MKT-1').lastNotifiedSig, 'zone:z1');
+  assert.equal(kvsMap.get('webhook_notified:MKT-1'), 'zone:z1');
 
   // Same violation again does not duplicate.
   await handler.saveProofMutations(violate);
@@ -1369,4 +1381,365 @@ test('webhook resolvers enforce permissions, persist lastNotifiedSig only after 
   const removed = await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: '' } });
   assert.equal(removed.configured, false);
   assert.deepEqual(deleteOrder, ['webhook_meta:MKT', 'secret:webhook_url:MKT']);
+});
+
+test('validatePins accepts all frontend severities (info, change, blocker, warning) and rejects invalid pins; validateFreezeZones validates bounds', () => {
+  const validPins = validatePins([
+    { id: ' p1 ', severity: 'info', xPct: 10, yPct: 20, resolved: false },
+    { id: 'p2', severity: 'change', xPct: 50, yPct: 50, resolved: false },
+    { id: 'p3', severity: 'blocker', xPct: 0, yPct: 100, resolved: true },
+    { id: 'p4', severity: 'warning' },
+    { id: 'p5' }
+  ]);
+  assert.equal(validPins[0].id, 'p1');
+  assert.equal(validPins[1].severity, 'change');
+  assert.equal(validPins[2].severity, 'blocker');
+  assert.equal(validPins[3].severity, 'warning');
+  assert.equal(validPins[4].severity, 'info');
+
+  assert.throws(() => validatePins('not-an-array'), /pins must be an array/);
+  assert.throws(() => validatePins([{ id: 'p1', severity: 'critical' }]), /invalid severity/);
+  assert.throws(() => validatePins([{ id: 'p1', resolved: 'yes' }]), /resolved must be a boolean/);
+  assert.throws(() => validatePins([{ id: 'p1', xPct: 105 }]), /invalid xPct/);
+  assert.throws(() => validatePins([{ id: '' }]), /requires a string id/);
+
+  const validZones = validateFreezeZones([
+    { id: ' fz1 ', label: ' FDIC ', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0.5, tolerancePct: 1.5, violated: false }
+  ]);
+  assert.equal(validZones[0].id, 'fz1');
+  assert.equal(validZones[0].label, 'FDIC');
+
+  assert.throws(() => validateFreezeZones(null), /freezeZones must be an array/);
+  assert.throws(() => validateFreezeZones([{ id: '', label: 'FDIC' }]), /requires a string id/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: '   ' }]), /requires a string label/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'FDIC', wPct: 0 }]), /wPct > 0/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'FDIC', hPct: 0 }]), /hPct > 0/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'FDIC', xPct: -1 }]), /invalid xPct/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'FDIC', driftPct: -0.1 }]), /invalid driftPct/);
+  assert.throws(() => validateFreezeZones([{ id: 'z1', label: 'FDIC', violated: 'no' }]), /violated must be a boolean/);
+});
+
+test('getProofState is strictly read-only: computes default baseline/active IDs in memory without saving or hitting PUT /properties', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  let putCalls = 0;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (opts?.method === 'PUT') {
+        putCalls++;
+        return jsonRes(403, { errorMessages: ['Read-only user cannot edit issue properties'] });
+      }
+      if (String(url).startsWith('/rest/api/3/issue/MKT-50')) {
+        return jsonRes(200, {
+          fields: {
+            summary: 'Read-only proof',
+            status: { name: 'In Review' },
+            project: { key: 'MKT' },
+            attachment: [
+              { id: '101', filename: 'banner_v1.png', mimeType: 'image/png', size: 1000, created: '2026-01-01T00:00:00Z' },
+              { id: '102', filename: 'banner_v2.png', mimeType: 'image/png', size: 1200, created: '2026-01-02T00:00:00Z' }
+            ]
+          }
+        });
+      }
+      return jsonRes(200, {});
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const state = await handler.getProofState({ payload: { issueKey: 'MKT-50' }, context: {} });
+  assert.equal(state.record.baselineAttachmentId, '101');
+  assert.equal(state.record.activeAttachmentId, '102');
+  assert.equal(putCalls, 0, 'getProofState must never call PUT /properties on read');
+  assert.equal(kvsMap.size, 0, 'getProofState must not write to KVS on read');
+});
+
+test('auditAndPinBrandViolations auto-resolves stale v2 Rovo blockers when compliant v3 is audited while keeping human pins', async (t) => {
+  const { auditAndPinBrandViolations } = await importWithForgeMocks(t, 'src/storage.js');
+  const kvsMap = new Map();
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async () => jsonRes(204),
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  kvsMap.set('proof:MKT-60', {
+    issueKey: 'MKT-60',
+    activeAttachmentId: 'v2',
+    pins: [
+      {
+        id: 'human-1',
+        attachmentId: 'v2',
+        severity: 'change',
+        author: 'Maya',
+        authorType: 'human',
+        text: 'Tweak kerning',
+        resolved: false
+      }
+    ]
+  });
+  kvsMap.set('copy:MKT-60:v2', DEMO_COPY_LAYERS['novacard_banner_v2_agency.png']);
+  const r2 = await auditAndPinBrandViolations('MKT-60');
+  assert.equal(r2.findingCount, 2);
+  assert.equal(r2.gate.allowed, false);
+
+  // Switch active attachment to compliant v3 (simulating Figma/Photoshop/Zapier/CLI ingest) and re-audit.
+  const recAfterV2 = kvsMap.get('proof:MKT-60');
+  recAfterV2.activeAttachmentId = 'v3';
+  kvsMap.set('proof:MKT-60', recAfterV2);
+  kvsMap.set('copy:MKT-60:v3', DEMO_COPY_LAYERS['novacard_banner_v3_fixed.png']);
+
+  const r3 = await auditAndPinBrandViolations('MKT-60');
+  assert.equal(r3.findingCount, 0);
+  assert.equal(r3.gate.allowed, true, 'compliant v3 audit must clear the gate');
+  const finalPins = kvsMap.get('proof:MKT-60').pins;
+  const v2RovoPins = finalPins.filter((p) => p.authorType === 'rovo' && p.attachmentId === 'v2');
+  assert.equal(v2RovoPins.length, 2);
+  assert.ok(v2RovoPins.every((p) => p.resolved === true), 'stale v2 Rovo blockers must auto-resolve');
+  const humanPin = finalPins.find((p) => p.id === 'human-1');
+  assert.equal(humanPin.resolved, false, 'human pins must not be auto-resolved');
+});
+
+test('saveProofMutations guards pendingVerification with evaluatedAttachmentId and stores webhook_notified separately without clobbering concurrent writes', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([
+    [
+      'proof:MKT-70',
+      {
+        issueKey: 'MKT-70',
+        baselineAttachmentId: 'v1',
+        activeAttachmentId: 'v3',
+        pendingVerification: true,
+        freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
+        pins: []
+      }
+    ],
+    ['webhook_meta:MKT', { enabled: true, provider: 'slack', maskedUrl: 'https://hooks.slack.com/services/T00.../B00.../****' }],
+    ['secret:webhook_url:MKT', SLACK_URL]
+  ]);
+
+  let concurrentWriteDone = false;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url).startsWith('/rest/api/3/issue/MKT-70?fields=summary')) return jsonRes(200, { fields: { summary: 'Banner' } });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404),
+    fetch: async () => {
+      // Simulate a concurrent ingest updating proof:MKT-70 while webhook HTTP is in flight.
+      const current = kvsMap.get('proof:MKT-70');
+      kvsMap.set('proof:MKT-70', { ...current, activeAttachmentId: 'v4-concurrent' });
+      concurrentWriteDone = true;
+      return jsonRes(200);
+    }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Mismatched evaluatedAttachmentId must NOT clear pendingVerification.
+  const stale = await handler.saveProofMutations({
+    payload: {
+      issueKey: 'MKT-70',
+      evaluatedAttachmentId: 'v2',
+      freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }]
+    },
+    context: {}
+  });
+  assert.equal(stale.record.pendingVerification, true, 'stale attachment evaluation must not clear pendingVerification');
+
+  // Matching evaluatedAttachmentId clears pendingVerification; slow webhook must not clobber concurrent KVS update.
+  const matched = await handler.saveProofMutations({
+    payload: {
+      issueKey: 'MKT-70',
+      evaluatedAttachmentId: 'v3',
+      freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 4.5, violated: true }]
+    },
+    context: {}
+  });
+  assert.equal(matched.record.pendingVerification, false, 'matching evaluatedAttachmentId clears pendingVerification');
+  assert.equal(concurrentWriteDone, true);
+  assert.equal(kvsMap.get('proof:MKT-70').activeAttachmentId, 'v4-concurrent', 'webhook dedupe save must never overwrite proof record');
+  assert.equal(kvsMap.get('webhook_notified:MKT-70'), 'zone:z1');
+});
+
+test('fetchConfluenceBrandGuidelines falls back to exact seeded title query when not in first 50 current pages', async (t) => {
+  const { fetchConfluenceBrandGuidelines, SEEDED_BRAND_GUIDE_TITLE } = await importWithForgeMocks(t, 'src/storage.js');
+  const urls = [];
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async () => jsonRes(204),
+    requestConfluence: async (url) => {
+      urls.push(String(url));
+      if (urls.length === 1) {
+        return jsonRes(200, { results: [{ id: 'pg-unrelated', title: 'Sprint Retro Notes', body: { storage: { value: '<p>Notes</p>' } } }] });
+      }
+      return jsonRes(200, {
+        results: [
+          {
+            id: 'pg-seeded',
+            title: SEEDED_BRAND_GUIDE_TITLE,
+            body: { storage: { value: '<p>BANNED: hidden fee free</p>' } }
+          }
+        ]
+      });
+    }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const guide = await fetchConfluenceBrandGuidelines();
+  assert.equal(urls.length, 2);
+  assert.match(urls[0], /status=current/);
+  assert.match(urls[0], /limit=50/);
+  assert.match(urls[1], /title=NovaCard Brand & Regulatory Compliance Guidelines/);
+  assert.match(urls[1], /status=current/);
+  assert.equal(guide.pages[0].id, 'pg-seeded');
+  const bannedRule = guide.rules.find((r) => r.id === 'rule-confluence-banned');
+  assert.ok(bannedRule && new RegExp(bannedRule.pattern, 'i').test('hidden fee free'));
+});
+
+test('seedGoldenDemo, uploadFixedV3, and createLinkedJiraTask enforce upfront EDIT_ISSUES before uploading or creating artifacts', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  let mutations = 0;
+  globalThis.__forgeMock = {
+    kvs: new Map([['proof:MKT-80', { issueKey: 'MKT-80', freezeZones: [], pins: [] }]]),
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: false });
+      if (opts?.method === 'POST' || opts?.method === 'PUT') mutations++;
+      return jsonRes(200, {});
+    },
+    requestConfluence: async () => { mutations++; return jsonRes(200, {}); }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  await assert.rejects(handler.seedGoldenDemo({ payload: { issueKey: 'MKT-80' }, context: {} }), /EDIT_ISSUES/);
+  await assert.rejects(handler.uploadFixedV3({ payload: { issueKey: 'MKT-80' }, context: {} }), /EDIT_ISSUES/);
+  await assert.rejects(handler.createLinkedJiraTask({ payload: { issueKey: 'MKT-80' }, context: {} }), /EDIT_ISSUES/);
+  assert.equal(mutations, 0, 'denied EDIT_ISSUES must prevent all uploads and issue/Confluence creations');
+});
+
+test('attachCertificate validates non-empty PNG magic bytes, 5 MB cap, and requires proof attachment or freeze zone', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([['proof:MKT-85', { issueKey: 'MKT-85', freezeZones: [], pins: [] }]]);
+  let uploads = 0;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url).endsWith('/attachments')) { uploads++; return jsonRes(200, [{ id: 'cert-99' }]); }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Empty issue with no attachment and no freeze zones is rejected.
+  await assert.rejects(
+    handler.attachCertificate({ payload: { issueKey: 'MKT-85', dataUri: `data:image/png;base64,${PNG_B64}` }, context: {} }),
+    /No proof found/
+  );
+
+  // Add active attachment so proof exists.
+  kvsMap.set('proof:MKT-85', { issueKey: 'MKT-85', activeAttachmentId: 'att-1', freezeZones: [], pins: [] });
+
+  // Invalid base64 rejected.
+  await assert.rejects(
+    handler.attachCertificate({ payload: { issueKey: 'MKT-85', dataUri: 'data:image/png;base64,@@@@' }, context: {} }),
+    /valid base64/
+  );
+
+  // Non-PNG bytes rejected.
+  await assert.rejects(
+    handler.attachCertificate({ payload: { issueKey: 'MKT-85', dataUri: `data:image/png;base64,${JPG_B64}` }, context: {} }),
+    /not a valid PNG/
+  );
+
+  // Over 5 MB PNG rejected.
+  const bigPng = Buffer.alloc(5 * 1024 * 1024 + 1, 1);
+  PNG_BUF.copy(bigPng, 0);
+  await assert.rejects(
+    handler.attachCertificate({ payload: { issueKey: 'MKT-85', dataUri: `data:image/png;base64,${bigPng.toString('base64')}` }, context: {} }),
+    /5 MB/
+  );
+  assert.equal(uploads, 0, 'invalid certificates must never upload');
+});
+
+test('mutation resolvers return hydrated copyLayers so frontend preserves text layer state', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const layer = { blocks: [{ text: '0% Introductory APR for 12 Months. Member FDIC. Variable APR applies.', xPct: 50, yPct: 90 }] };
+  const kvsMap = new Map([
+    [
+      'proof:MKT-90',
+      {
+        issueKey: 'MKT-90',
+        baselineAttachmentId: 'att-1',
+        activeAttachmentId: 'att-1',
+        freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
+        pins: [{ id: 'pin-1', severity: 'change', text: 'Check contrast', resolved: false }]
+      }
+    ],
+    ['copy:MKT-90:att-1', layer]
+  ]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url).endsWith('/attachments')) return jsonRes(200, [{ id: 'cert-1' }]);
+      if (String(url) === '/rest/api/3/issue' && opts?.method === 'POST') return jsonRes(201, { key: 'MKT-91' });
+      if (String(url).startsWith('/rest/api/3/issue/MKT-90?fields=project,summary')) {
+        return jsonRes(200, { fields: { project: { key: 'MKT' }, summary: 'Parent' } });
+      }
+      if (String(url).includes('/createmeta/')) return jsonRes(200, { issueTypes: [{ id: '10001', name: 'Task', subtask: false }] });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const rMut = await handler.saveProofMutations({
+    payload: { issueKey: 'MKT-90', pins: [{ id: 'pin-1', severity: 'change', text: 'Check contrast', resolved: false }] },
+    context: {}
+  });
+  assert.deepEqual(rMut.record.copyLayers['att-1'], layer, 'saveProofMutations must hydrate copyLayers');
+
+  const rReply = await handler.addPinReply({
+    payload: { issueKey: 'MKT-90', pinId: 'pin-1', text: 'Updated!', author: 'Maya' },
+    context: {}
+  });
+  assert.deepEqual(rReply.record.copyLayers['att-1'], layer, 'addPinReply must hydrate copyLayers');
+
+  const rLink = await handler.createLinkedJiraTask({
+    payload: { issueKey: 'MKT-90', pinId: 'pin-1' },
+    context: {}
+  });
+  assert.deepEqual(rLink.record.copyLayers['att-1'], layer, 'createLinkedJiraTask must hydrate copyLayers');
+
+  const rAudit = await handler.runBrandAudit({ payload: { issueKey: 'MKT-90' }, context: {} });
+  assert.deepEqual(rAudit.record.copyLayers['att-1'], layer, 'runBrandAudit must hydrate copyLayers');
+
+  const rCert = await handler.attachCertificate({
+    payload: { issueKey: 'MKT-90', dataUri: `data:image/png;base64,${PNG_B64}` },
+    context: {}
+  });
+  assert.deepEqual(rCert.record.copyLayers['att-1'], layer, 'attachCertificate must hydrate copyLayers');
+});
+
+test('validateIngestPayload normalizes unrecognized extensions consistently with validateRawIngestFile', () => {
+  const jsonResHtml = validateIngestPayload(
+    ingestBody({ filename: 'evil.html', mimeType: 'image/png', base64Data: PNG_B64 }),
+    ''
+  );
+  assert.equal(jsonResHtml.ok, true);
+  assert.equal(jsonResHtml.value.filename, 'evil.html.png');
+
+  const rawResHtml = validateRawIngestFile({
+    body: PNG_BUF,
+    mimeType: 'image/png',
+    filename: 'evil.html'
+  });
+  assert.equal(rawResHtml.ok, true);
+  assert.equal(rawResHtml.value.filename, 'evil.html.png');
 });

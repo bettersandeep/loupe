@@ -15,12 +15,14 @@ import {
   uploadJiraAttachment,
   fetchConfluenceBrandGuidelines,
   auditAndPinBrandViolations,
-  BUILT_IN_RULES_SOURCE
+  BUILT_IN_RULES_SOURCE,
+  SEEDED_BRAND_GUIDE_TITLE
 } from './storage';
 import {
   ISSUE_KEY_RX,
   isPdfAttachment,
   isProofAttachment,
+  matchesMagicBytes,
   normalizeCopyBlocks,
   normalizeIssueKey,
   normalizeProjectKey,
@@ -38,7 +40,9 @@ import {
 import { getWebhookSettings, saveWebhookSettings, dispatchAlert } from './notify';
 
 const MAX_ATTACHMENT_DATA_BYTES = 10 * 1024 * 1024;
+const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024;
 const ATTACHMENT_ID_RX = /^\d+$/;
+const WEBHOOK_NOTIFIED_KEY = (issueKey) => `webhook_notified:${issueKey}`;
 
 const resolver = new Resolver();
 
@@ -159,18 +163,12 @@ resolver.define('getProofState', async (req) => {
   const record = await loadProofRecord(issueKey);
 
   if (issueInfo.attachments.length > 0) {
-    let changed = false;
     const validIds = new Set(issueInfo.attachments.map((a) => a.id));
     if (!record.baselineAttachmentId || !validIds.has(record.baselineAttachmentId)) {
       record.baselineAttachmentId = issueInfo.attachments[0].id;
-      changed = true;
     }
     if (!record.activeAttachmentId || !validIds.has(record.activeAttachmentId)) {
       record.activeAttachmentId = issueInfo.attachments[issueInfo.attachments.length - 1].id;
-      changed = true;
-    }
-    if (changed) {
-      await saveProofRecord(issueKey, record, { projectKey: issueInfo.projectKey });
     }
   }
 
@@ -240,7 +238,12 @@ resolver.define('saveProofMutations', async (req) => {
         (z) => typeof z.violated === 'boolean' && typeof z.driftPct === 'number' && Number.isFinite(z.driftPct)
       );
     if (zonesEvaluated) {
-      record.pendingVerification = false;
+      const evaluatedMatch =
+        Boolean(record.activeAttachmentId) &&
+        String(req.payload.evaluatedAttachmentId || '') === String(record.activeAttachmentId);
+      if (!record.pendingVerification || evaluatedMatch) {
+        record.pendingVerification = false;
+      }
     }
   }
   if (req.payload.pins !== undefined) {
@@ -266,19 +269,22 @@ resolver.define('saveProofMutations', async (req) => {
   const sig = gateViolationSignature(record);
   let shouldAlert = false;
   if (!sig) {
-    record.lastNotifiedSig = null;
-  } else if (sig !== record.lastNotifiedSig) {
-    try {
-      const settings = await getWebhookSettings(projectKey);
-      shouldAlert = settings.configured && settings.enabled;
-    } catch (err) {
-      console.warn(`Webhook settings lookup failed for ${projectKey}:`, err.message);
+    await kvs.delete(WEBHOOK_NOTIFIED_KEY(issueKey)).catch(() => {});
+  } else {
+    const lastNotifiedSig = await kvs.get(WEBHOOK_NOTIFIED_KEY(issueKey));
+    if (sig !== lastNotifiedSig) {
+      try {
+        const settings = await getWebhookSettings(projectKey);
+        shouldAlert = settings.configured && settings.enabled;
+      } catch (err) {
+        console.warn(`Webhook settings lookup failed for ${projectKey}:`, err.message);
+      }
     }
   }
 
   const saved = await saveProofRecord(issueKey, record);
 
-  // Best effort AFTER saving: persist lastNotifiedSig only when delivery succeeds so transient failures retry.
+  // Best effort AFTER saving: persist dedupe signature under its own KVS key so slow HTTP never clobbers proof:<issueKey>.
   if (shouldAlert) {
     try {
       const summaryRes = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}?fields=summary`);
@@ -291,8 +297,7 @@ resolver.define('saveProofMutations', async (req) => {
         siteUrl: req.context?.siteUrl
       });
       if (result.ok) {
-        saved.lastNotifiedSig = sig;
-        await kvs.set(`proof:${issueKey}`, saved);
+        await kvs.set(WEBHOOK_NOTIFIED_KEY(issueKey), sig);
       } else {
         console.warn(`Webhook alert for ${issueKey} failed:`, result.error);
       }
@@ -300,7 +305,8 @@ resolver.define('saveProofMutations', async (req) => {
       console.warn(`Webhook alert for ${issueKey} failed:`, err.message);
     }
   }
-  return { ok: true, record: saved };
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
+  return { ok: true, record: hydrated };
 });
 
 resolver.define('getWebhookConfig', async (req) => {
@@ -388,11 +394,13 @@ resolver.define('addPinReply', async (req) => {
   ].slice(0, 30);
 
   const saved = await saveProofRecord(issueKey, record);
-  return { ok: true, reply, record: saved };
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
+  return { ok: true, reply, record: hydrated };
 });
 
 resolver.define('createLinkedJiraTask', async (req) => {
   const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
   const { pinId, freezeZoneId, summary, description } = req.payload || {};
 
   const record = await loadProofRecord(issueKey);
@@ -520,11 +528,12 @@ resolver.define('createLinkedJiraTask', async (req) => {
   ].slice(0, 30);
 
   const saved = await saveProofRecord(issueKey, record, { projectKey });
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
   return {
     ok: true,
     linkedIssueKey: created.key,
     linkedIssueStatus: 'To Do',
-    record: saved
+    record: hydrated
   };
 });
 
@@ -648,7 +657,7 @@ resolver.define('runBrandAudit', async (req) => {
   const issueKey = requireIssueKey(req);
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
   const result = await auditAndPinBrandViolations(issueKey);
-  const record = await loadProofRecord(issueKey);
+  const record = await hydrateCopyLayersForView(issueKey, await loadProofRecord(issueKey));
   return { ok: true, result, record };
 });
 
@@ -701,6 +710,7 @@ resolver.define('seedGoldenDemo', async (req) => {
   if (!issueKey) {
     throw new Error('Open a Jira issue or project to seed the Golden Demo.');
   }
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
 
   const record = await loadProofRecord(issueKey);
   if (
@@ -828,6 +838,7 @@ resolver.define('seedGoldenDemo', async (req) => {
 
 resolver.define('uploadFixedV3', async (req) => {
   const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
   const { DEMO_BANNERS, DEMO_COPY_LAYERS } = await import('./demoAssets');
   const v3 = await uploadJiraAttachment(
     issueKey,
@@ -873,13 +884,39 @@ resolver.define('attachCertificate', async (req) => {
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
 
   const record = await loadProofRecord(issueKey);
+  if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
+    throw new Error(
+      `No proof found on ${issueKey} yet. Upload a proof or configure a Lock Box before attaching a certificate.`
+    );
+  }
   if (!record.gate?.allowed) {
     throw new Error(`Cannot attach certificate while Publish Gate is blocked: ${record.gate?.summary || 'Gate blocked.'}`);
   }
 
-  const base64 = dataUri.replace(/^data:image\/\w+;base64,/, '');
+  const cleanedBase64 = dataUri
+    .trim()
+    .replace(/^data:image\/png;base64,/i, '')
+    .replace(/\s+/g, '');
+  if (
+    cleanedBase64.length === 0 ||
+    cleanedBase64.length % 4 === 1 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanedBase64)
+  ) {
+    throw new Error('Certificate dataUri must be a valid base64-encoded PNG.');
+  }
+  const certBuf = Buffer.from(cleanedBase64, 'base64');
+  if (certBuf.length === 0) {
+    throw new Error('Certificate PNG is empty.');
+  }
+  if (certBuf.length > MAX_CERTIFICATE_BYTES) {
+    throw new Error('Certificate PNG exceeds the 5 MB limit.');
+  }
+  if (!matchesMagicBytes(certBuf, 'image/png')) {
+    throw new Error('Certificate payload is not a valid PNG image.');
+  }
+
   const filename = `PROOFLOCK_CERTIFICATE_${issueKey}_${Date.now()}.png`;
-  const uploaded = await uploadJiraAttachment(issueKey, filename, 'image/png', Buffer.from(base64, 'base64'));
+  const uploaded = await uploadJiraAttachment(issueKey, filename, 'image/png', certBuf);
 
   record.approvedAt = new Date().toISOString();
   record.approvedBy = 'ProofLock Studio Reviewer';
@@ -893,7 +930,8 @@ resolver.define('attachCertificate', async (req) => {
     ...(record.auditLog || [])
   ].slice(0, 30);
   const saved = await saveProofRecord(issueKey, record);
-  return { ok: true, attachment: uploaded, record: saved };
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
+  return { ok: true, attachment: uploaded, record: hydrated };
 });
 
 async function findCreatableProjectKey() {
@@ -1033,7 +1071,7 @@ async function ensureConfluenceBrandGuide() {
     throw new Error('No accessible Confluence space found to seed the Brand Guide.');
   }
 
-  const title = 'NovaCard Brand & Regulatory Compliance Guidelines';
+  const title = SEEDED_BRAND_GUIDE_TITLE;
 
   const dupRes = await api.asUser().requestConfluence(
     route`/wiki/api/v2/pages?space-id=${String(space.id)}&title=${title}&status=current&limit=1`

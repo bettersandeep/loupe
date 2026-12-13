@@ -35,6 +35,7 @@ export async function setIngestToken(issueKey, token) {
 }
 
 export const BUILT_IN_RULES_SOURCE = 'Built-in NovaCard Brand & Compliance Rules';
+export const SEEDED_BRAND_GUIDE_TITLE = 'NovaCard Brand & Regulatory Compliance Guidelines';
 
 export const DEFAULT_BRAND_RULES = [
   {
@@ -284,15 +285,24 @@ export async function saveProofRecord(issueKey, record, { useApp = false, projec
 export async function fetchConfluenceBrandGuidelines() {
   try {
     const res = await api.asUser().requestConfluence(
-      route`/wiki/api/v2/pages?limit=50&body-format=storage`
+      route`/wiki/api/v2/pages?status=current&limit=50&body-format=storage`
     );
     if (!res.ok) {
       return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
     }
     const data = await res.json();
-    const pages = (data.results || []).filter((p) =>
+    let pages = (data.results || []).filter((p) =>
       /brand|guideline|compliance|marketing|legal|policy/i.test(p.title || '')
     );
+    if (pages.length === 0) {
+      const exactRes = await api.asUser().requestConfluence(
+        route`/wiki/api/v2/pages?title=${SEEDED_BRAND_GUIDE_TITLE}&status=current&body-format=storage`
+      );
+      if (exactRes.ok) {
+        const exactData = await exactRes.json();
+        pages = exactData.results || [];
+      }
+    }
     if (pages.length === 0) {
       return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
     }
@@ -411,6 +421,13 @@ export async function auditAndPinBrandViolations(issueKey) {
   for (const pin of record.pins || []) {
     if (pin.authorType === 'rovo' && pin.attachmentId === activeId) {
       existingRovoByKey.set(rovoPinKey(pin.ruleId, pin.text, pin.xPct, pin.yPct), pin);
+    } else if (
+      pin.authorType === 'rovo' &&
+      !pin.resolved &&
+      pin.attachmentId &&
+      pin.attachmentId !== activeId
+    ) {
+      keptPins.push({ ...pin, resolved: true });
     } else {
       keptPins.push(pin);
     }
