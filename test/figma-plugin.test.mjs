@@ -226,12 +226,20 @@ test('export-selection: wide frames use WIDTH constraint, tall frames use HEIGHT
   assert.equal(widePlugin.posted.at(-1).filename, 'hero_banner.png');
 
   const { frame: tallFrame, exportCalls: tallCalls } = buildFrame();
+  tallFrame.name = '.hidden';
   tallFrame.width = 400;
   tallFrame.height = 1920;
   tallFrame.absoluteBoundingBox = { x: 0, y: 0, width: 400, height: 1920 };
   const tallPlugin = await loadPlugin({ selection: [tallFrame] });
   await tallPlugin.send({ type: 'export-selection' });
   assert.deepEqual(JSON.parse(JSON.stringify(tallCalls)), [{ format: 'PNG', constraint: { type: 'HEIGHT', value: 960 } }]);
+  assert.equal(tallPlugin.posted.at(-1).filename, 'hidden.png', 'leading dot must be stripped');
+
+  const { frame: dotFrame } = buildFrame();
+  dotFrame.name = 'banner.';
+  const dotPlugin = await loadPlugin({ selection: [dotFrame] });
+  await dotPlugin.send({ type: 'export-selection' });
+  assert.equal(dotPlugin.posted.at(-1).filename, 'banner.png', 'trailing dot must be stripped');
 });
 
 test('export-selection: resolves figma.mixed fontSize using minimum positive styled text segment', async () => {
@@ -483,15 +491,73 @@ test('ui.html runtime: handles fetch timeout, network error, JSON null response,
   // Clear credentials + only change listener (no duplicate blur listener)
   assert.equal((uiNull.els.webhookUrl.listeners.change || []).length, 1);
   assert.equal((uiNull.els.webhookUrl.listeners.blur || []).length, 0);
+  // Reveal token first, then verify Clear re-masks it and resets toggle label.
+  uiNull.els.toggleTokenBtn.dispatch('click');
+  assert.equal(uiNull.els.ingestToken.type, 'text');
+  assert.equal(uiNull.els.toggleTokenBtn.textContent, 'Hide');
   uiNull.parentMessages.length = 0;
   uiNull.els.clearBtn.dispatch('click');
   assert.equal(uiNull.els.webhookUrl.value, '');
   assert.equal(uiNull.els.issueKey.value, '');
   assert.equal(uiNull.els.ingestToken.value, '');
+  assert.equal(uiNull.els.ingestToken.type, 'password');
+  assert.equal(uiNull.els.toggleTokenBtn.textContent, 'Show');
   assert.deepEqual(JSON.parse(JSON.stringify(uiNull.parentMessages.at(-1).msg.pluginMessage)), {
     type: 'save-config',
     config: { url: '', issueKey: '', token: '' }
   });
+});
+
+test('ui.html runtime: AbortError during res.json() reports timeout and clearBtn is disabled while busy', async () => {
+  let resolveJson;
+  const ui = loadUi({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_, reject) => {
+        resolveJson = () => {
+          const err = new Error('body read aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+      })
+    })
+  });
+  ui.els.webhookUrl.value = TRIGGER_URL;
+  ui.els.issueKey.value = 'MKT-7';
+  ui.els.ingestToken.value = 'tok';
+
+  ui.els.sendBtn.dispatch('click');
+  assert.equal(ui.els.sendBtn.disabled, true);
+  assert.equal(ui.els.clearBtn.disabled, true, 'clearBtn must be disabled while busy');
+  // Clicking clearBtn while busy must not wipe credentials.
+  ui.els.clearBtn.dispatch('click');
+  assert.equal(ui.els.webhookUrl.value, TRIGGER_URL);
+
+  const inFlight = ui.receivePluginMessage({ type: 'export-ready', filename: 'a.png', bytes: PNG_BYTES, copyBlocks: [] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(ui.els.clearBtn.disabled, true, 'clearBtn must stay disabled during upload');
+  resolveJson();
+  await inFlight;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  assert.equal(ui.els.gateBadge.textContent, 'ERROR');
+  assert.match(ui.els.statusDetail.textContent, /timed out/i, 'AbortError during res.json() must report timeout');
+  assert.doesNotMatch(ui.els.statusDetail.textContent, /Invalid JSON/i);
+  assert.equal(ui.els.sendBtn.disabled, false);
+  assert.equal(ui.els.clearBtn.disabled, false, 'clearBtn must re-enable after upload settles');
+});
+
+test('ui.html markup defines every element ID queried by its inline script', () => {
+  const match = uiHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match, 'ui.html must contain an inline <script> block');
+  const scriptSrc = match[1];
+  const markupOnly = uiHtml.replace(/<script>[\s\S]*?<\/script>/, '');
+  const queriedIds = Array.from(scriptSrc.matchAll(/getElementById\(\s*['"]([^'"]+)['"]\s*\)/g), (m) => m[1]);
+  assert.ok(queriedIds.length > 0, 'script must query DOM elements');
+  for (const id of new Set(queriedIds)) {
+    assert.ok(markupOnly.includes(`id="${id}"`), `ui.html markup is missing id="${id}"`);
+  }
 });
 
 test('figma-plugin/manifest.json enforces strict https://*.atlassian-dev.net domains with reasoning and no em/en dashes', () => {

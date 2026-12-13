@@ -110,15 +110,21 @@ function mockPhotoshop(doc) {
   const modal = [];
   const listeners = [];
   const removedListeners = [];
-  return {
+  const ps = {
     modal,
+    inModal: false,
     listeners,
     removedListeners,
     app: { documents: doc ? [doc] : [], activeDocument: doc || null },
     core: {
       async executeAsModal(fn, opts) {
         modal.push(opts);
-        return fn({});
+        ps.inModal = true;
+        try {
+          return await fn({});
+        } finally {
+          ps.inModal = false;
+        }
       }
     },
     action: {
@@ -126,6 +132,7 @@ function mockPhotoshop(doc) {
       removeNotificationListener: (events, fn) => removedListeners.push({ events, fn })
     }
   };
+  return ps;
 }
 
 function mockUxp() {
@@ -281,6 +288,91 @@ test('extractPhotoshopTextLayers: safe fallbacks for missing size, missing bound
   assert.deepEqual(JSON.parse(JSON.stringify(api.extractPhotoshopTextLayers(null))), []);
 });
 
+test('extractPhotoshopTextLayers: degrades gracefully when characterStyle, size, contents, or boundsNoEffects getters throw', () => {
+  const { api } = loadPlugin();
+  const doc = {
+    width: 1000,
+    height: 500,
+    layers: [
+      {
+        kind: 'text',
+        visible: true,
+        textItem: {
+          contents: 'Throwing style and bounds',
+          get characterStyle() { throw new Error('mixed style unavailable'); },
+          get size() { throw new Error('legacy size unavailable'); }
+        },
+        get boundsNoEffects() { throw new Error('boundsNoEffects unavailable'); },
+        get bounds() { throw new Error('bounds unavailable'); }
+      },
+      {
+        kind: 'text',
+        visible: true,
+        textItem: {
+          contents: 'Fallback to bounds and legacy size',
+          get characterStyle() { throw new Error('mixed style unavailable'); },
+          size: 14
+        },
+        get boundsNoEffects() { throw new Error('boundsNoEffects unavailable'); },
+        bounds: { left: 0, top: 0, right: 200, bottom: 100 }
+      },
+      {
+        kind: 'text',
+        visible: true,
+        textItem: {
+          get contents() { throw new Error('contents unavailable'); }
+        }
+      }
+    ]
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(api.extractPhotoshopTextLayers(doc))), [
+    { text: 'Throwing style and bounds', fontSize: null, xPct: 50, yPct: 50 },
+    { text: 'Fallback to bounds and legacy size', fontSize: 14, xPct: 10, yPct: 10 }
+  ]);
+});
+
+test('sanitizeFilename: strips leading and trailing dots, underscores, and hyphens', () => {
+  const { api } = loadPlugin();
+  assert.equal(api.sanitizeFilename('.hidden'), 'hidden.png');
+  assert.equal(api.sanitizeFilename('banner.'), 'banner.png');
+  assert.equal(api.sanitizeFilename('..'), 'photoshop_document.png');
+  assert.equal(api.sanitizeFilename('---my_banner.psd'), 'my_banner.png');
+});
+
+test('exportActiveDocument: runs extractPhotoshopTextLayers inside executeAsModal and warns when file.delete() fails', async () => {
+  const { doc } = buildDocument();
+  const ps = mockPhotoshop(doc);
+  let layersReadInModal = false;
+  const origLayers = doc.layers;
+  Object.defineProperty(doc, 'layers', {
+    get() {
+      layersReadInModal = ps.inModal;
+      assert.equal(ps.inModal, true, 'extractPhotoshopTextLayers must read doc.layers inside executeAsModal');
+      return origLayers;
+    }
+  });
+  const uxp = mockUxp();
+  const origGetTemp = uxp.storage.localFileSystem.getTemporaryFolder;
+  uxp.storage.localFileSystem.getTemporaryFolder = async () => {
+    const folder = await origGetTemp();
+    const origCreate = folder.createFile;
+    folder.createFile = async (name, opts) => {
+      const file = await origCreate(name, opts);
+      file.delete = async () => { throw new Error('file locked'); };
+      return file;
+    };
+    return folder;
+  };
+  const { api, warnings } = loadPlugin();
+
+  const out = await api.exportActiveDocument(ps, uxp);
+  assert.equal(layersReadInModal, true);
+  assert.equal(ps.inModal, false);
+  assert.equal(out.copyBlocks.length, 5);
+  assert.equal(warnings.length, 1, 'file.delete() failure must be logged via console.warn');
+  assert.match(String(warnings[0][0]), /delete temporary PNG/i);
+});
+
 test('exportActiveDocument: saves PNG inside executeAsModal, returns bytes + text layers, and deletes temp file', async () => {
   const { doc, calls } = buildDocument();
   const ps = mockPhotoshop(doc);
@@ -424,7 +516,7 @@ function fakeDocument() {
   const els = {};
   const el = (id) => {
     if (!els[id]) {
-      const handlers = {};
+      const listeners = {};
       els[id] = {
         id,
         type: id === 'ingestToken' ? 'password' : 'text',
@@ -432,8 +524,16 @@ function fakeDocument() {
         textContent: '',
         className: '',
         disabled: false,
-        handlers,
-        addEventListener: (ev, fn) => { handlers[ev] = fn; }
+        listeners,
+        addEventListener(ev, fn) {
+          if (!listeners[ev]) listeners[ev] = [];
+          listeners[ev].push(fn);
+        },
+        dispatch(ev) {
+          let last;
+          for (const fn of listeners[ev] || []) last = fn();
+          return last;
+        }
       };
     }
     return els[id];
@@ -551,7 +651,7 @@ test('panel: handles localStorage.setItem throw, JSON null response, timeout, Sh
   els.ingestToken.value = 'tok';
 
   // localStorage.setItem throw must not break change handler or send().
-  els.webhookUrl.handlers.change();
+  els.webhookUrl.dispatch('change');
   assert.ok(warnings.length >= 1, 'localStorage.setItem failure must warn');
 
   // JSON null response must render clean error without TypeError.
@@ -569,21 +669,95 @@ test('panel: handles localStorage.setItem throw, JSON null response, timeout, Sh
   assert.equal(els.gateBadge.textContent, 'ERROR');
   assert.match(els.statusDetail.textContent, /timed out/i);
 
-  // Show/Hide toggle
+  // AbortError during res.json() body read + clearBtn disabled while busy
+  let resolveBodyAbort;
+  fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: () => new Promise((_, reject) => {
+      resolveBodyAbort = () => {
+        const err = new Error('body aborted');
+        err.name = 'AbortError';
+        reject(err);
+      };
+    })
+  });
+  const sendPromise = panel.send();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(els.sendBtn.disabled, true);
+  assert.equal(els.clearBtn.disabled, true, 'clearBtn must be disabled while busy');
+  els.clearBtn.dispatch('click');
+  assert.equal(els.webhookUrl.value, TRIGGER_URL, 'Clear credentials must be ignored while busy');
+  resolveBodyAbort();
+  await sendPromise;
+  assert.equal(els.gateBadge.textContent, 'ERROR');
+  assert.match(els.statusDetail.textContent, /timed out/i);
+  assert.equal(els.clearBtn.disabled, false);
+
+  // Show/Hide toggle + Clear credentials re-masks token
   assert.equal(els.ingestToken.type, 'password');
-  els.toggleTokenBtn.handlers.click();
+  els.toggleTokenBtn.dispatch('click');
   assert.equal(els.ingestToken.type, 'text');
   assert.equal(els.toggleTokenBtn.textContent, 'Hide');
-  els.toggleTokenBtn.handlers.click();
-  assert.equal(els.ingestToken.type, 'password');
-  assert.equal(els.toggleTokenBtn.textContent, 'Show');
 
-  // Clear credentials
-  els.clearBtn.handlers.click();
+  els.clearBtn.dispatch('click');
   assert.equal(els.webhookUrl.value, '');
   assert.equal(els.issueKey.value, '');
   assert.equal(els.ingestToken.value, '');
+  assert.equal(els.ingestToken.type, 'password', 'Clear credentials must re-mask token');
+  assert.equal(els.toggleTokenBtn.textContent, 'Show', 'Clear credentials must reset toggle label');
   assert.equal(els.gateBadge.textContent, 'READY');
+});
+
+test('boot: wires panel.dispose() to window unload and UXP entrypoints.setup destroy hook', () => {
+  const { doc } = buildDocument();
+  const ps = mockPhotoshop(doc);
+  let setupArg = null;
+  const uxp = {
+    ...mockUxp(),
+    entrypoints: {
+      setup(cfg) {
+        setupArg = cfg;
+      }
+    }
+  };
+  const document = fakeDocument();
+  const windowListeners = {};
+  const win = {
+    addEventListener(ev, fn) {
+      if (!windowListeners[ev]) windowListeners[ev] = [];
+      windowListeners[ev].push(fn);
+    }
+  };
+  const module = { exports: {} };
+  const sandbox = {
+    module,
+    document,
+    window: win,
+    localStorage: fakeStorage(),
+    fetch: async () => { throw new Error('unexpected fetch'); },
+    console: { warn() {} },
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    require(name) {
+      if (name === 'photoshop') return ps;
+      if (name === 'uxp') return uxp;
+      throw new Error(`unexpected require(${name})`);
+    }
+  };
+  vm.runInNewContext(mainJs, sandbox, { filename: 'adobe-uxp-plugin/main.js' });
+
+  assert.equal(ps.listeners.length, 1);
+  assert.equal((windowListeners.unload || []).length, 1, 'unload listener must be registered');
+  assert.equal(typeof setupArg?.panels?.prooflockPanel?.destroy, 'function', 'UXP destroy hook must be registered');
+
+  // Firing both destroy() and unload must dispose cleanly once (idempotent).
+  setupArg.panels.prooflockPanel.destroy();
+  windowListeners.unload[0]();
+  assert.equal(ps.removedListeners.length, 1);
+  assert.equal(ps.removedListeners[0].fn, ps.listeners[0].fn);
 });
 
 test('panel: CLEARED gate, config saved on change, and clean errors for no document and HTTP failures', async () => {
@@ -600,10 +774,10 @@ test('panel: CLEARED gate, config saved on change, and clean errors for no docum
   els.webhookUrl.value = ` ${TRIGGER_URL} `;
   els.issueKey.value = 'mkt-7';
   els.ingestToken.value = 'tok';
-  els.webhookUrl.handlers.change();
+  els.webhookUrl.dispatch('change');
   assert.deepEqual(JSON.parse(localStorage.getItem(api.STORAGE_KEY)), { url: TRIGGER_URL, issueKey: 'MKT-7', token: 'tok' });
 
-  await els.sendBtn.handlers.click();
+  await els.sendBtn.dispatch('click');
   assert.equal(els.gateBadge.textContent, 'CLEARED');
   assert.equal(els.statusBox.className, 'status-box visible cleared');
   assert.match(els.statusMeta.textContent, /0 drift violation\(s\)/);
