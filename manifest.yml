@@ -78,6 +78,24 @@ modules:
         - audit-brand-guidelines
         - approve-proof-cert
 
+  rovo:mcp:
+    - key: prooflock-mcp
+      name: ProofLock MCP
+      tools:
+        - check-freeze-zones
+        - audit-brand-guidelines
+        - approve-proof-cert
+
+  rovo:skill:
+    - key: prooflock-audit-skill
+      source:
+        dir: skills/proof-compliance-audit
+      dependencies:
+        tools:
+          - check-freeze-zones
+          - audit-brand-guidelines
+          - approve-proof-cert
+
   action:
     - key: check-freeze-zones
       name: Check Legal Freeze-Magnets
