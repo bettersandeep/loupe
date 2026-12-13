@@ -6,6 +6,7 @@
   "ui": "ui.html",
   "editorType": ["figma"],
   "networkAccess": {
-    "allowedDomains": ["https://*.atlassian-dev.net"]
+    "allowedDomains": ["https://*.atlassian-dev.net"],
+    "reasoning": "Sends exported PNG frames and visible text layers to the user's PROOFLOCK Jira Cloud Forge web trigger."
   }
 }

@@ -2,19 +2,17 @@
 // Pure helpers at the top are exported for Node tests; the panel controller boots only inside UXP.
 
 const STORAGE_KEY = 'prooflock_ingest_config_v1';
-const MAX_EXPORT_WIDTH = 960;
+const MAX_EXPORT_DIM = 960;
 const MAX_INGEST_BYTES = 3 * 1024 * 1024;
+const FETCH_TIMEOUT_MS = 30000;
 const ISSUE_KEY_RX = /^[A-Z][A-Z0-9_]*-\d+$/;
+const NOTIFICATION_EVENTS = ['open', 'close', 'select', 'make'];
 
 function toNumber(value) {
   // Photoshop returns plain numbers, but some builds wrap units as { _value } or { value }.
   if (value && typeof value === 'object') value = value._value !== undefined ? value._value : value.value;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
-}
-
-function toPct(value, total) {
-  return Math.max(0, Math.min(100, Number(((value / total) * 100).toFixed(1))));
 }
 
 function sanitizeFilename(name) {
@@ -46,7 +44,14 @@ function extractPhotoshopTextLayers(doc) {
       // A hidden group hides all of its children, so skip the whole subtree.
       if (!layer || layer.visible === false) continue;
 
-      const textItem = layer.textItem;
+      let textItem = null;
+      if (layer.kind === 'text' || layer.kind === undefined) {
+        try {
+          textItem = layer.textItem;
+        } catch (err) {
+          textItem = null;
+        }
+      }
       const isText = layer.kind === 'text' || Boolean(textItem && textItem.contents);
       if (isText) {
         // Photoshop uses \r for line breaks inside text layers.
@@ -61,8 +66,8 @@ function extractPhotoshopTextLayers(doc) {
             const right = toNumber(b.right);
             const bottom = toNumber(b.bottom);
             if ([left, top, right, bottom].every((v) => v !== null)) {
-              xPct = toPct((left + right) / 2, docW);
-              yPct = toPct((top + bottom) / 2, docH);
+              xPct = Math.max(0, Math.min(100, Number(((((left + right) / 2) / docW) * 100).toFixed(1))));
+              yPct = Math.max(0, Math.min(100, Number(((((top + bottom) / 2) / docH) * 100).toFixed(1))));
             }
           }
           blocks.push({ text, fontSize: readFontSize(textItem), xPct, yPct });
@@ -98,31 +103,49 @@ async function exportActiveDocument(ps, uxp) {
   const folder = await uxp.storage.localFileSystem.getTemporaryFolder();
   const file = await folder.createFile(filename, { overwrite: true });
 
-  // Document changes and saveAs must run inside a modal scope. Large documents are downscaled
-  // on a throwaway duplicate (same 960px cap as the Figma plugin) to stay under the 3 MB limit.
-  await ps.core.executeAsModal(
-    async () => {
-      if (width > MAX_EXPORT_WIDTH && typeof doc.duplicate === 'function') {
-        const copy = await doc.duplicate();
-        try {
-          await copy.resizeImage(MAX_EXPORT_WIDTH, Math.round((height * MAX_EXPORT_WIDTH) / width));
-          await copy.saveAs.png(file, { compression: 6 }, true);
-        } finally {
-          await copy.closeWithoutSaving();
+  try {
+    let copyBlocks = [];
+    // Document changes, layer inspection, and saveAs run inside a modal scope. Large documents
+    // are downscaled on a throwaway duplicate (960px max side) to stay under the 3 MB limit.
+    await ps.core.executeAsModal(
+      async () => {
+        copyBlocks = extractPhotoshopTextLayers(doc);
+        const maxDim = Math.max(width, height);
+        if (maxDim > MAX_EXPORT_DIM && typeof doc.duplicate === 'function') {
+          const scale = MAX_EXPORT_DIM / maxDim;
+          const targetW = Math.max(1, Math.round(width * scale));
+          const targetH = Math.max(1, Math.round(height * scale));
+          const copy = await doc.duplicate();
+          try {
+            await copy.resizeImage(targetW, targetH);
+            await copy.saveAs.png(file, { compression: 6 }, true);
+          } finally {
+            try {
+              await copy.closeWithoutSaving();
+            } catch (closeErr) {
+              console.warn('PROOFLOCK: failed to close temporary document copy:', closeErr);
+            }
+          }
+        } else {
+          await doc.saveAs.png(file, { compression: 6 }, true);
         }
-      } else {
-        await doc.saveAs.png(file, { compression: 6 }, true);
-      }
-    },
-    { commandName: 'PROOFLOCK: Export PNG' }
-  );
+      },
+      { commandName: 'PROOFLOCK: Export PNG' }
+    );
 
-  const buffer = await file.read({ format: uxp.storage.formats.binary });
-  const bytes = new Uint8Array(buffer);
-  if (bytes.length === 0) throw new Error('Photoshop exported an empty PNG.');
-  if (bytes.length > MAX_INGEST_BYTES) throw new Error('Exported PNG exceeds the 3 MB PROOFLOCK limit.');
+    const buffer = await file.read({ format: uxp.storage.formats.binary });
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length === 0) throw new Error('Photoshop exported an empty PNG.');
+    if (bytes.length > MAX_INGEST_BYTES) throw new Error('Exported PNG exceeds the 3 MB PROOFLOCK limit.');
 
-  return { bytes, filename, copyBlocks: extractPhotoshopTextLayers(doc), width, height };
+    return { bytes, filename, copyBlocks, width, height };
+  } finally {
+    if (file && typeof file.delete === 'function') {
+      await Promise.resolve()
+        .then(() => file.delete())
+        .catch(() => {});
+    }
+  }
 }
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -146,30 +169,43 @@ function validateTriggerUrl(url) {
     return null;
   }
   // Mirrors manifest.json requiredPermissions.network.domains.
-  if (parsed.protocol !== 'https:' || !parsed.hostname.endsWith('.atlassian-dev.net')) return null;
+  if (
+    parsed.protocol !== 'https:' ||
+    !parsed.hostname.endsWith('.atlassian-dev.net') ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port
+  ) {
+    return null;
+  }
   return parsed.href;
 }
 
-// Returns the fetch request for PROOFLOCK's prooflock-ingest-hook. `body` is the exact JSON string.
-function buildIngestRequest({ url, issueKey, token, filename, bytes, copyBlocks }) {
+function validateIngestConfig({ url, issueKey, token }) {
   const href = validateTriggerUrl(url);
   if (!href) throw new Error('Paste the PROOFLOCK Web Trigger URL (https://...atlassian-dev.net/...).');
   const key = String(issueKey || '').trim().toUpperCase();
   if (!ISSUE_KEY_RX.test(key)) throw new Error('Enter a valid Jira issue key, for example MKT-12.');
   const secret = String(token || '').trim();
   if (!secret) throw new Error('Paste the per-issue Ingest Token from PROOFLOCK in Jira.');
+  return { url: href, issueKey: key, token: secret };
+}
+
+// Returns the fetch request for PROOFLOCK's prooflock-ingest-hook. `body` is the exact JSON string.
+function buildIngestRequest({ url, issueKey, token, filename, bytes, copyBlocks }) {
+  const config = validateIngestConfig({ url, issueKey, token });
   if (!bytes || bytes.length === 0) throw new Error('Nothing to send: the exported PNG is empty.');
 
   const body = JSON.stringify({
-    issueKey: key,
-    token: secret,
+    issueKey: config.issueKey,
+    token: config.token,
     filename,
     mimeType: 'image/png',
     base64Data: uint8ToBase64(bytes),
     source: 'adobe-photoshop',
     copyBlocks: Array.isArray(copyBlocks) ? copyBlocks : []
   });
-  return { url: href, method: 'POST', headers: { 'Content-Type': 'application/json' }, body };
+  return { url: config.url, method: 'POST', headers: { 'Content-Type': 'application/json' }, body };
 }
 
 // Turns the PROOFLOCK ingest response into banner content.
@@ -187,14 +223,20 @@ function describeIngestResult(data) {
 }
 
 function startPanel({ document, localStorage, fetch, ps, uxp }) {
-  const $ = (id) => document.getElementById(id);
-  const urlInput = $('webhookUrl');
-  const issueInput = $('issueKey');
-  const tokenInput = $('ingestToken');
-  const sendBtn = $('sendBtn');
-  const docName = $('docName');
-  const docMeta = $('docMeta');
-  const statusBox = $('statusBox');
+  const urlInput = document.getElementById('webhookUrl');
+  const issueInput = document.getElementById('issueKey');
+  const tokenInput = document.getElementById('ingestToken');
+  const toggleTokenBtn = document.getElementById('toggleTokenBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const sendBtn = document.getElementById('sendBtn');
+  const refreshBtn = document.getElementById('refreshBtn');
+  const docName = document.getElementById('docName');
+  const docMeta = document.getElementById('docMeta');
+  const statusBox = document.getElementById('statusBox');
+  const statusTitle = document.getElementById('statusTitle');
+  const gateBadge = document.getElementById('gateBadge');
+  const statusDetail = document.getElementById('statusDetail');
+  const statusMeta = document.getElementById('statusMeta');
 
   let busy = false;
 
@@ -208,22 +250,46 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
   }
 
   function saveConfig() {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({
-        url: urlInput.value.trim(),
-        issueKey: issueInput.value.trim().toUpperCase(),
-        token: tokenInput.value.trim()
-      })
-    );
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          url: urlInput.value.trim(),
+          issueKey: issueInput.value.trim().toUpperCase(),
+          token: tokenInput.value.trim()
+        })
+      );
+    } catch (err) {
+      console.warn('PROOFLOCK: failed to save config to localStorage:', err);
+    }
   }
 
   function setStatus(kind, title, badge, detail, meta) {
     statusBox.className = `status-box visible ${kind}`;
-    $('statusTitle').textContent = title;
-    $('gateBadge').textContent = badge;
-    $('statusDetail').textContent = detail || '';
-    $('statusMeta').textContent = meta || '';
+    statusTitle.textContent = title;
+    gateBadge.textContent = badge;
+    statusDetail.textContent = detail || '';
+    statusMeta.textContent = meta || '';
+  }
+
+  function clearCredentials() {
+    urlInput.value = '';
+    issueInput.value = '';
+    tokenInput.value = '';
+    try {
+      if (typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(STORAGE_KEY);
+      } else {
+        localStorage.setItem(STORAGE_KEY, '{}');
+      }
+    } catch (err) {
+      console.warn('PROOFLOCK: failed to clear config from localStorage:', err);
+    }
+    statusBox.className = 'status-box';
+    statusTitle.textContent = 'Status';
+    gateBadge.textContent = 'READY';
+    statusDetail.textContent = '';
+    statusMeta.textContent = '';
   }
 
   function refreshDocument() {
@@ -241,21 +307,43 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
     if (busy) return;
     busy = true;
     sendBtn.disabled = true;
-    sendBtn.textContent = 'Exporting PNG and text layers...';
     try {
-      issueInput.value = issueInput.value.trim().toUpperCase();
-      saveConfig();
-      const exported = await exportActiveDocument(ps, uxp);
-      const req = buildIngestRequest({
+      const config = validateIngestConfig({
         url: urlInput.value,
         issueKey: issueInput.value,
-        token: tokenInput.value,
-        ...exported
+        token: tokenInput.value
       });
+      issueInput.value = config.issueKey;
+      saveConfig();
+
+      sendBtn.textContent = 'Exporting PNG and text layers...';
+      const exported = await exportActiveDocument(ps, uxp);
+      const req = buildIngestRequest({ ...config, ...exported });
+
       sendBtn.textContent = 'Uploading proof to Jira...';
-      const res = await fetch(req.url, { method: req.method, headers: req.headers, body: req.body });
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
+      let res;
+      try {
+        res = await fetch(req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: req.body,
+          signal: controller ? controller.signal : undefined
+        });
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error('Request timed out after 30s. Check your network and try again.');
+        }
+        throw err;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+
       const data = await res.json().catch(() => ({ ok: false, error: `Invalid JSON response (HTTP ${res.status})` }));
-      if (!res.ok || !data.ok) throw new Error(data.error || `Upload failed with HTTP ${res.status}`);
+      if (!res.ok || !data || !data.ok) {
+        throw new Error((data && data.error) || `Upload failed with HTTP ${res.status}`);
+      }
       const r = describeIngestResult(data);
       setStatus(r.kind, 'Sent to PROOFLOCK', r.badge, r.detail, r.meta);
     } catch (err) {
@@ -269,20 +357,37 @@ function startPanel({ document, localStorage, fetch, ps, uxp }) {
   }
 
   [urlInput, issueInput, tokenInput].forEach((el) => el.addEventListener('change', saveConfig));
+  if (toggleTokenBtn) {
+    toggleTokenBtn.addEventListener('click', () => {
+      const isPassword = tokenInput.type === 'password';
+      tokenInput.type = isPassword ? 'text' : 'password';
+      toggleTokenBtn.textContent = isPassword ? 'Hide' : 'Show';
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener('click', clearCredentials);
+  }
   sendBtn.addEventListener('click', send);
-  $('refreshBtn').addEventListener('click', refreshDocument);
+  refreshBtn.addEventListener('click', refreshDocument);
   if (ps.action && typeof ps.action.addNotificationListener === 'function') {
-    ps.action.addNotificationListener(['open', 'close', 'select', 'make'], refreshDocument);
+    ps.action.addNotificationListener(NOTIFICATION_EVENTS, refreshDocument);
   }
   refreshDocument();
 
-  return { send, refreshDocument };
+  function dispose() {
+    if (ps.action && typeof ps.action.removeNotificationListener === 'function') {
+      ps.action.removeNotificationListener(NOTIFICATION_EVENTS, refreshDocument);
+    }
+  }
+
+  return { send, refreshDocument, clearCredentials, dispose };
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     STORAGE_KEY,
     sanitizeFilename,
+    validateTriggerUrl,
     extractPhotoshopTextLayers,
     exportActiveDocument,
     uint8ToBase64,

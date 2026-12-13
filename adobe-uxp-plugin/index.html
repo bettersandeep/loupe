@@ -29,6 +29,9 @@
     }
 
     .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
       color: var(--text-strong);
       font-size: 13px;
       font-weight: 700;
@@ -98,6 +101,22 @@
 
     input:focus {
       border-color: var(--blue);
+    }
+
+    .token-wrap {
+      display: flex;
+      flex-direction: row;
+      gap: 6px;
+    }
+
+    .token-wrap input {
+      flex: 1;
+    }
+
+    .card-actions {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 10px;
     }
 
     .ghost-btn {
@@ -201,7 +220,7 @@
   </style>
 </head>
 <body>
-  <div class="brand-title" style="display:flex;align-items:center;gap:7px;">
+  <div class="brand-title">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <path d="M3 13V4.5A1.5 1.5 0 0 1 4.5 3H15v3.5H6.5V13H3Z" fill="currentColor" />
       <path d="M21 11v8.5a1.5 1.5 0 0 1-1.5 1.5H9v-3.5h8.5V11H21Z" fill="currentColor" />
@@ -232,7 +251,13 @@
     </div>
     <div class="field">
       <label for="ingestToken">Ingest Token</label>
-      <input id="ingestToken" type="password" placeholder="Paste the per-issue token from Jira" />
+      <div class="token-wrap">
+        <input id="ingestToken" type="password" placeholder="Paste the per-issue token from Jira" />
+        <button id="toggleTokenBtn" type="button" class="ghost-btn">Show</button>
+      </div>
+    </div>
+    <div class="card-actions">
+      <button id="clearBtn" type="button" class="ghost-btn">Clear credentials</button>
     </div>
   </div>
 
@@ -247,7 +272,7 @@
     <div id="statusMeta" class="status-meta"></div>
   </div>
 
-  <div class="footer-note">Exports a PNG (max 960px wide) and all visible text layers.</div>
+  <div class="footer-note">Exports a PNG (max 960px) and all visible text layers.</div>
 
   <script src="main.js"></script>
 </body>
