@@ -1,10 +1,11 @@
 import {
   assertIssuePermission,
+  getSodPolicy,
   loadProofRecord,
   saveProofRecord,
   auditAndPinBrandViolations
 } from './storage';
-import { ISSUE_KEY_RX } from './proofHelpers';
+import { ISSUE_KEY_RX, appendHashedAuditEntry } from './proofHelpers';
 
 const MISSING_KEY = { ok: false, error: 'Missing or invalid issueKey. Provide a Jira issue key such as MKT-1.' };
 
@@ -26,7 +27,7 @@ function safeAction(name, fn) {
     const issueKey = extractIssueKey(payload);
     if (!issueKey) return MISSING_KEY;
     try {
-      return await fn(issueKey);
+      return await fn(issueKey, payload);
     } catch (err) {
       console.error(`Rovo action ${name} failed for ${issueKey}:`, err);
       return { ok: false, issueKey, error: `Could not complete ${name} for ${issueKey}: ${err?.message || err}` };
@@ -87,7 +88,7 @@ export const auditBrandGuidelines = safeAction('auditBrandGuidelines', async (is
   };
 });
 
-export const approveProofCertificate = safeAction('approveProofCertificate', async (issueKey) => {
+export const approveProofCertificate = safeAction('approveProofCertificate', async (issueKey, payload) => {
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
   const record = await loadProofRecord(issueKey);
   if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
@@ -107,17 +108,31 @@ export const approveProofCertificate = safeAction('approveProofCertificate', asy
     };
   }
 
+  const approverAccountId = payload?.context?.accountId || payload?.accountId || null;
+  const projectKey = issueKey.split('-')[0];
+  const { strict: strictSod } = await getSodPolicy(projectKey);
+  if (
+    strictSod &&
+    approverAccountId &&
+    record.uploadedByAccountId &&
+    approverAccountId === record.uploadedByAccountId
+  ) {
+    return {
+      ok: false,
+      issueKey,
+      publishAllowed: false,
+      error: 'Separation of duties: the account that uploaded this proof cannot self-approve it.'
+    };
+  }
+
   record.approvedAt = new Date().toISOString();
   record.approvedBy = 'ProofLock Rovo Auditor';
-  record.auditLog = [
-    {
-      at: record.approvedAt,
-      actor: 'ProofLock Rovo Auditor',
-      action: 'APPROVED_CERTIFICATE',
-      detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins. Publish gate unlocked.`
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    at: record.approvedAt,
+    actor: 'ProofLock Rovo Auditor',
+    action: 'APPROVED_CERTIFICATE',
+    detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins. Publish gate unlocked.`
+  });
 
   await saveProofRecord(issueKey, record, { useApp: false });
 

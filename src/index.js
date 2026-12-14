@@ -5,7 +5,11 @@ import { kvs } from '@forge/kvs';
 import {
   assertIssuePermission,
   assertProjectPermission,
+  computeGate,
   getIngestToken,
+  getSodPolicy,
+  proofKey,
+  saveSodPolicy,
   setIngestToken,
   loadCopyLayer,
   saveCopyLayer,
@@ -20,6 +24,7 @@ import {
 } from './storage';
 import {
   ISSUE_KEY_RX,
+  appendHashedAuditEntry,
   isPdfAttachment,
   isProofAttachment,
   matchesMagicBytes,
@@ -36,7 +41,8 @@ import {
   mapLinkedIssuesResponse,
   isGatedTransition,
   buildAdfDescription,
-  gateViolationSignature
+  gateViolationSignature,
+  verifyAuditChain
 } from './proofHelpers';
 import { getWebhookSettings, saveWebhookSettings, dispatchAlert } from './notify';
 
@@ -202,17 +208,51 @@ resolver.define('getProofState', async (req) => {
     }
   }
 
-  const [linkedIssues, hydratedRecord] = await Promise.all([
+  const [linkedIssues, hydratedRecord, sodPolicy] = await Promise.all([
     fetchLinkedIssues(record),
-    hydrateCopyLayersForView(issueKey, record)
+    hydrateCopyLayersForView(issueKey, record),
+    getSodPolicy(issueInfo.projectKey)
   ]);
+
+  const auditChain = verifyAuditChain(record.auditLog);
+  const selfApprovalWarning = Boolean(
+    record.uploadedByAccountId &&
+    req.context?.accountId &&
+    record.uploadedByAccountId === req.context.accountId
+  );
 
   return {
     ...issueInfo,
     latestAttachmentId,
     currentUserName,
     record: hydratedRecord,
-    linkedIssues
+    linkedIssues,
+    auditChain,
+    strictSod: sodPolicy.strict,
+    selfApprovalWarning
+  };
+});
+
+resolver.define('verifyAuditLedger', async (req) => {
+  const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'BROWSE_PROJECTS');
+  const record = await loadProofRecord(issueKey);
+  return { ok: true, ...verifyAuditChain(record.auditLog) };
+});
+
+resolver.define('getSodPolicy', async (req) => {
+  const projectKey = resolveWebhookProjectKey(req);
+  await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
+  return { projectKey, ...(await getSodPolicy(projectKey)) };
+});
+
+resolver.define('saveSodPolicy', async (req) => {
+  const projectKey = resolveWebhookProjectKey(req);
+  await assertProjectPermission(projectKey, ['EDIT_ISSUES', 'ADMINISTER_PROJECTS']);
+  return {
+    ok: true,
+    projectKey,
+    ...(await saveSodPolicy(projectKey, { strict: Boolean(req.payload?.strict) }))
   };
 });
 
@@ -363,15 +403,11 @@ resolver.define('saveProofMutations', async (req) => {
     const actor = !rawActor || rawActor === 'Reviewer' || rawActor === 'ProofLock Studio'
       ? currentUserName
       : rawActor;
-    record.auditLog = [
-      {
-        at: new Date().toISOString(),
-        actor,
-        action: req.payload.auditEntry.action || 'UPDATE',
-        detail: req.payload.auditEntry.detail || ''
-      },
-      ...(record.auditLog || [])
-    ].slice(0, 30);
+    record.auditLog = appendHashedAuditEntry(record.auditLog, {
+      actor,
+      action: req.payload.auditEntry.action || 'UPDATE',
+      detail: req.payload.auditEntry.detail || ''
+    });
   }
   if (req.payload.clearApproval) {
     record.approvedAt = null;
@@ -502,15 +538,12 @@ resolver.define('addPinReply', async (req) => {
   const replyAuthor = !trimmedAuthor || trimmedAuthor === 'Reviewer' ? currentUserName : trimmedAuthor;
   const { pins, reply } = appendPinReply(record.pins, { pinId, text, author: replyAuthor });
   record.pins = pins;
-  record.auditLog = [
-    {
-      at: reply.createdAt,
-      actor: reply.author,
-      action: 'PIN_REPLY',
-      detail: `Replied on pin ${pinId}: "${reply.text.slice(0, 80)}"`
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    at: reply.createdAt,
+    actor: reply.author,
+    action: 'PIN_REPLY',
+    detail: `Replied on pin ${pinId}: "${reply.text.slice(0, 80)}"`
+  });
 
   const saved = await saveProofRecord(issueKey, record);
   const hydrated = await hydrateCopyLayersForView(issueKey, saved);
@@ -636,15 +669,11 @@ resolver.define('createLinkedJiraTask', async (req) => {
     );
   }
 
-  record.auditLog = [
-    {
-      at: new Date().toISOString(),
-      actor: 'ProofLock Studio',
-      action: 'LINKED_TASK_CREATED',
-      detail: `Created linked Jira task ${created.key}: "${taskSummary}"`
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: 'ProofLock Studio',
+    action: 'LINKED_TASK_CREATED',
+    detail: `Created linked Jira task ${created.key}: "${taskSummary}"`
+  });
 
   const saved = await saveProofRecord(issueKey, record, { projectKey });
   const hydrated = await hydrateCopyLayersForView(issueKey, saved);
@@ -866,6 +895,7 @@ resolver.define('seedGoldenDemo', async (req) => {
 
   record.baselineAttachmentId = v1Id;
   record.activeAttachmentId = v2Id;
+  record.uploadedByAccountId = req.context?.accountId || null;
   record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, [v1Id, v2Id]);
   record.pendingVerification = true;
   record.approvedAt = null;
@@ -930,23 +960,22 @@ resolver.define('seedGoldenDemo', async (req) => {
   }
 
   const now = new Date().toISOString();
-  record.auditLog = [
-    {
-      at: now,
-      actor: 'PROOFLOCK Demo Seeder',
-      action: 'CONFLUENCE_BRAND_GUIDE',
-      detail:
-        confluenceBrandGuide.status === 'unavailable'
-          ? `Confluence Brand Guide not available; using ${BUILT_IN_RULES_SOURCE}.`
-          : `${confluenceBrandGuide.status === 'created' ? 'Created' : 'Linked'} Confluence Brand Guide "${confluenceBrandGuide.page?.title}".`
-    },
-    {
-      at: now,
-      actor: 'PROOFLOCK Demo Seeder',
-      action: 'SEEDED_DEMO',
-      detail: 'Uploaded NovaCard Pro v1 (baseline) + v2 (agency revision) and locked 2 Legal Freeze-Magnets.'
-    }
-  ];
+  let seededAudit = appendHashedAuditEntry([], {
+    at: now,
+    actor: 'PROOFLOCK Demo Seeder',
+    action: 'SEEDED_DEMO',
+    detail: 'Uploaded NovaCard Pro v1 (baseline) + v2 (agency revision) and locked 2 Legal Freeze-Magnets.'
+  });
+  seededAudit = appendHashedAuditEntry(seededAudit, {
+    at: now,
+    actor: 'PROOFLOCK Demo Seeder',
+    action: 'CONFLUENCE_BRAND_GUIDE',
+    detail:
+      confluenceBrandGuide.status === 'unavailable'
+        ? `Confluence Brand Guide not available; using ${BUILT_IN_RULES_SOURCE}.`
+        : `${confluenceBrandGuide.status === 'created' ? 'Created' : 'Linked'} Confluence Brand Guide "${confluenceBrandGuide.page?.title}".`
+  });
+  record.auditLog = seededAudit;
 
   const saved = await saveProofRecord(issueKey, record);
   const [issueInfo, hydrated] = await Promise.all([
@@ -972,20 +1001,17 @@ resolver.define('uploadFixedV3', async (req) => {
 
   const record = await loadProofRecord(issueKey);
   record.activeAttachmentId = v3Id;
+  record.uploadedByAccountId = req.context?.accountId || null;
   record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, v3Id);
   record.pendingVerification = false;
   record.pins = (record.pins || []).map((p) =>
     p.authorType === 'rovo' ? { ...p, resolved: true } : p
   );
-  record.auditLog = [
-    {
-      at: new Date().toISOString(),
-      actor: 'Agency Upload',
-      action: 'UPLOADED_V3',
-      detail: 'Uploaded novacard_banner_v3_fixed.png with restored FDIC disclaimer & compliant copy.'
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: 'Agency Upload',
+    action: 'UPLOADED_V3',
+    detail: 'Uploaded novacard_banner_v3_fixed.png with restored FDIC disclaimer & compliant copy.'
+  });
 
   const saved = await saveProofRecord(issueKey, record);
   const [issueInfo, hydrated] = await Promise.all([
@@ -1085,6 +1111,7 @@ resolver.define('uploadProofFile', async (req) => {
     record.baselineAttachmentId = newAttId;
   }
   record.activeAttachmentId = newAttId;
+  record.uploadedByAccountId = req.context?.accountId || null;
   record.pendingVerification = Boolean(
     record.baselineAttachmentId &&
     record.baselineAttachmentId !== newAttId &&
@@ -1094,15 +1121,11 @@ resolver.define('uploadProofFile', async (req) => {
   record.approvedBy = null;
   record.approvedSha256 = null;
   record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, newAttId);
-  record.auditLog = [
-    {
-      at: new Date().toISOString(),
-      actor: currentUserName,
-      action: 'PROOF_UPLOADED',
-      detail: `Uploaded ${newAtt.filename} (${Math.max(1, Math.round(sizeBytes / 1024))} KB) as new proof version.`
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: currentUserName,
+    action: 'PROOF_UPLOADED',
+    detail: `Uploaded ${newAtt.filename} (${Math.max(1, Math.round(sizeBytes / 1024))} KB) as new proof version.`
+  });
 
   const saved = await saveProofRecord(issueKey, record);
   const hydrated = await hydrateCopyLayersForView(issueKey, saved);
@@ -1139,6 +1162,17 @@ resolver.define('attachCertificate', async (req) => {
     throw new Error(`Cannot attach certificate while Publish Gate is blocked: ${record.gate?.summary || 'Gate blocked.'}`);
   }
 
+  const approverAccountId = req.context?.accountId || null;
+  const { strict: strictSod } = await getSodPolicy(issueKey.split('-')[0]);
+  if (
+    strictSod &&
+    approverAccountId &&
+    record.uploadedByAccountId &&
+    approverAccountId === record.uploadedByAccountId
+  ) {
+    throw new Error('Separation of duties: the account that uploaded this proof cannot self-approve it.');
+  }
+
   const rawDataUri = useChunked
     ? await reassembleUploadChunks(issueKey, uploadId, totalChunks)
     : dataUri;
@@ -1170,15 +1204,12 @@ resolver.define('attachCertificate', async (req) => {
   record.approvedAt = new Date().toISOString();
   record.approvedBy = currentUserName;
   record.approvedSha256 = normalizedSha256;
-  record.auditLog = [
-    {
-      at: record.approvedAt,
-      actor: currentUserName,
-      action: 'CERTIFICATE_EXPORTED',
-      detail: `Attached immutable proof certificate ${filename} to ${issueKey} by ${currentUserName}${normalizedSha256 ? ` (SHA-256: ${normalizedSha256})` : ''}.`
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    at: record.approvedAt,
+    actor: currentUserName,
+    action: 'CERTIFICATE_EXPORTED',
+    detail: `Attached immutable proof certificate ${filename} to ${issueKey} by ${currentUserName}${normalizedSha256 ? ` (SHA-256: ${normalizedSha256})` : ''}.`
+  });
   const saved = await saveProofRecord(issueKey, record);
   const hydrated = await hydrateCopyLayersForView(issueKey, saved);
   return { ok: true, attachment: uploaded, record: hydrated };
@@ -1425,14 +1456,76 @@ export async function onIssueUpdated(event) {
   record.approvedAt = null;
   record.approvedBy = null;
   record.approvedSha256 = null;
-  record.auditLog = [
-    {
-      at: new Date().toISOString(),
-      actor: 'Jira Trigger',
-      action: 'NEW_ATTACHMENT_DETECTED',
-      detail: `New attachment (${externalProofs.map((e) => e.name).join(', ')}) locked Publish Gate until Freeze-Magnets verify.`
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: 'Jira Trigger',
+    action: 'NEW_ATTACHMENT_DETECTED',
+    detail: `New attachment (${externalProofs.map((e) => e.name).join(', ')}) locked Publish Gate until Freeze-Magnets verify.`
+  });
   await saveProofRecord(issueKey, record, { useApp: true });
+}
+
+export async function validatePublishGate(event) {
+  try {
+    const issueKey = normalizeIssueKey(event?.issue?.key);
+    if (!issueKey) {
+      return {
+        result: false,
+        errorMessage: 'PROOFLOCK could not identify the work item.'
+      };
+    }
+
+    const record = await kvs.get(proofKey(issueKey));
+    if (!record) {
+      return { result: true };
+    }
+
+    const res = await api.asApp().requestJira(
+      route`/rest/api/3/issue/${issueKey}?fields=attachment`
+    );
+    if (!res.ok) {
+      return {
+        result: false,
+        errorMessage: 'PROOFLOCK could not verify the proof gate right now. Try again.'
+      };
+    }
+
+    const data = await res.json();
+    const proofAttachments = (data?.fields?.attachment || [])
+      .filter(isProofAttachment)
+      .filter((a) => !String(a.filename || '').startsWith('PROOFLOCK_CERTIFICATE_'))
+      .sort((a, b) => new Date(a.created).getTime() - new Date(b.created).getTime());
+    const latestAttachmentId =
+      proofAttachments.length > 0 ? String(proofAttachments[proofAttachments.length - 1].id) : null;
+
+    if (latestAttachmentId && String(record.activeAttachmentId || '') !== latestAttachmentId) {
+      return {
+        result: false,
+        errorMessage: 'PROOFLOCK Blocked: a newer proof attachment has not been verified yet.'
+      };
+    }
+
+    const chain = verifyAuditChain(record.auditLog);
+    if (!chain.valid) {
+      return {
+        result: false,
+        errorMessage: 'PROOFLOCK Blocked: audit chain tamper detected.'
+      };
+    }
+
+    const gate = computeGate(record);
+    if (!gate.allowed) {
+      return {
+        result: false,
+        errorMessage: `PROOFLOCK Blocked: ${gate.summary}`
+      };
+    }
+
+    return { result: true };
+  } catch (err) {
+    console.error('validatePublishGate failed closed:', err?.message || err);
+    return {
+      result: false,
+      errorMessage: 'PROOFLOCK could not verify the proof gate right now. Try again.'
+    };
+  }
 }

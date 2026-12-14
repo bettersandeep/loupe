@@ -7,6 +7,7 @@ import {
   uploadJiraAttachment
 } from './storage';
 import {
+  appendHashedAuditEntry,
   normalizeProofMime,
   parseIngestAuth,
   parseRawIngestAuth,
@@ -122,19 +123,16 @@ export async function handler(req) {
       record.baselineAttachmentId = attachmentId;
     }
     record.activeAttachmentId = attachmentId;
+    record.uploadedByAccountId = null;
     record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, attachmentId);
     record.pendingVerification = (record.freezeZones || []).length > 0;
     record.approvedAt = null;
     record.approvedBy = null;
-    record.auditLog = [
-      {
-        at: new Date().toISOString(),
-        actor: source,
-        action: 'INGESTED_EXTERNAL',
-        detail: `Ingested ${filename} from ${source}${copyBlockCount > 0 ? ` with ${copyBlockCount} text layer(s)` : ''}.`
-      },
-      ...(record.auditLog || [])
-    ].slice(0, 30);
+    record.auditLog = appendHashedAuditEntry(record.auditLog, {
+      actor: source,
+      action: 'INGESTED_EXTERNAL',
+      detail: `Ingested ${filename} from ${source}${copyBlockCount > 0 ? ` with ${copyBlockCount} text layer(s)` : ''}.`
+    });
 
     const saved = await saveProofRecord(issueKey, record, { useApp: true });
 

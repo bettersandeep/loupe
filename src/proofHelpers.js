@@ -860,3 +860,63 @@ export function buildAlertPayload(input = {}) {
       throw new Error(`Unsupported webhook provider: ${input.provider}`);
   }
 }
+
+export function hashAuditEntry(prevHash, entry) {
+  const prev = prevHash ?? 'GENESIS';
+  const payload = `${prev}|${entry?.at ?? ''}|${entry?.action ?? ''}|${entry?.actor ?? ''}|${entry?.detail ?? ''}`;
+  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+export function appendHashedAuditEntry(auditLog, { action, actor, detail, at } = {}) {
+  const list = Array.isArray(auditLog) ? auditLog : [];
+  const prevHash =
+    list.length > 0 && typeof list[0]?.entryHash === 'string' && list[0].entryHash.length > 0
+      ? list[0].entryHash
+      : 'GENESIS';
+  const entry = {
+    at: at || new Date().toISOString(),
+    actor: actor || 'System',
+    action: action || 'UPDATE',
+    detail: detail || '',
+    prevHash
+  };
+  entry.entryHash = hashAuditEntry(prevHash, entry);
+  return [entry, ...list].slice(0, 50);
+}
+
+export function verifyAuditChain(auditLog) {
+  if (!Array.isArray(auditLog) || auditLog.length === 0) {
+    return { valid: true, count: 0, brokenIndex: null };
+  }
+  const n = auditLog.length;
+  for (let i = 0; i < n; i += 1) {
+    const entry = auditLog[i];
+    if (!entry || typeof entry !== 'object') {
+      return { valid: false, count: n, brokenIndex: i };
+    }
+    const hasEntryHash = typeof entry.entryHash === 'string' && entry.entryHash.length > 0;
+    const hasPrevHash = typeof entry.prevHash === 'string' && entry.prevHash.length > 0;
+    if (!hasEntryHash && !hasPrevHash) {
+      continue;
+    }
+    if (!hasEntryHash || !hasPrevHash) {
+      return { valid: false, count: n, brokenIndex: i };
+    }
+    const expectedHash = hashAuditEntry(entry.prevHash, entry);
+    if (entry.entryHash !== expectedHash) {
+      return { valid: false, count: n, brokenIndex: i };
+    }
+    if (i + 1 < n) {
+      const older = auditLog[i + 1];
+      const olderHasHash = older && typeof older.entryHash === 'string' && older.entryHash.length > 0;
+      if (olderHasHash) {
+        if (entry.prevHash !== older.entryHash) {
+          return { valid: false, count: n, brokenIndex: i };
+        }
+      } else if (entry.prevHash !== 'GENESIS') {
+        return { valid: false, count: n, brokenIndex: i };
+      }
+    }
+  }
+  return { valid: true, count: n, brokenIndex: null };
+}

@@ -36,12 +36,19 @@ modules:
   jira:workflowValidator:
     - key: prooflock-publish-gate
       name: PROOFLOCK Publish Gate
-      description: Blocks publish transitions when Freeze-Magnets fail or blocker pins
-        remain open.
-      expression: "issue.properties['prooflock'] == null ||
-        issue.properties['prooflock'].allowed == true"
-      errorMessage: "PROOFLOCK Blocked: fix Freeze-Magnet violations and blocker pins
-        before publishing."
+      description: Blocks publish transitions until every Freeze-Magnet and blocker clears in Forge storage.
+      projectTypes:
+        - company-managed
+        - team-managed
+      function: publishGateFn
+
+  macro:
+    - key: prooflock-proof-card
+      resource: main
+      resolver:
+        function: resolver
+      title: PROOFLOCK Proof Card
+      description: Live Jira Publish Gate status, Freeze-Magnet integrity, and SHA-256 certificate in Confluence.
 
   trigger:
     - key: prooflock-issue-upd
@@ -151,6 +158,8 @@ modules:
       handler: rovo.approveProofCertificate
     - key: ingestHookFn
       handler: ingest.handler
+    - key: publishGateFn
+      handler: index.validatePublishGate
 
 resources:
   - key: main

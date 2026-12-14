@@ -4,14 +4,35 @@ import crypto from 'node:crypto';
 import {
   ISSUE_KEY_RX,
   PROJECT_KEY_RX,
+  appendHashedAuditEntry,
   findUndersizedDisclaimers,
+  normalizeProjectKey,
   sanitizeFilename
 } from './proofHelpers';
 
-const PROOF_KEY = (issueKey) => `proof:${issueKey}`;
+export const proofKey = (issueKey) => `proof:${issueKey}`;
+const PROOF_KEY = proofKey;
 const COPY_LAYER_KEY = (issueKey, attachmentId) => `copy:${issueKey}:${attachmentId}`;
 const PROJECT_INDEX_KEY = (projectKey) => `project_index:${projectKey}`;
 const INGEST_TOKEN_KEY = (issueKey) => `ingest_token:${issueKey}`;
+const SOD_POLICY_KEY = (projectKey) => `sod_policy:${projectKey}`;
+
+export async function getSodPolicy(projectKey) {
+  const key = normalizeProjectKey(projectKey);
+  if (!key) return { strict: false };
+  const stored = await kvs.get(SOD_POLICY_KEY(key));
+  return { strict: Boolean(stored?.strict) };
+}
+
+export async function saveSodPolicy(projectKey, { strict } = {}) {
+  const key = normalizeProjectKey(projectKey);
+  if (!key) {
+    throw new Error('A valid projectKey is required.');
+  }
+  const policy = { strict: Boolean(strict) };
+  await kvs.set(SOD_POLICY_KEY(key), policy);
+  return policy;
+}
 
 export async function getIngestToken(issueKey) {
   const key = INGEST_TOKEN_KEY(issueKey);
@@ -164,6 +185,7 @@ export function defaultProofRecord(issueKey) {
     approvedAt: null,
     approvedBy: null,
     approvedSha256: null,
+    uploadedByAccountId: null,
     pendingVerification: false,
     gate: {
       allowed: true,
@@ -516,15 +538,11 @@ export async function auditAndPinBrandViolations(issueKey) {
   });
 
   record.pins = [...keptPins, ...newPins];
-  record.auditLog = [
-    {
-      at: new Date().toISOString(),
-      actor: 'ProofLock Rovo Auditor',
-      action: 'BRAND_AUDIT',
-      detail: `Checked against ${guideline.source}: ${findings.length} finding(s).`
-    },
-    ...(record.auditLog || [])
-  ].slice(0, 30);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: 'ProofLock Rovo Auditor',
+    action: 'BRAND_AUDIT',
+    detail: `Checked against ${guideline.source}: ${findings.length} finding(s).`
+  });
 
   await saveProofRecord(issueKey, record, { useApp: false });
 

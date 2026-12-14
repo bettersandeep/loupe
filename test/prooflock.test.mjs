@@ -32,7 +32,10 @@ import {
   validateWebhookUrl,
   maskWebhookUrl,
   buildAlertPayload,
-  gateViolationSignature
+  gateViolationSignature,
+  hashAuditEntry,
+  appendHashedAuditEntry,
+  verifyAuditChain
 } from '../src/proofHelpers.js';
 
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -2412,4 +2415,278 @@ test('seedGoldenDemo starts with pendingVerification true so Publish Gate fails 
   assert.equal(seeded.ok, true);
   assert.equal(seeded.record.pendingVerification, true, 'seeded demo must start pendingVerification: true');
   assert.equal(seeded.record.gate.allowed, false, 'seeded demo Publish Gate must fail closed immediately');
+});
+
+test('SHA-256 hash-chained audit ledger: passes intact chain, supports legacy entries, and detects tampered detail or actor', async (t) => {
+  assert.deepEqual(verifyAuditChain([]), { valid: true, count: 0, brokenIndex: null });
+  assert.deepEqual(
+    verifyAuditChain([{ at: '2026-01-01T00:00:00.000Z', actor: 'Legacy', action: 'OLD', detail: 'unchained' }]),
+    { valid: true, count: 1, brokenIndex: null }
+  );
+
+  let log = [];
+  log = appendHashedAuditEntry(log, { at: '2026-01-01T00:00:00.000Z', actor: 'Alice', action: 'UPLOAD', detail: 'v1.png' });
+  log = appendHashedAuditEntry(log, { at: '2026-01-01T00:01:00.000Z', actor: 'Bob', action: 'VERIFY', detail: '0% drift' });
+  log = appendHashedAuditEntry(log, { at: '2026-01-01T00:02:00.000Z', actor: 'Carol', action: 'APPROVE', detail: 'cleared' });
+
+  assert.equal(log.length, 3);
+  assert.equal(log[2].prevHash, 'GENESIS');
+  assert.equal(log[1].prevHash, log[2].entryHash);
+  assert.equal(log[0].prevHash, log[1].entryHash);
+  assert.equal(log[2].entryHash, hashAuditEntry('GENESIS', log[2]));
+  assert.deepEqual(verifyAuditChain(log), { valid: true, count: 3, brokenIndex: null });
+
+  // Tamper detail on middle entry
+  const tamperedDetail = log.map((e, i) => (i === 1 ? { ...e, detail: 'tampered detail' } : e));
+  const detailRes = verifyAuditChain(tamperedDetail);
+  assert.equal(detailRes.valid, false);
+  assert.equal(detailRes.brokenIndex, 1);
+
+  // Tamper actor on oldest entry
+  const tamperedActor = log.map((e, i) => (i === 2 ? { ...e, actor: 'Mallory' } : e));
+  const actorRes = verifyAuditChain(tamperedActor);
+  assert.equal(actorRes.valid, false);
+  assert.equal(actorRes.brokenIndex, 2);
+
+  // Truncation at 50 entries remains valid back to oldest retained entry's prevHash
+  let bigLog = [];
+  for (let i = 0; i < 55; i += 1) {
+    bigLog = appendHashedAuditEntry(bigLog, { actor: 'Bot', action: 'STEP', detail: `step-${i}` });
+  }
+  assert.equal(bigLog.length, 50);
+  assert.notEqual(bigLog[49].prevHash, 'GENESIS');
+  assert.deepEqual(verifyAuditChain(bigLog), { valid: true, count: 50, brokenIndex: null });
+
+  // verifyAuditLedger resolver + getProofState.auditChain
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([[
+    'proof:MKT-190',
+    { issueKey: 'MKT-190', activeAttachmentId: '1', freezeZones: [], pins: [], auditLog: log }
+  ]]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { BROWSE_PROJECTS: true });
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Alice' });
+      if (String(url).startsWith('/rest/api/3/issue/MKT-190')) {
+        return jsonRes(200, { fields: { summary: 'Audit Test', status: { name: 'Open' }, project: { key: 'MKT' }, attachment: [] } });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const ledgerOk = await handler.verifyAuditLedger({ payload: { issueKey: 'MKT-190' }, context: {} });
+  assert.deepEqual(ledgerOk, { ok: true, valid: true, count: 3, brokenIndex: null });
+
+  const stateRes = await handler.getProofState({ payload: { issueKey: 'MKT-190' }, context: {} });
+  assert.deepEqual(stateRes.auditChain, { valid: true, count: 3, brokenIndex: null });
+});
+
+test('validatePublishGate: enforces Forge KVS gate, newer attachment check, audit chain integrity, and fails closed on errors', async (t) => {
+  const { validatePublishGate } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  let jiraAttachments = [];
+  let jiraFailStatus = null;
+  let jiraThrow = false;
+
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (jiraThrow) throw new Error('Jira network timeout');
+      if (jiraFailStatus) return jsonRes(jiraFailStatus, { errorMessages: ['boom'] });
+      if (String(url).includes('?fields=attachment')) {
+        return jsonRes(200, { fields: { attachment: jiraAttachments } });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Missing issueKey fails closed
+  const missingKey = await validatePublishGate({});
+  assert.equal(missingKey.result, false);
+  assert.match(missingKey.errorMessage, /could not identify/i);
+
+  // Non-PROOFLOCK issue (no KVS record) passes through
+  const nonProof = await validatePublishGate({ issue: { key: 'OPS-99' } });
+  assert.deepEqual(nonProof, { result: true });
+
+  // Violated KVS record blocks even if Jira issue property were tampered to allowed: true
+  const validAudit = appendHashedAuditEntry([], { actor: 'Alice', action: 'UPLOAD', detail: 'v1' });
+  jiraAttachments = [
+    { id: '101', filename: 'banner_v1.png', mimeType: 'image/png', created: '2026-01-01T00:00:00Z' }
+  ];
+  kvsMap.set('proof:MKT-200', {
+    issueKey: 'MKT-200',
+    activeAttachmentId: '101',
+    pendingVerification: false,
+    freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', violated: true, driftPct: 4.2 }],
+    pins: [],
+    auditLog: validAudit,
+    gate: { allowed: true, summary: 'tampered cached gate' }
+  });
+  const blockedViolated = await validatePublishGate({ issue: { key: 'MKT-200' } });
+  assert.equal(blockedViolated.result, false);
+  assert.match(blockedViolated.errorMessage, /PROOFLOCK Blocked:.*FDIC Footer/);
+
+  // Pending KVS record blocks
+  kvsMap.set('proof:MKT-201', {
+    issueKey: 'MKT-201',
+    activeAttachmentId: '101',
+    pendingVerification: true,
+    freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', violated: false, driftPct: 0 }],
+    pins: [],
+    auditLog: validAudit
+  });
+  const blockedPending = await validatePublishGate({ issue: { key: 'MKT-201' } });
+  assert.equal(blockedPending.result, false);
+  assert.match(blockedPending.errorMessage, /pending Lock Box verification/i);
+
+  // Newer Jira attachment than activeAttachmentId blocks
+  jiraAttachments = [
+    { id: '101', filename: 'banner_v1.png', mimeType: 'image/png', created: '2026-01-01T00:00:00Z' },
+    { id: '102', filename: 'banner_v2.png', mimeType: 'image/png', created: '2026-01-02T00:00:00Z' }
+  ];
+  kvsMap.set('proof:MKT-202', {
+    issueKey: 'MKT-202',
+    activeAttachmentId: '101',
+    pendingVerification: false,
+    freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', violated: false, driftPct: 0 }],
+    pins: [],
+    auditLog: validAudit
+  });
+  const blockedNewer = await validatePublishGate({ issue: { key: 'MKT-202' } });
+  assert.equal(blockedNewer.result, false);
+  assert.match(blockedNewer.errorMessage, /newer proof attachment/i);
+
+  // Tampered audit chain blocks
+  const tamperedAudit = [{ ...validAudit[0], detail: 'forged' }];
+  kvsMap.set('proof:MKT-203', {
+    issueKey: 'MKT-203',
+    activeAttachmentId: '102',
+    pendingVerification: false,
+    freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', violated: false, driftPct: 0 }],
+    pins: [],
+    auditLog: tamperedAudit
+  });
+  const blockedTampered = await validatePublishGate({ issue: { key: 'MKT-203' } });
+  assert.equal(blockedTampered.result, false);
+  assert.match(blockedTampered.errorMessage, /audit chain tamper detected/i);
+
+  // Cleared record passes (certificate attachments are ignored when finding latest proof attachment)
+  jiraAttachments = [
+    { id: '101', filename: 'banner_v1.png', mimeType: 'image/png', created: '2026-01-01T00:00:00Z' },
+    { id: '102', filename: 'banner_v2.png', mimeType: 'image/png', created: '2026-01-02T00:00:00Z' },
+    { id: '103', filename: 'PROOFLOCK_CERTIFICATE_MKT-204_123.png', mimeType: 'image/png', created: '2026-01-03T00:00:00Z' }
+  ];
+  kvsMap.set('proof:MKT-204', {
+    issueKey: 'MKT-204',
+    activeAttachmentId: '102',
+    pendingVerification: false,
+    freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', violated: false, driftPct: 0 }],
+    pins: [],
+    auditLog: validAudit
+  });
+  const passed = await validatePublishGate({ issue: { key: 'MKT-204' } });
+  assert.deepEqual(passed, { result: true });
+
+  // Jira API error fails closed (HTTP 500 and thrown exception)
+  jiraFailStatus = 500;
+  const api500 = await validatePublishGate({ issue: { key: 'MKT-204' } });
+  assert.equal(api500.result, false);
+  assert.match(api500.errorMessage, /could not verify the proof gate/i);
+
+  jiraFailStatus = null;
+  jiraThrow = true;
+  const apiThrow = await validatePublishGate({ issue: { key: 'MKT-204' } });
+  assert.equal(apiThrow.result, false);
+  assert.match(apiThrow.errorMessage, /could not verify the proof gate/i);
+});
+
+test('Separation of Duties: default strict=false allows solo approval, strict=true blocks self-approval and allows second user', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  let attSeq = 800;
+
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) {
+        return permResponse(url, { BROWSE_PROJECTS: true, EDIT_ISSUES: true, CREATE_ATTACHMENTS: true, ADMINISTER_PROJECTS: true });
+      }
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Elena Vance' });
+      if (String(url).endsWith('/attachments') && opts?.method === 'POST') {
+        attSeq += 1;
+        return jsonRes(200, [{ id: String(attSeq), filename: 'proof.png', mimeType: 'image/png', size: 11, created: '2026-01-01T00:00:00Z' }]);
+      }
+      if (String(url).startsWith('/rest/api/3/issue/SOD-1')) {
+        return jsonRes(200, {
+          fields: {
+            summary: 'SoD Campaign',
+            status: { name: 'In Progress' },
+            project: { key: 'SOD' },
+            attachment: [{ id: '801', filename: 'proof.png', mimeType: 'image/png', size: 11, created: '2026-01-01T00:00:00Z' }]
+          }
+        });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Upload proof as acct-1
+  const uploaded = await handler.uploadProofFile({
+    payload: { issueKey: 'SOD-1', filename: 'proof.png', mimeType: 'image/png', base64Data: PNG_B64 },
+    context: { accountId: 'acct-1' }
+  });
+  assert.equal(uploaded.ok, true);
+  assert.equal(uploaded.record.uploadedByAccountId, 'acct-1');
+
+  // Default policy is strict: false, and getProofState surfaces selfApprovalWarning
+  const defaultPolicy = await handler.getSodPolicy({ payload: { projectKey: 'SOD' }, context: {} });
+  assert.deepEqual(defaultPolicy, { projectKey: 'SOD', strict: false });
+
+  const stateSameUser = await handler.getProofState({ payload: { issueKey: 'SOD-1' }, context: { accountId: 'acct-1' } });
+  assert.equal(stateSameUser.strictSod, false);
+  assert.equal(stateSameUser.selfApprovalWarning, true);
+
+  const certDataUri = `data:image/png;base64,${PNG_B64}`;
+
+  // Solo judge (strict: false) can self-approve cleanly
+  const soloCert = await handler.attachCertificate({
+    payload: { issueKey: 'SOD-1', dataUri: certDataUri },
+    context: { accountId: 'acct-1' }
+  });
+  assert.equal(soloCert.ok, true);
+
+  // Enable strict SoD via saveSodPolicy
+  const savedPolicy = await handler.saveSodPolicy({
+    payload: { projectKey: 'SOD', strict: true },
+    context: { accountId: 'acct-1' }
+  });
+  assert.deepEqual(savedPolicy, { ok: true, projectKey: 'SOD', strict: true });
+
+  // Self-approval is now rejected for acct-1
+  await assert.rejects(
+    handler.attachCertificate({
+      payload: { issueKey: 'SOD-1', dataUri: certDataUri },
+      context: { accountId: 'acct-1' }
+    }),
+    /Separation of duties: the account that uploaded this proof cannot self-approve it\./
+  );
+
+  // Second user (acct-2) is allowed under strict SoD
+  const stateSecondUser = await handler.getProofState({ payload: { issueKey: 'SOD-1' }, context: { accountId: 'acct-2' } });
+  assert.equal(stateSecondUser.strictSod, true);
+  assert.equal(stateSecondUser.selfApprovalWarning, false);
+
+  const secondCert = await handler.attachCertificate({
+    payload: { issueKey: 'SOD-1', dataUri: certDataUri },
+    context: { accountId: 'acct-2' }
+  });
+  assert.equal(secondCert.ok, true);
 });

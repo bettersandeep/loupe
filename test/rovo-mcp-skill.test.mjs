@@ -336,4 +336,67 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
   assert.equal(checkPending.freezeZones[0].status, 'VERIFIED');
   assert.equal(checkPending.freezeZones[1].status, 'PENDING_VERIFICATION');
   assert.equal(checkPending.freezeZones[2].status, 'PENDING_VERIFICATION');
+
+  // Separation of Duties in approveProofCertificate:
+  kvsMap.set('proof:MKT-13', {
+    issueKey: 'MKT-13',
+    activeAttachmentId: 'att-6',
+    uploadedByAccountId: 'acct-uploader',
+    freezeZones: [{ id: 'fz-1', label: 'FDIC Disclaimer', violated: false, driftPct: 0, tolerancePct: 1.5 }],
+    pins: []
+  });
+
+  // Default (strict: false) allows solo approval by uploader.
+  const soloOk = await rovo.approveProofCertificate({
+    issueKey: 'MKT-13',
+    context: { accountId: 'acct-uploader' }
+  });
+  assert.equal(soloOk.ok, true);
+  assert.equal(soloOk.publishAllowed, true);
+
+  // Strict SoD blocks self-approval by uploader.
+  kvsMap.set('sod_policy:MKT', { strict: true });
+  const selfBlocked = await rovo.approveProofCertificate({
+    issueKey: 'MKT-13',
+    context: { accountId: 'acct-uploader' }
+  });
+  assert.equal(selfBlocked.ok, false);
+  assert.equal(selfBlocked.publishAllowed, false);
+  assert.match(selfBlocked.error, /Separation of duties/);
+
+  // Strict SoD allows a different reviewer account.
+  const secondUserOk = await rovo.approveProofCertificate({
+    issueKey: 'MKT-13',
+    context: { accountId: 'acct-reviewer-2' }
+  });
+  assert.equal(secondUserOk.ok, true);
+  assert.equal(secondUserOk.publishAllowed, true);
+});
+
+test('manifest.yml declares Confluence macro (prooflock-proof-card) and function-backed jira:workflowValidator (publishGateFn)', () => {
+  const manifest = fs.readFileSync(MANIFEST_PATH, 'utf8');
+
+  const validatorBlock = getYamlBlock(manifest, '  jira:workflowValidator:');
+  assert.match(validatorBlock, /key:\s*prooflock-publish-gate/);
+  assert.match(validatorBlock, /function:\s*publishGateFn/);
+  assert.equal(/\bexpression:/.test(validatorBlock), false, 'workflowValidator must use function, not expression');
+  assert.deepEqual(extractListUnderKey(validatorBlock, 'projectTypes'), ['company-managed', 'team-managed']);
+
+  const fnBlock = getYamlBlock(manifest, '  function:');
+  assert.match(fnBlock, /key:\s*publishGateFn[\s\S]*handler:\s*index\.validatePublishGate/);
+
+  const macroBlock = getYamlBlock(manifest, '  macro:');
+  assert.match(macroBlock, /key:\s*prooflock-proof-card/);
+  assert.match(macroBlock, /resource:\s*main/);
+  assert.match(macroBlock, /function:\s*resolver/);
+  assert.match(macroBlock, /title:\s*PROOFLOCK Proof Card/);
+
+  // Keep webtrigger and 4 chat webhook hosts intact.
+  const webtriggerBlock = getYamlBlock(manifest, '  webtrigger:');
+  assert.match(webtriggerBlock, /key:\s*prooflock-ingest-hook/);
+  assert.equal(manifest.includes('https://hooks.slack.com'), true);
+  assert.equal(manifest.includes('https://*.webhook.office.com'), true);
+  assert.equal(manifest.includes('https://*.logic.azure.com'), true);
+  assert.equal(manifest.includes('https://chat.googleapis.com'), true);
+  assert.equal(manifest.includes('@forge/llm'), false);
 });
