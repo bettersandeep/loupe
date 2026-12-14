@@ -14,6 +14,7 @@ async function loadProductionEngines() {
       contents: `
         export { groupTokensIntoBlocks, decodeDataUriToUint8Array, getPdfWorker } from './pdfEngine.ts';
         export {
+          analyzeImageVisualPreflight,
           clampDiffDimensions,
           pixelRgbaDiff,
           evaluateFreezeZonesFromBuffers,
@@ -535,5 +536,128 @@ test('pdfEngine.getPdfWorker removes boot listeners and recovers via main-thread
     } else {
       globalThis.pdfjsWorker = prevPdfjsWorker;
     }
+  }
+});
+
+test('pixelDiff.analyzeImageVisualPreflight passes WCAG AA on high-contrast black-on-white image', async () => {
+  const { analyzeImageVisualPreflight } = await loadProductionEngines();
+
+  const prevDocument = globalThis.document;
+  let createdCanvas = null;
+
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      let width = 0;
+      let height = 0;
+      createdCanvas = {
+        get width() {
+          return width;
+        },
+        set width(v) {
+          width = v;
+        },
+        get height() {
+          return height;
+        },
+        set height(v) {
+          height = v;
+        },
+        getContext() {
+          return {
+            drawImage() {},
+            getImageData(_x, _y, w, h) {
+              const data = new Uint8ClampedArray(w * h * 4);
+              const half = Math.floor((w * h) / 2);
+              for (let p = 0; p < w * h; p++) {
+                const offset = p * 4;
+                const val = p < half ? 255 : 0;
+                data[offset] = val;
+                data[offset + 1] = val;
+                data[offset + 2] = val;
+                data[offset + 3] = 255;
+              }
+              return { data };
+            }
+          };
+        }
+      };
+      return createdCanvas;
+    }
+  };
+
+  try {
+    const result = analyzeImageVisualPreflight({ naturalWidth: 1200, naturalHeight: 600 });
+    assert.equal(result.width, 1200);
+    assert.equal(result.height, 600);
+    assert.ok(result.dominantHexes.includes('#ffffff'), `Expected #ffffff in ${JSON.stringify(result.dominantHexes)}`);
+    assert.ok(result.dominantHexes.includes('#000000'), `Expected #000000 in ${JSON.stringify(result.dominantHexes)}`);
+    assert.ok(result.contrastRatio >= 4.5, `Expected contrast >= 4.5, got ${result.contrastRatio}`);
+    assert.equal(result.wcagAaPass, true);
+    assert.equal(createdCanvas.width, 0);
+    assert.equal(createdCanvas.height, 0);
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});
+
+test('pixelDiff.analyzeImageVisualPreflight fails WCAG AA on low-contrast gray-on-gray image', async () => {
+  const { analyzeImageVisualPreflight } = await loadProductionEngines();
+
+  const prevDocument = globalThis.document;
+  let createdCanvas = null;
+
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, 'canvas');
+      let width = 0;
+      let height = 0;
+      createdCanvas = {
+        get width() {
+          return width;
+        },
+        set width(v) {
+          width = v;
+        },
+        get height() {
+          return height;
+        },
+        set height(v) {
+          height = v;
+        },
+        getContext() {
+          return {
+            drawImage() {},
+            getImageData(_x, _y, w, h) {
+              const data = new Uint8ClampedArray(w * h * 4);
+              const half = Math.floor((w * h) / 2);
+              for (let p = 0; p < w * h; p++) {
+                const offset = p * 4;
+                const val = p < half ? 128 : 160;
+                data[offset] = val;
+                data[offset + 1] = val;
+                data[offset + 2] = val;
+                data[offset + 3] = 255;
+              }
+              return { data };
+            }
+          };
+        }
+      };
+      return createdCanvas;
+    }
+  };
+
+  try {
+    const result = analyzeImageVisualPreflight({ naturalWidth: 800, naturalHeight: 400 });
+    assert.equal(result.width, 800);
+    assert.equal(result.height, 400);
+    assert.equal(result.dominantHexes.length, 2);
+    assert.ok(result.contrastRatio < 4.5, `Expected contrast < 4.5, got ${result.contrastRatio}`);
+    assert.equal(result.wcagAaPass, false);
+    assert.equal(createdCanvas.width, 0);
+    assert.equal(createdCanvas.height, 0);
+  } finally {
+    globalThis.document = prevDocument;
   }
 });

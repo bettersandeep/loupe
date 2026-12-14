@@ -1,7 +1,20 @@
-import type { MutableRefObject } from 'react';
-import { ActionIcon, Button, Kbd, TextInput, Tooltip } from '@mantine/core';
-import { CircleCheck, Lock, Plus, ShieldAlert, ShieldCheck, Sparkles, Trash2, TriangleAlert } from 'lucide-react';
-import type { FreezeZone, LinkedIssueInfo, ProofPin, ProofRecord } from './types';
+import { useState, type MutableRefObject } from 'react';
+import { ActionIcon, Button, Kbd, Switch, Textarea, TextInput, Tooltip } from '@mantine/core';
+import {
+  ChevronDown,
+  ChevronRight,
+  CircleCheck,
+  Eye,
+  Lock,
+  Plus,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  TriangleAlert
+} from 'lucide-react';
+import type { AuditChainStatus, FreezeZone, LinkedIssueInfo, ProofPin, ProofRecord } from './types';
+import type { VisualPreflightResult } from './pixelDiff';
 import { formatShortTime, LinkedIssueBadge, SEVERITY_LABEL, type ToolMode } from './shared';
 
 interface InspectorPanelProps {
@@ -9,6 +22,13 @@ interface InspectorPanelProps {
   linkedIssues?: Record<string, LinkedIssueInfo>;
   gatedActiveId?: string | null;
   isMultiPagePdf?: boolean;
+  visualPreflight?: VisualPreflightResult | null;
+  hasCopyLayer?: boolean;
+  auditingPastedCopy?: boolean;
+  auditChain?: AuditChainStatus | null;
+  verifyingChain?: boolean;
+  strictSod?: boolean;
+  savingSod?: boolean;
   selectedZoneId: string | null;
   selectedPinId: string | null;
   replyDrafts: Record<string, string>;
@@ -26,14 +46,24 @@ interface InspectorPanelProps {
   onCreateLinkedTaskForPin: (pin: ProofPin) => void;
   onReplyDraftChange: (pinId: string, value: string) => void;
   onAddPinReply: (pinId: string) => void;
+  onAuditPastedCopy?: (text: string) => void;
+  onVerifyAuditChain?: () => void;
+  onToggleStrictSod?: (strict: boolean) => void;
 }
 
-/** Right-hand Light-Table inspector: Publish Gate, Freeze-Magnets, Pins, and Audit trail. */
+/** Right-hand Light-Table inspector: Publish Gate, Visual Preflight, Freeze-Magnets, Pins, and Audit trail. */
 export default function InspectorPanel({
   record,
   linkedIssues,
   gatedActiveId = null,
   isMultiPagePdf = false,
+  visualPreflight = null,
+  hasCopyLayer = false,
+  auditingPastedCopy = false,
+  auditChain = null,
+  verifyingChain = false,
+  strictSod = false,
+  savingSod = false,
   selectedZoneId,
   selectedPinId,
   replyDrafts,
@@ -50,10 +80,17 @@ export default function InspectorPanel({
   onDeletePin,
   onCreateLinkedTaskForPin,
   onReplyDraftChange,
-  onAddPinReply
+  onAddPinReply,
+  onAuditPastedCopy,
+  onVerifyAuditChain,
+  onToggleStrictSod
 }: InspectorPanelProps) {
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pastedCopy, setPastedCopy] = useState('');
+
   const gate = record?.gate;
   const pendingVerification = Boolean(record?.pendingVerification || gate?.pendingVerification);
+  const chainTampered = auditChain?.valid === false;
 
   return (
     <aside className="inspector">
@@ -68,7 +105,103 @@ export default function InspectorPanel({
             <div className="meta">{gate?.summary}</div>
           </div>
         </div>
+        {onToggleStrictSod && (
+          <div className="sod-row">
+            <Switch
+              size="xs"
+              label="Strict separation of duties"
+              checked={strictSod}
+              disabled={savingSod}
+              onChange={(e) => onToggleStrictSod(e.currentTarget.checked)}
+            />
+          </div>
+        )}
       </section>
+
+      {(visualPreflight || (!hasCopyLayer && onAuditPastedCopy)) && (
+        <section className="inspector-section">
+          <h3 className="section-title">
+            <span>
+              <Eye size={11} strokeWidth={2} style={{ verticalAlign: -1, marginRight: 5 }} />
+              Visual preflight
+            </span>
+            {visualPreflight && (
+              <span className="num preflight-dims">
+                {visualPreflight.width} x {visualPreflight.height} px
+              </span>
+            )}
+          </h3>
+          {visualPreflight && (
+            <div className="card preflight-card">
+              <div className="preflight-row">
+                <div className="preflight-swatches" aria-label="Dominant palette">
+                  {visualPreflight.dominantHexes.map((hex) => (
+                    <Tooltip key={hex} label={hex} withArrow>
+                      <span
+                        className="preflight-swatch"
+                        style={{ backgroundColor: hex }}
+                        aria-label={`Dominant color ${hex}`}
+                      />
+                    </Tooltip>
+                  ))}
+                </div>
+                <div className="preflight-contrast">
+                  <span className="num">{visualPreflight.contrastRatio.toFixed(1)}:1</span>
+                  <span className={`wcag-badge ${visualPreflight.wcagAaPass ? 'pass' : 'warn'}`}>
+                    {visualPreflight.wcagAaPass ? 'WCAG AA pass' : 'WCAG AA warn'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+          {!hasCopyLayer && onAuditPastedCopy && (
+            <div className="paste-audit-wrap">
+              <Button
+                size="compact-xs"
+                variant="subtle"
+                color="gray"
+                leftSection={
+                  pasteOpen ? (
+                    <ChevronDown size={12} strokeWidth={2} />
+                  ) : (
+                    <ChevronRight size={12} strokeWidth={2} />
+                  )
+                }
+                onClick={() => setPasteOpen((prev) => !prev)}
+              >
+                Paste copy to audit
+              </Button>
+              {pasteOpen && (
+                <div className="paste-audit-box">
+                  <Textarea
+                    size="xs"
+                    placeholder="Paste headline, offer, or disclaimer copy from this image..."
+                    autosize
+                    minRows={2}
+                    maxRows={5}
+                    value={pastedCopy}
+                    disabled={auditingPastedCopy}
+                    onChange={(e) => setPastedCopy(e.currentTarget.value)}
+                  />
+                  <div className="paste-audit-actions">
+                    <Button
+                      size="compact-xs"
+                      variant="light"
+                      color="violet"
+                      loading={auditingPastedCopy}
+                      disabled={!pastedCopy.trim()}
+                      leftSection={<Sparkles size={12} strokeWidth={2} />}
+                      onClick={() => onAuditPastedCopy(pastedCopy)}
+                    >
+                      Audit pasted copy
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       <section className="inspector-section">
         <h3 className="section-title">
@@ -357,7 +490,39 @@ export default function InspectorPanel({
 
       {(record?.auditLog || []).length > 0 && (
         <section className="inspector-section">
-          <h3 className="section-title">Audit trail</h3>
+          <h3 className="section-title">
+            <span className="audit-title-group">
+              <span>Audit trail</span>
+              <span
+                className={`chain-badge ${chainTampered ? 'tampered' : 'verified'}`}
+                title={
+                  chainTampered
+                    ? `Audit chain tampered at entry #${(auditChain?.brokenIndex ?? 0) + 1}`
+                    : auditChain
+                      ? `Hash-chained audit ledger verified (${auditChain.count} entries)`
+                      : 'Hash-chained audit ledger verified'
+                }
+              >
+                {chainTampered ? (
+                  <ShieldAlert size={11} strokeWidth={2} />
+                ) : (
+                  <ShieldCheck size={11} strokeWidth={2} />
+                )}
+                {chainTampered ? 'Chain tampered' : 'Chain verified'}
+              </span>
+            </span>
+            {onVerifyAuditChain && (
+              <Button
+                size="compact-xs"
+                variant="subtle"
+                color="gray"
+                loading={verifyingChain}
+                onClick={onVerifyAuditChain}
+              >
+                Verify chain
+              </Button>
+            )}
+          </h3>
           <ol className="audit">
             {(record?.auditLog || []).slice(0, 6).map((a, i) => (
               <li key={i}>

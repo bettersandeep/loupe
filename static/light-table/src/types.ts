@@ -81,6 +81,15 @@ export interface AuditEntry {
   actor: string;
   action: string;
   detail: string;
+  timestamp?: string;
+  entryHash?: string;
+  prevHash?: string;
+}
+
+export interface AuditChainStatus {
+  valid: boolean;
+  count: number;
+  brokenIndex: number | null;
 }
 
 export interface ProofRecord {
@@ -93,6 +102,8 @@ export interface ProofRecord {
   auditLog: AuditEntry[];
   pendingVerification: boolean;
   gate: GateState;
+  strictSod?: boolean;
+  certificateSha256?: string | null;
 }
 
 export interface ProofStateResponse {
@@ -103,6 +114,9 @@ export interface ProofStateResponse {
   latestAttachmentId?: string | null;
   currentUserName?: string;
   linkedIssues?: Record<string, LinkedIssueInfo>;
+  auditChain?: AuditChainStatus;
+  strictSod?: boolean;
+  selfApprovalWarning?: boolean;
   error?: string;
 }
 
@@ -111,6 +125,10 @@ export interface ProjectProofItem {
   summary: string;
   status?: string;
   imageCount?: number;
+  freezeZoneCount?: number;
+  pinCount?: number;
+  certificateSha256?: string | null;
+  auditChain?: AuditChainStatus | null;
   gate?: {
     allowed?: boolean;
     summary?: string;

@@ -198,6 +198,82 @@ export function buildDiffHeatmapDataUri(
   return renderHeatmapFromBuffers(baseData, activeData, width, height);
 }
 
+export interface VisualPreflightResult {
+  width: number;
+  height: number;
+  dominantHexes: string[];
+  contrastRatio: number;
+  wcagAaPass: boolean;
+}
+
+function toHexByte(v: number): string {
+  return Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+}
+
+function quantizeChannel(v: number): number {
+  return Math.min(255, Math.round(v / 32) * 32);
+}
+
+function srgbToLinear(c: number): number {
+  const s = c / 255;
+  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+}
+
+/**
+ * Deterministically inspects a raster proof image on a downscaled canvas (max 160x160),
+ * extracts up to 4 quantized dominant hex colors, and computes WCAG AA contrast ratio.
+ */
+export function analyzeImageVisualPreflight(img: HTMLImageElement): VisualPreflightResult {
+  const naturalW = img.naturalWidth > 0 ? Math.round(img.naturalWidth) : 960;
+  const naturalH = img.naturalHeight > 0 ? Math.round(img.naturalHeight) : 540;
+  const { width: sampleW, height: sampleH } = clampDiffDimensions(naturalW, naturalH, 160);
+  const data = drawToOffscreen(img, sampleW, sampleH);
+
+  const buckets = new Map<string, { r: number; g: number; b: number; count: number }>();
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] < 128) continue;
+    const qr = quantizeChannel(data[i]);
+    const qg = quantizeChannel(data[i + 1]);
+    const qb = quantizeChannel(data[i + 2]);
+    const hex = `#${toHexByte(qr)}${toHexByte(qg)}${toHexByte(qb)}`;
+    const existing = buckets.get(hex);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      buckets.set(hex, { r: qr, g: qg, b: qb, count: 1 });
+    }
+  }
+
+  const ranked = Array.from(buckets.entries())
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 4);
+
+  const dominantHexes = ranked.map(([hex]) => hex);
+  let contrastRatio = 1;
+  if (ranked.length >= 2) {
+    let minLum = Infinity;
+    let maxLum = -Infinity;
+    for (const [, rgb] of ranked) {
+      const lum = relativeLuminance(rgb.r, rgb.g, rgb.b);
+      if (lum < minLum) minLum = lum;
+      if (lum > maxLum) maxLum = lum;
+    }
+    contrastRatio = Number(((maxLum + 0.05) / (minLum + 0.05)).toFixed(2));
+  }
+
+  return {
+    width: naturalW,
+    height: naturalH,
+    dominantHexes,
+    contrastRatio,
+    wcagAaPass: contrastRatio >= 4.5
+  };
+}
+
 export interface CertificateOptions {
   approverName?: string;
   sha256?: string;
