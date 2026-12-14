@@ -37,14 +37,25 @@ function safeAction(name, fn) {
 export const checkFreezeZones = safeAction('checkFreezeZones', async (issueKey) => {
   await assertIssuePermission(issueKey, 'BROWSE_PROJECTS');
   const record = await loadProofRecord(issueKey);
-  const zones = (record.freezeZones || []).map((z) => ({
-    id: z.id,
-    label: z.label,
-    violated: Boolean(z.violated),
-    driftPct: Number(z.driftPct || 0),
-    tolerancePct: Number(z.tolerancePct ?? 1.5),
-    status: z.violated ? 'VIOLATED' : 'VERIFIED'
-  }));
+  const isPending = Boolean(record.pendingVerification);
+  const activeId = record.activeAttachmentId ? String(record.activeAttachmentId) : null;
+  const zones = (record.freezeZones || []).map((z) => {
+    const zoneEvalId = z.evaluatedAttachmentId ? String(z.evaluatedAttachmentId) : null;
+    const zonePending = isPending && (!activeId || zoneEvalId !== activeId);
+    const status = z.violated
+      ? 'VIOLATED'
+      : zonePending
+        ? 'PENDING_VERIFICATION'
+        : 'VERIFIED';
+    return {
+      id: z.id,
+      label: z.label,
+      violated: Boolean(z.violated),
+      driftPct: Number(z.driftPct || 0),
+      tolerancePct: Number(z.tolerancePct ?? 1.5),
+      status
+    };
+  });
   const openBlockers = (record.pins || [])
     .filter((p) => !p.resolved && p.severity === 'blocker')
     .map((p) => ({

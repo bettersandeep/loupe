@@ -148,6 +148,7 @@ test('manifest.yml declares rovo:agent, rovo:mcp, rovo:skill, and valid app.rovo
   const agentBlock = getYamlBlock(manifest, '  rovo:agent:');
   assert.match(agentBlock, /key:\s*prooflock-auditor/);
   assert.deepEqual(extractListUnderKey(agentBlock, 'actions'), EXPECTED_TOOLS);
+  assert.deepEqual(extractListUnderKey(agentBlock, 'skills'), ['prooflock-audit-skill']);
 
   const mcpBlock = getYamlBlock(manifest, '  rovo:mcp:');
   assert.match(mcpBlock, /key:\s*prooflock-mcp/);
@@ -316,4 +317,23 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
   assert.equal(approveOk.publishAllowed, true);
   assert.ok(approveOk.approvedAt);
   assert.equal(kvsMap.get('proof:MKT-11').approvedBy, 'ProofLock Rovo Auditor');
+
+  // Pending verification path: zones not yet evaluated against activeAttachmentId report PENDING_VERIFICATION.
+  kvsMap.set('proof:MKT-12', {
+    issueKey: 'MKT-12',
+    activeAttachmentId: 'att-5',
+    pendingVerification: true,
+    freezeZones: [
+      { id: 'fz-p1', label: 'Page 1 Footer', violated: false, driftPct: 0, tolerancePct: 1.5, evaluatedAttachmentId: 'att-5' },
+      { id: 'fz-p2', label: 'Page 2 Footer', violated: false, driftPct: 0, tolerancePct: 1.5, evaluatedAttachmentId: 'att-4' },
+      { id: 'fz-unseen', label: 'New Lock', violated: false, driftPct: 0, tolerancePct: 1.5 }
+    ],
+    pins: []
+  });
+  const checkPending = await rovo.checkFreezeZones({ issueKey: 'MKT-12' });
+  assert.equal(checkPending.ok, true);
+  assert.equal(checkPending.publishAllowed, false);
+  assert.equal(checkPending.freezeZones[0].status, 'VERIFIED');
+  assert.equal(checkPending.freezeZones[1].status, 'PENDING_VERIFICATION');
+  assert.equal(checkPending.freezeZones[2].status, 'PENDING_VERIFICATION');
 });

@@ -77,6 +77,8 @@ modules:
         - check-freeze-zones
         - audit-brand-guidelines
         - approve-proof-cert
+      skills:
+        - prooflock-audit-skill
 
   rovo:mcp:
     - key: prooflock-mcp

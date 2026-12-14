@@ -30,7 +30,8 @@ src/                     Forge functions (Node.js 24)
 Jira workflow validator  reads issue.properties['prooflock'].allowed and blocks the transition
 ```
 
-Modules: `jira:issuePanel`, `jira:issueContext`, `jira:globalPage`, `jira:projectPage`, `jira:workflowValidator`, `trigger`, `webtrigger`, `rovo:agent` (see `manifest.yml`).
+Modules: `jira:issuePanel`, `jira:issueContext`, `jira:globalPage`, `jira:projectPage`, `jira:workflowValidator`, `trigger`, `webtrigger`, `rovo:agent`, `rovo:mcp`, `rovo:skill` (see `manifest.yml`).
+Creative tool integrations: `figma-plugin/` (Figma Desktop) and `adobe-uxp-plugin/` (Adobe Photoshop UXP).
 The Light-Table follows Jira's Light or Dark theme automatically.
 Design decisions are in [docs/UI_DECISIONS.md](docs/UI_DECISIONS.md).
 
@@ -45,8 +46,8 @@ npm install
 # Type-check and build the Custom UI
 (cd static/light-table && npx tsc --noEmit && npm run build)
 
-# Unit + headless Chrome E2E tests (pixel diff, PDF render + text extraction, ingest validation)
-node --test test/prooflock.test.mjs
+# Unit + headless Chrome E2E tests across all 6 test suites (backend, Rovo, Figma, Photoshop UXP, PDF, pixel diff)
+npm test
 
 # Validate the manifest
 forge lint
@@ -84,4 +85,4 @@ Details: [figma-plugin/README.md](figma-plugin/README.md).
 7. Optional: ask the **ProofLock Auditor** agent in Rovo Chat "Is this campaign ready to publish?".
 
 For the validator, add **PROOFLOCK Publish Gate** to the publish transition of your workflow first.
-For Slack or Teams alerts, follow the recipe in **Connect tools -> Slack & Teams** (native Jira Automation, no app egress).
+Core proofing, pixel diff, PDF rendering, and publish gating run inside Jira Cloud and the browser; optional outbound egress is allowlisted only to Slack, Microsoft Teams, and Google Chat webhooks (`manifest.yml`), alongside the token-authenticated inbound Forge `webtrigger`.

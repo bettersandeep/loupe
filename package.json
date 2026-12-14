@@ -4,7 +4,7 @@
   "license": "MIT",
   "private": true,
   "scripts": {
-    "test": "node --test --test-timeout=25000 test/*.test.mjs"
+    "test": "node --test --test-timeout=25000 test/*.test.mjs static/light-table/test/*.test.mjs"
   },
   "devDependencies": {
     "eslint": "^8.56.0"

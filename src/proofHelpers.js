@@ -130,7 +130,7 @@ export function findUndersizedDisclaimers(blocks) {
       ruleId: 'rule-min-disclaimer-font-size',
       ruleName: `Minimum Legal Disclaimer Font Size (${MIN_DISCLAIMER_FONT_PX}px)`,
       severity: 'blocker',
-      source: 'Brand & Regulatory Compliance Guide §4.3',
+      source: 'Disclaimer Legibility Rule',
       matchedText: `Disclaimer font size is ${b.fontSize}px, below the ${MIN_DISCLAIMER_FONT_PX}px minimum legibility rule`,
       fullBlockText: b.text,
       suggestion: `Increase the disclaimer text to at least ${MIN_DISCLAIMER_FONT_PX}px.`,
@@ -184,6 +184,11 @@ export function validateFreezeZones(zones) {
     if (z.violated !== undefined && typeof z.violated !== 'boolean') {
       throw new Error(`freezeZone ${z.id} violated must be a boolean`);
     }
+    if (z.evaluatedAttachmentId !== undefined && z.evaluatedAttachmentId !== null) {
+      if (typeof z.evaluatedAttachmentId !== 'string' || z.evaluatedAttachmentId.trim().length === 0) {
+        throw new Error(`freezeZone ${z.id} has invalid evaluatedAttachmentId`);
+      }
+    }
     let page = 1;
     if (z.page !== undefined) {
       if (typeof z.page !== 'number' || !Number.isInteger(z.page) || z.page < 1) {
@@ -191,12 +196,17 @@ export function validateFreezeZones(zones) {
       }
       page = z.page;
     }
-    return {
+    const normalized = {
       ...z,
       id: z.id.trim().slice(0, 120),
       label: z.label.trim().slice(0, 160),
       page
     };
+    if (z.evaluatedAttachmentId !== undefined) {
+      normalized.evaluatedAttachmentId =
+        z.evaluatedAttachmentId === null ? null : z.evaluatedAttachmentId.trim().slice(0, 120);
+    }
+    return normalized;
   });
 }
 

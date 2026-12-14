@@ -43,7 +43,7 @@ export const DEFAULT_BRAND_RULES = [
     name: 'No Unsubstantiated Guarantees',
     pattern: 'guaranteed|100%\\s+risk[- ]?free|risk[- ]?free|zero\\s+risk|forever\\s+free|free\\s+forever|0%\\s+forever',
     severity: 'blocker',
-    source: 'Universal Advertising Compliance §2.1',
+    source: BUILT_IN_RULES_SOURCE,
     suggestion: 'Replace absolute claims with factual, verifiable terms.'
   }
 ];
@@ -347,10 +347,14 @@ export async function fetchConfluenceBrandGuidelines() {
       dynamicRules.push({
         id: 'rule-confluence-mandatory',
         name: `Mandatory Disclosures (${primary.title})`,
+        requireTerms: mandatoryTerms.map((term) => ({
+          term,
+          pattern: escapeTermPattern(term)
+        })),
         requirePattern: mandatoryTerms.map(escapeTermPattern).join('|'),
         severity: 'blocker',
         source: `Confluence: "${primary.title}"`,
-        suggestion: `Include mandatory disclosure (${mandatoryTerms.join(' / ')}) per Confluence page "${primary.title}".`
+        suggestion: `Include all mandatory disclosures (${mandatoryTerms.join(', ')}) per Confluence page "${primary.title}".`
       });
     }
 
@@ -426,7 +430,27 @@ export async function auditAndPinBrandViolations(issueKey) {
         }
       }
     }
-    if (rule.requirePattern) {
+    if (Array.isArray(rule.requireTerms) && rule.requireTerms.length > 0) {
+      const allPresent = rule.requireTerms.every(({ pattern }) =>
+        new RegExp(pattern, 'i').test(fullText)
+      );
+      if (!allPresent) {
+        const missingTerms = rule.requireTerms
+          .filter(({ pattern }) => !new RegExp(pattern, 'i').test(fullText))
+          .map(({ term }) => term);
+        findings.push({
+          ruleId: rule.id,
+          ruleName: rule.name,
+          severity: rule.severity,
+          source: rule.source,
+          matchedText: `Missing mandatory disclosure: ${missingTerms.join(', ')}`,
+          fullBlockText: '',
+          suggestion: rule.suggestion,
+          xPct: 50,
+          yPct: 90
+        });
+      }
+    } else if (rule.requirePattern) {
       const reqRx = new RegExp(rule.requirePattern, 'i');
       if (!reqRx.test(fullText)) {
         findings.push({

@@ -44,6 +44,10 @@ const MAX_ATTACHMENT_DATA_BYTES = 10 * 1024 * 1024;
 const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024;
 const ATTACHMENT_ID_RX = /^\d+$/;
 const SHA256_RX = /^[a-f0-9]{64}$/i;
+const UPLOAD_ID_RX = /^[a-zA-Z0-9_-]{8,64}$/;
+const MAX_UPLOAD_CHUNKS = 20;
+const MAX_UPLOAD_CHUNK_CHARS = 300_000;
+const UPLOAD_CHUNK_KEY = (issueKey, uploadId, chunkIndex) => `upload_chunk:${issueKey}:${uploadId}:${chunkIndex}`;
 const WEBHOOK_NOTIFIED_KEY = (issueKey) => `webhook_notified:${issueKey}`;
 
 const resolver = new Resolver();
@@ -335,7 +339,12 @@ resolver.define('saveProofMutations', async (req) => {
       const validComparison =
         attachments.length <= 1 ||
         String(record.baselineAttachmentId || '') !== String(effectiveLatest || '');
-      if (evaluatedMatch && validComparison) {
+      const allZonesEvaluatedForLatest =
+        validatedZones.length === 0 ||
+        validatedZones.every(
+          (z) => Boolean(z.evaluatedAttachmentId) && String(z.evaluatedAttachmentId) === String(effectiveLatest)
+        );
+      if (evaluatedMatch && validComparison && allZonesEvaluatedForLatest) {
         record.pendingVerification = false;
       }
     }
@@ -858,7 +867,7 @@ resolver.define('seedGoldenDemo', async (req) => {
   record.baselineAttachmentId = v1Id;
   record.activeAttachmentId = v2Id;
   record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, [v1Id, v2Id]);
-  record.pendingVerification = false;
+  record.pendingVerification = true;
   record.approvedAt = null;
   record.approvedBy = null;
   record.approvedSha256 = null;
@@ -986,12 +995,68 @@ resolver.define('uploadFixedV3', async (req) => {
   return { ok: true, ...issueInfo, record: hydrated };
 });
 
+async function reassembleUploadChunks(issueKey, uploadId, totalChunks) {
+  if (typeof uploadId !== 'string' || !UPLOAD_ID_RX.test(uploadId)) {
+    throw new Error('uploadId must be 8-64 alphanumeric, hyphen, or underscore characters.');
+  }
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_UPLOAD_CHUNKS) {
+    throw new Error(`totalChunks must be an integer between 1 and ${MAX_UPLOAD_CHUNKS}.`);
+  }
+  const keys = Array.from({ length: totalChunks }, (_, idx) => UPLOAD_CHUNK_KEY(issueKey, uploadId, idx));
+  try {
+    const chunks = await Promise.all(keys.map((key) => kvs.get(key)));
+    for (let i = 0; i < chunks.length; i += 1) {
+      if (typeof chunks[i] !== 'string') {
+        throw new Error(`Missing upload chunk ${i} of ${totalChunks} for upload ${uploadId}.`);
+      }
+    }
+    return chunks.join('');
+  } finally {
+    await Promise.all(
+      keys.map((key) =>
+        kvs.delete(key).catch((err) => {
+          console.warn(`Failed to delete upload chunk ${key}:`, err?.message || err);
+        })
+      )
+    );
+  }
+}
+
+resolver.define('stageUploadChunk', async (req) => {
+  const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+  await assertIssuePermission(issueKey, 'CREATE_ATTACHMENTS');
+
+  const { uploadId, chunkIndex, totalChunks, data } = req.payload || {};
+  if (typeof uploadId !== 'string' || !UPLOAD_ID_RX.test(uploadId)) {
+    throw new Error('uploadId must be 8-64 alphanumeric, hyphen, or underscore characters.');
+  }
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_UPLOAD_CHUNKS) {
+    throw new Error(`totalChunks must be an integer between 1 and ${MAX_UPLOAD_CHUNKS}.`);
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    throw new Error(`chunkIndex must be an integer between 0 and ${totalChunks - 1}.`);
+  }
+  if (typeof data !== 'string' || data.length === 0 || data.length > MAX_UPLOAD_CHUNK_CHARS) {
+    throw new Error(`data must be a non-empty string up to ${MAX_UPLOAD_CHUNK_CHARS} characters.`);
+  }
+
+  await kvs.set(UPLOAD_CHUNK_KEY(issueKey, uploadId, chunkIndex), data);
+  return { ok: true };
+});
+
 resolver.define('uploadProofFile', async (req) => {
   const issueKey = requireIssueKey(req);
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
   await assertIssuePermission(issueKey, 'CREATE_ATTACHMENTS');
 
-  const fileCheck = validateIngestFile(req.payload || {});
+  const payload = req.payload || {};
+  const useChunked = payload.uploadId !== undefined && payload.uploadId !== null;
+  const effectivePayload = useChunked
+    ? { ...payload, base64Data: await reassembleUploadChunks(issueKey, payload.uploadId, payload.totalChunks) }
+    : payload;
+
+  const fileCheck = validateIngestFile(effectivePayload);
   if (!fileCheck.ok) {
     throw new Error(fileCheck.error);
   }
@@ -1046,9 +1111,10 @@ resolver.define('uploadProofFile', async (req) => {
 
 resolver.define('attachCertificate', async (req) => {
   const issueKey = requireIssueKey(req);
-  const { dataUri, sha256 } = req.payload || {};
-  if (!dataUri || typeof dataUri !== 'string') {
-    throw new Error('dataUri is required');
+  const { dataUri, uploadId, totalChunks, sha256 } = req.payload || {};
+  const useChunked = uploadId !== undefined && uploadId !== null;
+  if (!useChunked && (!dataUri || typeof dataUri !== 'string')) {
+    throw new Error('dataUri or uploadId is required');
   }
   let normalizedSha256 = null;
   if (sha256 !== undefined && sha256 !== null && sha256 !== '') {
@@ -1073,7 +1139,10 @@ resolver.define('attachCertificate', async (req) => {
     throw new Error(`Cannot attach certificate while Publish Gate is blocked: ${record.gate?.summary || 'Gate blocked.'}`);
   }
 
-  const cleanedBase64 = dataUri
+  const rawDataUri = useChunked
+    ? await reassembleUploadChunks(issueKey, uploadId, totalChunks)
+    : dataUri;
+  const cleanedBase64 = rawDataUri
     .trim()
     .replace(/^data:image\/png;base64,/i, '')
     .replace(/\s+/g, '');

@@ -1612,7 +1612,7 @@ test('saveProofMutations guards pendingVerification with evaluatedAttachmentId a
     payload: {
       issueKey: 'MKT-70',
       evaluatedAttachmentId: 'v3',
-      freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 4.5, violated: true }]
+      freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 4.5, violated: true, evaluatedAttachmentId: 'v3' }]
     },
     context: {}
   });
@@ -1945,7 +1945,7 @@ test('Fix 1: saveProofMutations initializes baseline/active on fresh issue, refu
     payload: {
       issueKey: 'MKT-120',
       evaluatedAttachmentId: '202',
-      freezeZones: [{ id: 'fz-1', label: 'Legal Footer', xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 6.8, violated: true }]
+      freezeZones: [{ id: 'fz-1', label: 'Legal Footer', xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 6.8, violated: true, evaluatedAttachmentId: '202' }]
     },
     context: {}
   });
@@ -2091,4 +2091,325 @@ test('Fix 3: attachCertificate stores real approvedBy displayName and validated 
   assert.equal(res.record.auditLog[0].actor, 'Jordan Reyes');
   assert.match(res.record.auditLog[0].detail, /Jordan Reyes/);
   assert.match(res.record.auditLog[0].detail, new RegExp(hash.toLowerCase()));
+});
+
+test('Chunked upload: stageUploadChunk + chunked uploadProofFile + chunked attachCertificate reassemble and clean up KVS', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  let perms = { EDIT_ISSUES: true, CREATE_ATTACHMENTS: true };
+  let uploadSeq = 500;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, perms);
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Elena Vance' });
+      if (String(url).endsWith('/attachments')) {
+        uploadSeq += 1;
+        return jsonRes(200, [{ id: String(uploadSeq), filename: 'chunked.png', mimeType: 'image/png', size: 120 }]);
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Permission enforcement on stageUploadChunk.
+  perms = { EDIT_ISSUES: false, CREATE_ATTACHMENTS: true };
+  await assert.rejects(
+    handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 2, data: 'AAAA' },
+      context: {}
+    }),
+    /EDIT_ISSUES/
+  );
+  perms = { EDIT_ISSUES: true, CREATE_ATTACHMENTS: false };
+  await assert.rejects(
+    handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 2, data: 'AAAA' },
+      context: {}
+    }),
+    /CREATE_ATTACHMENTS/
+  );
+
+  // Input validation on stageUploadChunk.
+  perms = { EDIT_ISSUES: true, CREATE_ATTACHMENTS: true };
+  await assert.rejects(
+    handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: 'bad', chunkIndex: 0, totalChunks: 2, data: 'AAAA' },
+      context: {}
+    }),
+    /uploadId/
+  );
+  await assert.rejects(
+    handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 2, totalChunks: 2, data: 'AAAA' },
+      context: {}
+    }),
+    /chunkIndex/
+  );
+  await assert.rejects(
+    handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 21, data: 'AAAA' },
+      context: {}
+    }),
+    /totalChunks/
+  );
+  await assert.rejects(
+    handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 1, data: 'A'.repeat(300_001) },
+      context: {}
+    }),
+    /300000/
+  );
+
+  // Stage 2 chunks for uploadProofFile.
+  const mid = Math.ceil(PNG_B64.length / 2);
+  const part0 = PNG_B64.slice(0, mid);
+  const part1 = PNG_B64.slice(mid);
+  const proofUploadId = 'proof_up_123456';
+  assert.deepEqual(
+    await handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: proofUploadId, chunkIndex: 0, totalChunks: 2, data: part0 },
+      context: {}
+    }),
+    { ok: true }
+  );
+  assert.deepEqual(
+    await handler.stageUploadChunk({
+      payload: { issueKey: 'MKT-150', uploadId: proofUploadId, chunkIndex: 1, totalChunks: 2, data: part1 },
+      context: {}
+    }),
+    { ok: true }
+  );
+  assert.ok(kvsMap.has(`upload_chunk:MKT-150:${proofUploadId}:0`));
+  assert.ok(kvsMap.has(`upload_chunk:MKT-150:${proofUploadId}:1`));
+
+  const uploaded = await handler.uploadProofFile({
+    payload: {
+      issueKey: 'MKT-150',
+      filename: 'hero_chunked.png',
+      mimeType: 'image/png',
+      uploadId: proofUploadId,
+      totalChunks: 2
+    },
+    context: {}
+  });
+  assert.equal(uploaded.ok, true);
+  assert.equal(uploaded.attachment.id, '501');
+  assert.equal(kvsMap.has(`upload_chunk:MKT-150:${proofUploadId}:0`), false, 'chunk 0 must be deleted after reassembly');
+  assert.equal(kvsMap.has(`upload_chunk:MKT-150:${proofUploadId}:1`), false, 'chunk 1 must be deleted after reassembly');
+
+  // Missing chunk throws AND cleans up existing chunks in finally.
+  const partialUploadId = 'partial_up_1234';
+  await handler.stageUploadChunk({
+    payload: { issueKey: 'MKT-150', uploadId: partialUploadId, chunkIndex: 0, totalChunks: 2, data: part0 },
+    context: {}
+  });
+  await assert.rejects(
+    handler.uploadProofFile({
+      payload: {
+        issueKey: 'MKT-150',
+        filename: 'partial.png',
+        mimeType: 'image/png',
+        uploadId: partialUploadId,
+        totalChunks: 2
+      },
+      context: {}
+    }),
+    /Missing upload chunk 1/
+  );
+  assert.equal(kvsMap.has(`upload_chunk:MKT-150:${partialUploadId}:0`), false, 'partial chunk must be cleaned up on failure');
+
+  // Chunked attachCertificate reassembles dataUri, validates PNG magic bytes, and cleans up chunks.
+  const certDataUri = `data:image/png;base64,${PNG_B64}`;
+  const certMid = Math.ceil(certDataUri.length / 2);
+  const certUploadId = 'cert_up_1234567';
+  await handler.stageUploadChunk({
+    payload: { issueKey: 'MKT-150', uploadId: certUploadId, chunkIndex: 0, totalChunks: 2, data: certDataUri.slice(0, certMid) },
+    context: {}
+  });
+  await handler.stageUploadChunk({
+    payload: { issueKey: 'MKT-150', uploadId: certUploadId, chunkIndex: 1, totalChunks: 2, data: certDataUri.slice(certMid) },
+    context: {}
+  });
+  const certHash = 'b'.repeat(64);
+  const certRes = await handler.attachCertificate({
+    payload: { issueKey: 'MKT-150', uploadId: certUploadId, totalChunks: 2, sha256: certHash },
+    context: {}
+  });
+  assert.equal(certRes.ok, true);
+  assert.equal(certRes.record.approvedBy, 'Elena Vance');
+  assert.equal(certRes.record.approvedSha256, certHash);
+  assert.equal(kvsMap.has(`upload_chunk:MKT-150:${certUploadId}:0`), false, 'cert chunk 0 must be deleted');
+  assert.equal(kvsMap.has(`upload_chunk:MKT-150:${certUploadId}:1`), false, 'cert chunk 1 must be deleted');
+});
+
+test('Multi-page PDF pendingVerification stays true when Page 2 zone has stale evaluatedAttachmentId and clears once all zones match', async (t) => {
+  assert.equal(
+    validateFreezeZones([
+      { id: 'z1', label: 'P1', page: 1, evaluatedAttachmentId: 'pdf-2' },
+      { id: 'z2', label: 'P2', page: 2, evaluatedAttachmentId: null }
+    ])[1].evaluatedAttachmentId,
+    null
+  );
+  assert.throws(
+    () => validateFreezeZones([{ id: 'z1', label: 'Bad', evaluatedAttachmentId: 123 }]),
+    /invalid evaluatedAttachmentId/
+  );
+
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([[
+    'proof:MKT-160',
+    {
+      issueKey: 'MKT-160',
+      baselineAttachmentId: '601',
+      activeAttachmentId: '602',
+      pendingVerification: true,
+      freezeZones: [
+        { id: 'fz-p1', label: 'Page 1 Legal', page: 1, xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false, evaluatedAttachmentId: '601' },
+        { id: 'fz-p2', label: 'Page 2 Legal', page: 2, xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false, evaluatedAttachmentId: '601' }
+      ],
+      pins: []
+    }
+  ]]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Samira Patel' });
+      if (String(url).startsWith('/rest/api/3/issue/MKT-160')) {
+        return jsonRes(200, {
+          fields: {
+            summary: 'Multi-page brochure',
+            status: { name: 'In Progress' },
+            project: { key: 'MKT' },
+            attachment: [
+              { id: '601', filename: 'brochure_v1.pdf', mimeType: 'application/pdf', size: 1000, created: '2026-01-01T00:00:00Z' },
+              { id: '602', filename: 'brochure_v2.pdf', mimeType: 'application/pdf', size: 1100, created: '2026-01-02T00:00:00Z' }
+            ]
+          }
+        });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Page 1 evaluated on v2 ('602'), Page 2 still stale ('601'): pendingVerification MUST stay true!
+  const partial = await handler.saveProofMutations({
+    payload: {
+      issueKey: 'MKT-160',
+      evaluatedAttachmentId: '602',
+      freezeZones: [
+        { id: 'fz-p1', label: 'Page 1 Legal', page: 1, xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false, evaluatedAttachmentId: '602' },
+        { id: 'fz-p2', label: 'Page 2 Legal', page: 2, xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false, evaluatedAttachmentId: '601' }
+      ]
+    },
+    context: {}
+  });
+  assert.equal(partial.record.pendingVerification, true, 'stale Page 2 zone must keep pendingVerification true');
+  assert.equal(partial.record.gate.allowed, false);
+
+  // Both pages evaluated on v2 ('602'): pendingVerification clears.
+  const complete = await handler.saveProofMutations({
+    payload: {
+      issueKey: 'MKT-160',
+      evaluatedAttachmentId: '602',
+      freezeZones: [
+        { id: 'fz-p1', label: 'Page 1 Legal', page: 1, xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false, evaluatedAttachmentId: '602' },
+        { id: 'fz-p2', label: 'Page 2 Legal', page: 2, xPct: 5, yPct: 85, wPct: 90, hPct: 10, driftPct: 0, violated: false, evaluatedAttachmentId: '602' }
+      ]
+    },
+    context: {}
+  });
+  assert.equal(complete.record.pendingVerification, false, 'all zones evaluated for v2 clears pendingVerification');
+  assert.equal(complete.record.gate.allowed, true);
+});
+
+test('Confluence MANDATORY rules enforce AND logic across all listed terms and remove invented section citations', async (t) => {
+  const { auditAndPinBrandViolations, DEFAULT_BRAND_RULES, BUILT_IN_RULES_SOURCE } = await importWithForgeMocks(t, 'src/storage.js');
+
+  assert.equal(DEFAULT_BRAND_RULES[0].source, BUILT_IN_RULES_SOURCE);
+  assert.equal(DEFAULT_BRAND_RULES[0].source.includes('§'), false);
+  const undersized = findUndersizedDisclaimers([{ text: 'Member FDIC disclaimer', xPct: 50, yPct: 90, fontSize: 8 }]);
+  assert.equal(undersized[0].source, 'Disclaimer Legibility Rule');
+  assert.equal(undersized[0].source.includes('§'), false);
+
+  const kvsMap = new Map();
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async () => jsonRes(204),
+    requestConfluence: async () => jsonRes(200, {
+      results: [{
+        id: 'pg-and',
+        title: 'NovaCard Brand Guidelines',
+        body: { storage: { value: '<p><strong>MANDATORY:</strong> Member FDIC, variable APR.</p>' } }
+      }]
+    })
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Only 1 of 2 mandatory terms present -> must FAIL.
+  kvsMap.set('proof:MKT-170', { issueKey: 'MKT-170', activeAttachmentId: 'v1' });
+  kvsMap.set('copy:MKT-170:v1', {
+    blocks: [{ text: 'NovaCard Pro $59/mo. Member FDIC.', xPct: 50, yPct: 90 }]
+  });
+  const onlyOne = await auditAndPinBrandViolations('MKT-170');
+  assert.equal(onlyOne.findingCount, 1, 'having only Member FDIC without variable APR must fail MANDATORY AND rule');
+  assert.equal(onlyOne.findings[0].ruleId, 'rule-confluence-mandatory');
+  assert.match(onlyOne.findings[0].matchedText, /variable APR/i);
+  assert.equal(onlyOne.gate.allowed, false);
+
+  // Both mandatory terms present -> must PASS.
+  kvsMap.set('proof:MKT-171', { issueKey: 'MKT-171', activeAttachmentId: 'v1' });
+  kvsMap.set('copy:MKT-171:v1', {
+    blocks: [{ text: 'NovaCard Pro $59/mo. Member FDIC. 19.99% variable APR applies.', xPct: 50, yPct: 90 }]
+  });
+  const both = await auditAndPinBrandViolations('MKT-171');
+  assert.equal(both.findingCount, 0, 'having both Member FDIC and variable APR must pass MANDATORY AND rule');
+  assert.equal(both.gate.allowed, true);
+});
+
+test('seedGoldenDemo starts with pendingVerification true so Publish Gate fails closed immediately', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  let attSeq = 700;
+  const uploadedAttachments = [];
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url).endsWith('/attachments') && opts?.method === 'POST') {
+        attSeq += 1;
+        const att = {
+          id: String(attSeq),
+          filename: attSeq === 701 ? 'novacard_banner_v1.png' : 'novacard_banner_v2_agency.png',
+          mimeType: 'image/png',
+          size: 5000,
+          created: `2026-01-0${attSeq - 700}T00:00:00Z`
+        };
+        uploadedAttachments.push(att);
+        return jsonRes(200, [att]);
+      }
+      if (String(url).startsWith('/rest/api/3/issue/MKT-180')) {
+        return jsonRes(200, {
+          fields: {
+            summary: 'NovaCard Demo',
+            status: { name: 'To Do' },
+            project: { key: 'MKT' },
+            attachment: uploadedAttachments
+          }
+        });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const seeded = await handler.seedGoldenDemo({ payload: { issueKey: 'MKT-180' }, context: {} });
+  assert.equal(seeded.ok, true);
+  assert.equal(seeded.record.pendingVerification, true, 'seeded demo must start pendingVerification: true');
+  assert.equal(seeded.record.gate.allowed, false, 'seeded demo Publish Gate must fail closed immediately');
 });
