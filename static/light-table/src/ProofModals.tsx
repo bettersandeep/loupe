@@ -23,6 +23,7 @@ interface ProofModalsProps {
 
   certPreview: CertificatePreview | null;
   attachingCert: boolean;
+  selfApprovalWarning?: boolean;
   onCloseCert: () => void;
   onDownloadCert: () => void;
   onAttachCert: () => void;
@@ -60,6 +61,7 @@ export default function ProofModals({
   onConfirmPin,
   certPreview,
   attachingCert,
+  selfApprovalWarning = false,
   onCloseCert,
   onDownloadCert,
   onAttachCert
@@ -224,6 +226,11 @@ export default function ProofModals({
                 <dd title={certPreview.sha256}>{certPreview.sha256.slice(0, 16)}...</dd>
               </div>
             </dl>
+            {selfApprovalWarning && (
+              <div className="sod-notice" role="note">
+                Note: uploaded and approved by the same Jira account (enable Strict SoD to block).
+              </div>
+            )}
             <div className="modal-actions">
               <Button
                 variant="default"

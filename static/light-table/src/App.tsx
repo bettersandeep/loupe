@@ -38,6 +38,7 @@ import {
   X
 } from 'lucide-react';
 import type {
+  AuditChainStatus,
   AuditEntry,
   FreezeZone,
   JiraTransition,
@@ -49,16 +50,19 @@ import type {
   ProofStateResponse
 } from './types';
 import {
+  analyzeImageVisualPreflight,
   loadImage,
   evaluateFreezeZones,
   compareProofImages,
   buildDiffHeatmapDataUri,
   computeDataUriSha256,
-  renderCertificatePng
+  renderCertificatePng,
+  type VisualPreflightResult
 } from './pixelDiff';
 // Type-only import: the PDF engine (and its large pdfjs-dist dependency) is loaded lazily
 // with a dynamic import() the first time a PDF attachment is rendered.
 import type { PdfRenderResult } from './pdfEngine';
+import ConfluenceProofCard from './ConfluenceProofCard';
 import ConnectToolsModal from './ConnectToolsModal';
 import IssueContextSidebar from './IssueContextSidebar';
 import ProjectQueue from './ProjectQueue';
@@ -283,12 +287,25 @@ function freezeEvalSig(
     .join('|')}`;
 }
 
+interface ContextInfo {
+  moduleType: string;
+  moduleKey?: string | null;
+  extension?: { type?: string | null } | null;
+  issueKey: string | null;
+  projectKey: string | null;
+}
+
+function isConfluenceMacroContext(ctx: ContextInfo | null | undefined): boolean {
+  return Boolean(
+    ctx &&
+      (ctx.moduleType === 'macro' ||
+        ctx.extension?.type === 'macro' ||
+        ctx.moduleKey === 'prooflock-proof-card')
+  );
+}
+
 export default function App() {
-  const [contextInfo, setContextInfo] = useState<{
-    moduleType: string;
-    issueKey: string | null;
-    projectKey: string | null;
-  } | null>(null);
+  const [contextInfo, setContextInfo] = useState<ContextInfo | null>(null);
   const [selectedIssueKey, setSelectedIssueKey] = useState<string | null>(null);
   const [projectItems, setProjectItems] = useState<ProjectProofItem[]>([]);
   const [state, setState] = useState<ProofStateResponse | null>(null);
@@ -390,6 +407,12 @@ export default function App() {
   const [certPreview, setCertPreview] = useState<CertificatePreview | null>(null);
   const [attachingCert, setAttachingCert] = useState(false);
 
+  // Deterministic visual preflight, pasted-copy audit, audit chain verification, and SoD toggle
+  const [visualPreflight, setVisualPreflight] = useState<VisualPreflightResult | null>(null);
+  const [auditingPastedCopy, setAuditingPastedCopy] = useState(false);
+  const [verifyingChain, setVerifyingChain] = useState(false);
+  const [savingSod, setSavingSod] = useState(false);
+
   // Adding a new Pin
   const [pendingPin, setPendingPin] = useState<{ xPct: number; yPct: number } | null>(null);
   const [pinTitle, setPinTitle] = useState('');
@@ -460,6 +483,7 @@ export default function App() {
     setPendingBox(null);
     setLiveBox(null);
     setCertPreview(null);
+    setVisualPreflight(null);
     setDiffUri(null);
     setDragStart(null);
     setDragCurr(null);
@@ -605,12 +629,12 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const ctx = (await invoke('getContextInfo')) as {
-          moduleType: string;
-          issueKey: string | null;
-          projectKey: string | null;
-        };
+        const ctx = (await invoke('getContextInfo')) as ContextInfo;
         setContextInfo(ctx);
+        if (isConfluenceMacroContext(ctx)) {
+          setLoading(false);
+          return;
+        }
         if (ctx?.projectKey) setResolvedProjectKey(ctx.projectKey);
         if (ctx?.issueKey) {
           setSelectedIssueKey(ctx.issueKey);
@@ -1190,6 +1214,35 @@ export default function App() {
     };
   }, [state, baselineId, activeId, imgCache, pdfPage]);
 
+  // Run deterministic visual preflight automatically whenever the active proof image loads.
+  useEffect(() => {
+    if (!state || !activeId) {
+      setVisualPreflight(null);
+      return;
+    }
+    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    const activeKey = imageCacheKey(activeAtt, pdfPage);
+    const uri = activeKey ? imgCache[activeKey] : undefined;
+    if (!uri) {
+      setVisualPreflight(null);
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const img = await loadImage(uri);
+        if (cancelled) return;
+        setVisualPreflight(analyzeImageVisualPreflight(img));
+      } catch {
+        if (!cancelled) setVisualPreflight(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [state, activeId, imgCache, pdfPage]);
+
   const armSeedOverwriteConfirm = (msg: string) => {
     setConfirmSeedOverwrite(true);
     if (seedConfirmTimerRef.current) clearTimeout(seedConfirmTimerRef.current);
@@ -1321,6 +1374,142 @@ export default function App() {
       showToast(`Audit failed: ${formatError(err)}`, 'error');
     } finally {
       setBusyMsg(null);
+    }
+  };
+
+  const handleAuditPastedCopy = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || !state || !activeId || auditingPastedCopy) return;
+    const issueKey = state.issueKey;
+    const targetAttachmentId = activeId;
+    setAuditingPastedCopy(true);
+    setBusyMsg('Checking brand rules...');
+    try {
+      await enqueueIssueAction(issueKey, async () => {
+        const saved = (await invoke('saveCopyLayers', {
+          issueKey,
+          attachmentId: targetAttachmentId,
+          blocks: [{ text: trimmed, xPct: 50, yPct: 50 }],
+          force: true
+        })) as { ok?: boolean; error?: string; record?: ProofRecord };
+        if (saved?.ok === false) {
+          throw new Error(saved.error || 'Could not save pasted copy.');
+        }
+        if (saved?.record) {
+          if (stateRef.current && stateRef.current.issueKey === issueKey) {
+            stateRef.current = { ...stateRef.current, record: saved.record };
+          }
+          setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev));
+        }
+
+        const res = (await invoke('runBrandAudit', { issueKey })) as {
+          record?: ProofRecord;
+          result?: { findingCount?: number; audited?: boolean; message?: string; guidelineSource?: string };
+        };
+        if (res?.record) {
+          if (stateRef.current && stateRef.current.issueKey === issueKey) {
+            stateRef.current = { ...stateRef.current, record: res.record };
+          }
+          setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
+        }
+        const count = res?.result?.findingCount ?? 0;
+        if (res?.result?.audited === false) {
+          showToast(res.result.message || 'No copy layers available to audit yet.', 'info');
+          return;
+        }
+        showToast(
+          count > 0
+            ? `Brand audit pinned ${count} brand or compliance finding(s).`
+            : `Brand audit passed with 0 findings (${res?.result?.guidelineSource || 'built-in'}).`,
+          count > 0 ? 'error' : 'success'
+        );
+      });
+    } catch (err: unknown) {
+      showToast(`Pasted copy audit failed: ${formatError(err)}`, 'error');
+    } finally {
+      setAuditingPastedCopy(false);
+      setBusyMsg(null);
+    }
+  };
+
+  const handleVerifyAuditChain = async () => {
+    if (!state || verifyingChain) return;
+    const issueKey = state.issueKey;
+    setVerifyingChain(true);
+    try {
+      const res = (await invoke('verifyAuditLedger', { issueKey })) as {
+        ok?: boolean;
+        valid?: boolean;
+        count?: number;
+        brokenIndex?: number | null;
+        auditChain?: AuditChainStatus;
+        error?: string;
+      };
+      if (res?.ok === false && !res.auditChain && typeof res.valid !== 'boolean') {
+        throw new Error(res.error || 'Could not verify audit ledger.');
+      }
+      const chain: AuditChainStatus = res?.auditChain || {
+        valid: Boolean(res?.valid),
+        count: typeof res?.count === 'number' ? res.count : state.record?.auditLog?.length || 0,
+        brokenIndex: typeof res?.brokenIndex === 'number' ? res.brokenIndex : null
+      };
+      if (stateRef.current && stateRef.current.issueKey === issueKey) {
+        stateRef.current = { ...stateRef.current, auditChain: chain };
+      }
+      setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, auditChain: chain } : prev));
+      if (chain.valid) {
+        showToast(`Audit chain verified (${chain.count} entries).`, 'success');
+      } else {
+        showToast(`Audit chain tampered at entry #${(chain.brokenIndex ?? 0) + 1}.`, 'error');
+      }
+    } catch (err: unknown) {
+      showToast(`Verify chain failed: ${formatError(err)}`, 'error');
+    } finally {
+      setVerifyingChain(false);
+    }
+  };
+
+  const handleToggleStrictSod = async (strict: boolean) => {
+    if (!state || savingSod) return;
+    const issueKey = state.issueKey;
+    setSavingSod(true);
+    try {
+      const res = (await invoke('saveSodPolicy', { issueKey, strict })) as {
+        ok?: boolean;
+        strictSod?: boolean;
+        record?: ProofRecord;
+        error?: string;
+      };
+      if (res?.ok === false) {
+        throw new Error(res.error || 'Could not update separation of duties policy.');
+      }
+      const nextStrict = typeof res?.strictSod === 'boolean' ? res.strictSod : strict;
+      if (stateRef.current && stateRef.current.issueKey === issueKey) {
+        stateRef.current = {
+          ...stateRef.current,
+          strictSod: nextStrict,
+          record: res?.record || stateRef.current.record
+        };
+      }
+      setState((prev) =>
+        prev && prev.issueKey === issueKey
+          ? {
+              ...prev,
+              strictSod: nextStrict,
+              record: res?.record || prev.record
+            }
+          : prev
+      );
+      showToast(
+        nextStrict
+          ? 'Strict separation of duties enabled. Uploader self-approval is now blocked.'
+          : 'Strict separation of duties disabled.',
+        'info'
+      );
+    } catch (err: unknown) {
+      showToast(`Policy update failed: ${formatError(err)}`, 'error');
+    } finally {
+      setSavingSod(false);
     }
   };
 
@@ -2058,6 +2247,11 @@ export default function App() {
     contextInfo?.moduleType === 'jira:projectPage';
   const shellClass = isFullPage ? 'studio-shell full-page' : 'studio-shell';
   const toastNode = toast && <Toast msg={toast.msg} tone={toast.tone} />;
+
+  // View 0: Confluence macro proof card
+  if (isConfluenceMacroContext(contextInfo)) {
+    return <ConfluenceProofCard initialIssueKey={contextInfo?.issueKey || null} />;
+  }
 
   // View 1: compact always-visible sidebar (jira:issueContext)
   if (contextInfo?.moduleType === 'jira:issueContext') {
@@ -2814,6 +3008,13 @@ export default function App() {
             linkedIssues={state?.linkedIssues}
             gatedActiveId={gatedActiveId}
             isMultiPagePdf={totalPdfPages > 1}
+            visualPreflight={visualPreflight}
+            hasCopyLayer={Boolean(activeId && (record?.copyLayers?.[activeId]?.blocks?.length || 0) > 0)}
+            auditingPastedCopy={auditingPastedCopy}
+            auditChain={state?.auditChain ?? null}
+            verifyingChain={verifyingChain}
+            strictSod={Boolean(state?.strictSod ?? record?.strictSod)}
+            savingSod={savingSod}
             selectedZoneId={selectedZoneId}
             selectedPinId={selectedPinId}
             replyDrafts={replyDrafts}
@@ -2831,6 +3032,9 @@ export default function App() {
             onCreateLinkedTaskForPin={handleCreateLinkedTaskForPin}
             onReplyDraftChange={(pinId, value) => setReplyDrafts((prev) => ({ ...prev, [pinId]: value }))}
             onAddPinReply={(pinId) => void handleAddPinReply(pinId)}
+            onAuditPastedCopy={(text) => void handleAuditPastedCopy(text)}
+            onVerifyAuditChain={() => void handleVerifyAuditChain()}
+            onToggleStrictSod={(strict) => void handleToggleStrictSod(strict)}
           />
         </div>
       )}
@@ -2854,6 +3058,7 @@ export default function App() {
         onConfirmPin={() => void confirmNewPin()}
         certPreview={certPreview}
         attachingCert={attachingCert}
+        selfApprovalWarning={Boolean(state?.selfApprovalWarning)}
         onCloseCert={() => setCertPreview(null)}
         onDownloadCert={handleDownloadCertificate}
         onAttachCert={() => void handleAttachCertificate()}
