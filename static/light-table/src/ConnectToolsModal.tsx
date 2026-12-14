@@ -240,12 +240,11 @@ const CLOUD_CONNECTORS = [
   'Bitbucket Pipelines'
 ];
 
-// Rule format the Rovo auditor parses from the Confluence brand guide.
+// Rule format the brand auditor parses from the Confluence brand guide.
 const BRAND_RULES = [
   'BANNED: guaranteed, zero risk, 0% forever, risk-free, free forever',
-  'MANDATORY: Member FDIC and variable APR disclosure footer on every asset',
-  'PRICING: NovaCard Pro is $59/mo (retired: $49/mo, $39/mo)',
-  'LEGIBILITY: disclaimer text below 11px is a Compliance Blocker'
+  'MANDATORY: Member FDIC, variable APR',
+  'RETIRED_PRICE: $49/mo, $39/mo'
 ].join('\n');
 
 const DESIGN_PLUGINS = {

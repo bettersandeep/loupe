@@ -26,6 +26,7 @@
   --red-bg: rgba(248, 113, 104, 0.1);
   --amber: #f5cd47;
   --amber-solid: #cf9f02;
+  --amber-bg: rgba(245, 205, 71, 0.12);
   --violet: #9f8fef;
   --violet-solid: #6e5dc6;
   --violet-bg: rgba(159, 143, 239, 0.1);
@@ -68,6 +69,7 @@
   --red-bg: rgba(201, 55, 44, 0.08);
   --amber: #a54800;
   --amber-solid: #cf9f02;
+  --amber-bg: rgba(165, 72, 0, 0.08);
   --violet: #5e4db2;
   --violet-solid: #6e5dc6;
   --violet-bg: rgba(110, 93, 198, 0.08);
@@ -787,6 +789,21 @@ body,
   letter-spacing: 0.03em;
   background: var(--neutral-bg);
   color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tag-pending {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: var(--amber-bg);
+  color: var(--amber);
   white-space: nowrap;
   flex-shrink: 0;
 }
