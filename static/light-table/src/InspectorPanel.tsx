@@ -7,6 +7,7 @@ import { formatShortTime, LinkedIssueBadge, SEVERITY_LABEL, type ToolMode } from
 interface InspectorPanelProps {
   record: ProofRecord | undefined;
   linkedIssues?: Record<string, LinkedIssueInfo>;
+  gatedActiveId?: string | null;
   isMultiPagePdf?: boolean;
   selectedZoneId: string | null;
   selectedPinId: string | null;
@@ -31,6 +32,7 @@ interface InspectorPanelProps {
 export default function InspectorPanel({
   record,
   linkedIssues,
+  gatedActiveId = null,
   isMultiPagePdf = false,
   selectedZoneId,
   selectedPinId,
@@ -51,6 +53,7 @@ export default function InspectorPanel({
   onAddPinReply
 }: InspectorPanelProps) {
   const gate = record?.gate;
+  const pendingVerification = Boolean(record?.pendingVerification || gate?.pendingVerification);
 
   return (
     <aside className="inspector">
@@ -91,6 +94,12 @@ export default function InspectorPanel({
           (record?.freezeZones || []).map((z) => {
             const isSelected = selectedZoneId === z.id;
             const isCreating = creatingTaskFor === `zone:${z.id}`;
+            const zonePage = z.page || 1;
+            const isPendingPage = Boolean(
+              gatedActiveId &&
+                ((z.evaluatedAttachmentId && z.evaluatedAttachmentId !== gatedActiveId) ||
+                  (!z.evaluatedAttachmentId && pendingVerification))
+            );
             return (
               <div
                 key={z.id}
@@ -105,8 +114,17 @@ export default function InspectorPanel({
                     {z.violated ? <TriangleAlert size={13} strokeWidth={2} /> : <Lock size={13} strokeWidth={2} />}
                   </span>
                   <span className="card-title grow">{z.label}</span>
-                  {((z.page && z.page > 1) || isMultiPagePdf) && (
-                    <span className="tag-neutral">p.{z.page || 1}</span>
+                  {isPendingPage ? (
+                    <span
+                      className="tag-pending"
+                      title={`Open page ${zonePage} to verify this Lock Box against the latest version`}
+                    >
+                      Pending p.{zonePage}
+                    </span>
+                  ) : (
+                    ((z.page && z.page > 1) || isMultiPagePdf) && (
+                      <span className="tag-neutral">p.{zonePage}</span>
+                    )
                   )}
                   <Tooltip label="Remove lock box" withArrow>
                     <ActionIcon
@@ -173,7 +191,7 @@ export default function InspectorPanel({
         </h3>
         {(record?.pins || []).length === 0 ? (
           <p className="meta">
-            Press <Kbd size="xs">P</Kbd>, double-click the proof, or run a Rovo audit to add findings.
+            Press <Kbd size="xs">P</Kbd>, double-click the proof, or run a Brand audit to add findings.
           </p>
         ) : (
           (record?.pins || []).map((p, idx) => {

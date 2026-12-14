@@ -232,6 +232,36 @@ function getGatedActiveId(res: ProofStateResponse | null): string | null {
 }
 
 /**
+ * Stages large base64/data-URI payloads in 240k-char chunks via `stageUploadChunk`
+ * to stay comfortably under Forge bridge payload limits.
+ */
+async function stagePayloadIfLarge(
+  issueKey: string,
+  payloadStr: string
+): Promise<{ direct: string } | { uploadId: string; totalChunks: number }> {
+  if (payloadStr.length <= 260_000) {
+    return { direct: payloadStr };
+  }
+  const chunkSize = 240_000;
+  const totalChunks = Math.ceil(payloadStr.length / chunkSize);
+  const uploadId = `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+    const data = payloadStr.slice(chunkIndex * chunkSize, (chunkIndex + 1) * chunkSize);
+    const res = (await invoke('stageUploadChunk', {
+      issueKey,
+      uploadId,
+      chunkIndex,
+      totalChunks,
+      data
+    })) as { ok?: boolean; error?: string } | undefined;
+    if (res?.ok === false) {
+      throw new Error(res.error || `Failed to upload chunk ${chunkIndex + 1} of ${totalChunks}.`);
+    }
+  }
+  return { uploadId, totalChunks };
+}
+
+/**
  * Signature of everything the automatic pixel-diff depends on. Includes image identity keys,
  * content length/tail fingerprints, and every zone's geometry and tolerance.
  */
@@ -1075,7 +1105,8 @@ export default function App() {
         const changed = evaluated.some(
           (ez, idx) =>
             ez.violated !== pageZones[idx]?.violated ||
-            Math.abs((ez.driftPct || 0) - (pageZones[idx]?.driftPct || 0)) > 0.05
+            Math.abs((ez.driftPct || 0) - (pageZones[idx]?.driftPct || 0)) > 0.05 ||
+            pageZones[idx]?.evaluatedAttachmentId !== gatedActiveId
         );
 
         if (changed || pendingVerification) {
@@ -1092,8 +1123,8 @@ export default function App() {
                 return null;
               }
               const latestZones = current.record.freezeZones || [];
-              // Merge drift/violated only onto zones on currentPage whose geometry did not change.
-              // Zones on other PDF pages keep their existing driftPct and violated untouched.
+              // Merge drift/violated/evaluatedAttachmentId only onto zones on currentPage whose geometry did not change.
+              // Zones on other PDF pages keep their existing driftPct, violated, and evaluatedAttachmentId untouched.
               const merged = latestZones.map((lz) => {
                 if ((lz.page || 1) !== currentPage) return lz;
                 const ez = evaluatedById.get(lz.id);
@@ -1107,7 +1138,12 @@ export default function App() {
                 ) {
                   return lz;
                 }
-                return { ...lz, driftPct: ez.driftPct, violated: ez.violated };
+                return {
+                  ...lz,
+                  driftPct: ez.driftPct,
+                  violated: ez.violated,
+                  evaluatedAttachmentId: gatedActiveId
+                };
               });
               return {
                 freezeZones: merged,
@@ -1256,7 +1292,7 @@ export default function App() {
   const handleRunBrandAudit = async () => {
     if (!state) return;
     const issueKey = state.issueKey;
-    setBusyMsg('Rovo is checking the Confluence brand guidelines…');
+    setBusyMsg('Checking brand rules...');
     try {
       await enqueueIssueAction(issueKey, async () => {
         const res = (await invoke('runBrandAudit', { issueKey })) as {
@@ -1276,8 +1312,8 @@ export default function App() {
         }
         showToast(
           count > 0
-            ? `Rovo audit pinned ${count} brand or compliance finding(s).`
-            : `Rovo audit passed with 0 findings (${res?.result?.guidelineSource}).`,
+            ? `Brand audit pinned ${count} brand or compliance finding(s).`
+            : `Brand audit passed with 0 findings (${res?.result?.guidelineSource}).`,
           count > 0 ? 'error' : 'success'
         );
       });
@@ -1315,12 +1351,24 @@ export default function App() {
         reader.readAsDataURL(file);
       });
 
-      const res = (await invoke('uploadProofFile', {
-        issueKey,
-        filename: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        base64Data
-      })) as { ok?: boolean; error?: string };
+      const staged = await stagePayloadIfLarge(issueKey, base64Data);
+      const res = (await invoke(
+        'uploadProofFile',
+        'direct' in staged
+          ? {
+              issueKey,
+              filename: file.name,
+              mimeType: file.type || 'application/octet-stream',
+              base64Data: staged.direct
+            }
+          : {
+              issueKey,
+              filename: file.name,
+              mimeType: file.type || 'application/octet-stream',
+              uploadId: staged.uploadId,
+              totalChunks: staged.totalChunks
+            }
+      )) as { ok?: boolean; error?: string };
 
       if (res?.ok === false) {
         throw new Error(res.error || 'Upload failed.');
@@ -1381,11 +1429,25 @@ export default function App() {
     const targetIssueKey = certPreview.issueKey;
     setAttachingCert(true);
     try {
-      const res = (await invoke('attachCertificate', {
-        issueKey: targetIssueKey,
-        dataUri: certPreview.dataUri,
-        sha256: certPreview.sha256
-      })) as { record?: ProofRecord };
+      const staged = await stagePayloadIfLarge(targetIssueKey, certPreview.dataUri);
+      const res = (await invoke(
+        'attachCertificate',
+        'direct' in staged
+          ? {
+              issueKey: targetIssueKey,
+              dataUri: staged.direct,
+              sha256: certPreview.sha256
+            }
+          : {
+              issueKey: targetIssueKey,
+              uploadId: staged.uploadId,
+              totalChunks: staged.totalChunks,
+              sha256: certPreview.sha256
+            }
+      )) as { ok?: boolean; error?: string; record?: ProofRecord };
+      if (res?.ok === false) {
+        throw new Error(res.error || 'Could not attach certificate.');
+      }
       if (res?.record) {
         setState((prev) =>
           prev && prev.issueKey === targetIssueKey ? { ...prev, record: res.record! } : prev
@@ -1690,11 +1752,18 @@ export default function App() {
             latest.record.baselineAttachmentId === latestGatedId
           );
           const evaluatedById = new Map(evaluatedPageZones.map((z) => [z.id, z]));
-          // Preserve other pages' driftPct and violated untouched.
+          // Preserve other pages' driftPct, violated, and evaluatedAttachmentId untouched.
           nextZones = nextZones.map((z) => {
             if ((z.page || 1) !== latestPage) return z;
             const ez = evaluatedById.get(z.id);
-            return ez ? { ...z, driftPct: ez.driftPct, violated: ez.violated } : z;
+            return ez
+              ? {
+                  ...z,
+                  driftPct: ez.driftPct,
+                  violated: ez.violated,
+                  evaluatedAttachmentId: latestGatedId
+                }
+              : z;
           });
           evaluatedActiveId = latestGatedId;
         }
@@ -2222,7 +2291,7 @@ export default function App() {
               onClick={handleRunBrandAudit}
               disabled={Boolean(busyMsg)}
             >
-              Rovo audit
+              {busyMsg === 'Checking brand rules...' ? 'Checking brand rules...' : 'Brand audit'}
             </Button>
           )}
           {hasDemoV2 && !hasDemoV3 && (
@@ -2743,6 +2812,7 @@ export default function App() {
           <InspectorPanel
             record={record}
             linkedIssues={state?.linkedIssues}
+            gatedActiveId={gatedActiveId}
             isMultiPagePdf={totalPdfPages > 1}
             selectedZoneId={selectedZoneId}
             selectedPinId={selectedPinId}

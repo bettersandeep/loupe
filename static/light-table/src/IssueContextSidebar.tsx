@@ -88,7 +88,7 @@ export default function IssueContextSidebar({
               disabled={Boolean(busyMsg)}
               style={{ flex: 1 }}
             >
-              Rovo audit
+              {busyMsg === 'Checking brand rules...' ? 'Checking brand rules...' : 'Brand audit'}
             </Button>
             {hasV2 && !hasV3 && (
               <Button

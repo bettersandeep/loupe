@@ -48,6 +48,7 @@ export interface FreezeZone {
   driftPct: number;
   violated: boolean;
   baselineAttachmentId: string;
+  evaluatedAttachmentId?: string | null;
   linkedIssueKey?: string | null;
   page?: number;
 }
