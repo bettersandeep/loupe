@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@forge/bridge';
 import { Button, Loader, NativeSelect, TextInput } from '@mantine/core';
 import {
@@ -18,10 +18,15 @@ interface ConfluenceProofCardProps {
   initialIssueKey?: string | null;
 }
 
+/** The backend writes approvedSha256 and logs CERTIFICATE_EXPORTED. The older names stay as fallbacks. */
 function extractSha256FromState(state: ProofStateResponse): string | null {
-  if (state.record?.certificateSha256) return state.record.certificateSha256;
+  const recordSha = state.record?.approvedSha256 || state.record?.certificateSha256;
+  if (recordSha) return recordSha;
   const certEntry = (state.record?.auditLog || []).find(
-    (entry) => entry.action === 'CERTIFICATE_ATTACHED' || /sha-?256/i.test(entry.detail || '')
+    (entry) =>
+      entry.action === 'CERTIFICATE_EXPORTED' ||
+      entry.action === 'CERTIFICATE_ATTACHED' ||
+      /sha-?256/i.test(entry.detail || '')
   );
   if (!certEntry?.detail) return null;
   const match = certEntry.detail.match(/\b([a-f0-9]{16,64})\b/i);
@@ -47,6 +52,8 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
     >
   >({});
 
+  const hydratedKeysRef = useRef<Set<string>>(new Set());
+
   const loadProofs = useCallback(async (isRefresh = false) => {
     if (isRefresh) {
       setRefreshing(true);
@@ -54,6 +61,8 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
       setLoading(true);
     }
     setError(null);
+    hydratedKeysRef.current.clear();
+    setDetailByKey({});
     try {
       const res = (await invoke('listProjectProofs', {})) as {
         items?: ProjectProofItem[];
@@ -71,30 +80,6 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
   useEffect(() => {
     void loadProofs(false);
   }, [loadProofs]);
-
-  useEffect(() => {
-    if (!selectedKey) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = (await invoke('getProofState', { issueKey: selectedKey })) as ProofStateResponse;
-        if (cancelled || !res?.record) return;
-        setDetailByKey((prev) => ({
-          ...prev,
-          [selectedKey]: {
-            freezeZoneCount: (res.record.freezeZones || []).length,
-            certificateSha256: extractSha256FromState(res),
-            auditChain: res.auditChain || null
-          }
-        }));
-      } catch {
-        // Keep list-level summary if single-issue hydration is unavailable
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedKey]);
 
   const issueOptions = useMemo(() => {
     return [
@@ -117,6 +102,33 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
       );
     });
   }, [items, selectedKey, filterText]);
+
+  // The list resolver does not send the audit chain and sometimes omits freezeZoneCount,
+  // so load the full proof state for every visible card once.
+  // ponytail: one getProofState call per visible card; add a batch resolver if pages show many proofs.
+  useEffect(() => {
+    for (const item of visibleItems) {
+      const issueKey = item.issueKey;
+      if (hydratedKeysRef.current.has(issueKey)) continue;
+      hydratedKeysRef.current.add(issueKey);
+      void (async () => {
+        try {
+          const res = (await invoke('getProofState', { issueKey })) as ProofStateResponse;
+          if (!res?.record || !hydratedKeysRef.current.has(issueKey)) return;
+          setDetailByKey((prev) => ({
+            ...prev,
+            [issueKey]: {
+              freezeZoneCount: (res.record.freezeZones || []).length,
+              certificateSha256: extractSha256FromState(res),
+              auditChain: res.auditChain || null
+            }
+          }));
+        } catch {
+          // Keep the list-level summary if single-issue hydration is unavailable.
+        }
+      })();
+    }
+  }, [visibleItems]);
 
   return (
     <div className="confluence-macro">
@@ -178,10 +190,12 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
             const detail = detailByKey[item.issueKey];
             const gateAllowed = item.gate?.allowed;
             const hasGate = typeof gateAllowed === 'boolean';
-            const freezeCount = detail?.freezeZoneCount ?? item.freezeZoneCount ?? 0;
+            // null means "not loaded yet". Never show 0 locks or a verified chain without data.
+            const freezeCount = detail?.freezeZoneCount ?? item.freezeZoneCount ?? null;
             const certSha = detail?.certificateSha256 ?? item.certificateSha256 ?? null;
             const auditChain = detail?.auditChain ?? item.auditChain ?? null;
             const chainTampered = auditChain?.valid === false;
+            const chainVerified = auditChain?.valid === true;
 
             return (
               <article
@@ -226,7 +240,7 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
                   <span className="confluence-metric">
                     <Lock size={12} strokeWidth={1.75} />
                     <span>
-                      <strong className="num">{freezeCount}</strong> Freeze-Magnet
+                      <strong className="num">{freezeCount ?? '-'}</strong> Freeze-Magnet
                       {freezeCount === 1 ? '' : 's'}
                     </span>
                   </span>
@@ -239,23 +253,27 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
                     </span>
                   </span>
 
-                  <span
-                    className={`chain-badge ${chainTampered ? 'tampered' : 'verified'}`}
-                    title={
-                      chainTampered
-                        ? `Audit chain integrity failure at index ${auditChain?.brokenIndex ?? 0}`
-                        : auditChain
-                          ? `Hash-chained audit ledger verified (${auditChain.count} entries)`
-                          : 'Audit chain verified'
-                    }
-                  >
-                    {chainTampered ? (
-                      <ShieldAlert size={11} strokeWidth={2} />
-                    ) : (
-                      <ShieldCheck size={11} strokeWidth={2} />
-                    )}
-                    {chainTampered ? 'Tampered' : 'Verified'}
-                  </span>
+                  {chainVerified || chainTampered ? (
+                    <span
+                      className={`chain-badge ${chainTampered ? 'tampered' : 'verified'}`}
+                      title={
+                        chainTampered
+                          ? `Audit chain integrity failure at index ${auditChain?.brokenIndex ?? 0}`
+                          : `Hash-chained audit ledger verified (${auditChain?.count ?? 0} entries)`
+                      }
+                    >
+                      {chainTampered ? (
+                        <ShieldAlert size={11} strokeWidth={2} />
+                      ) : (
+                        <ShieldCheck size={11} strokeWidth={2} />
+                      )}
+                      {chainTampered ? 'Tampered' : 'Verified'}
+                    </span>
+                  ) : (
+                    <span className="tag-neutral" title="Audit chain status is not loaded yet">
+                      Chain not checked
+                    </span>
+                  )}
                 </div>
 
                 {gateAllowed && certSha && (

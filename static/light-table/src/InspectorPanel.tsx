@@ -107,6 +107,8 @@ export default function InspectorPanel({
   const gate = record?.gate;
   const pendingVerification = Boolean(record?.pendingVerification || gate?.pendingVerification);
   const chainTampered = tamperFrozen || auditChain?.valid === false;
+  // Only a tamper drill keeps a backup of the edited entry. Any other break cannot be restored from here.
+  const drillRestorable = Boolean(record?.tamperDrill);
   const brokenChainIndex = auditChain?.brokenIndex ?? null;
   const openRovoPins = (record?.pins || []).filter((p) => p.authorType === 'rovo' && !p.resolved);
   const auditSourceSummary = summarizeAuditSources(openRovoPins);
@@ -134,6 +136,12 @@ export default function InspectorPanel({
                   ? `SHA-256 chain broken at index ${brokenChainIndex} (entry #${brokenChainIndex + 1}).`
                   : 'SHA-256 chain broken. Run Verify chain to locate the index.'}
               </div>
+              {!drillRestorable && (
+                <div className="tamper-banner-detail">
+                  This break did not come from a tamper drill, so there is no backup to restore. The ledger is not
+                  trustworthy. Investigate the audit log with your Jira admin before you publish.
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -562,7 +570,7 @@ export default function InspectorPanel({
                   Verify chain
                 </Button>
               )}
-              {tamperFrozen
+              {drillRestorable
                 ? onClearTamperDrill && (
                     <Button
                       size="compact-xs"
@@ -575,7 +583,16 @@ export default function InspectorPanel({
                       Restore verified chain
                     </Button>
                   )
-                : onRunTamperDrill && (
+                : chainTampered
+                  ? (
+                      <Tooltip label="No tamper drill backup exists for this break" withArrow>
+                        <span className="chain-badge tampered">
+                          <ShieldAlert size={11} strokeWidth={2} />
+                          Not restorable
+                        </span>
+                      </Tooltip>
+                    )
+                  : onRunTamperDrill && (
                     <Tooltip label="Corrupts one audit entry to prove the SHA-256 chain catches it" withArrow>
                       <Button
                         size="compact-xs"

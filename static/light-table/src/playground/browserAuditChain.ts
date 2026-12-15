@@ -17,6 +17,10 @@ export interface ChainVerdict {
   brokenIndex: number | null;
 }
 
+/**
+ * At a content break, expectedHash is the recomputed entryHash and actualHash is the stored entryHash.
+ * At a link break, expectedHash is the older entry's entryHash (or GENESIS) and actualHash is the stored prevHash.
+ */
 export interface DetailedChainVerdict extends ChainVerdict {
   expectedHash: string | null;
   actualHash: string | null;
@@ -53,34 +57,48 @@ export async function appendHashedAuditEntry(
   return [entry, ...auditLog].slice(0, MAX_AUDIT_ENTRIES);
 }
 
-/** Same rules as verifyAuditChain, plus the stored and recomputed hash at the first broken entry. */
+/**
+ * Same rules as verifyAuditChain, plus the expected and actual hash at the first broken entry.
+ * Unhashed legacy entries are allowed only as the oldest tail of the log. An unhashed entry that is
+ * newer than a hashed entry means someone stripped the hashes, so the chain is broken there.
+ */
 export async function verifyAuditChainDetailed(auditLog: ChainEntry[]): Promise<DetailedChainVerdict> {
   const count = auditLog.length;
-  const broken = (index: number, expectedHash: string | null): DetailedChainVerdict => ({
+  const broken = (index: number, expectedHash: string | null, actualHash: string | null): DetailedChainVerdict => ({
     valid: false,
     count,
     brokenIndex: index,
     expectedHash,
-    actualHash: auditLog[index]?.entryHash ?? null,
+    actualHash,
     brokenEntry: auditLog[index] ?? null
   });
 
+  // Index of the newest unhashed entry seen so far. Every entry older than it must also be unhashed.
+  let firstUnhashedIndex: number | null = null;
+
   for (let i = 0; i < count; i += 1) {
     const entry = auditLog[i];
-    if (!entry || typeof entry !== 'object') return broken(i, null);
+    if (!entry || typeof entry !== 'object') return broken(i, null, null);
     const hasEntryHash = typeof entry.entryHash === 'string' && entry.entryHash.length > 0;
     const hasPrevHash = typeof entry.prevHash === 'string' && entry.prevHash.length > 0;
-    if (!hasEntryHash && !hasPrevHash) continue;
-    if (!hasEntryHash || !hasPrevHash) return broken(i, null);
+    if (!hasEntryHash && !hasPrevHash) {
+      if (firstUnhashedIndex === null) firstUnhashedIndex = i;
+      continue;
+    }
+    if (firstUnhashedIndex !== null) {
+      // A hashed entry is older than an unhashed one: the unhashed entry is the forged link.
+      return broken(firstUnhashedIndex, null, null);
+    }
+    if (!hasEntryHash || !hasPrevHash) return broken(i, null, entry.entryHash ?? null);
 
-    const expectedHash = await hashAuditEntry(entry.prevHash, entry);
-    if (entry.entryHash !== expectedHash) return broken(i, expectedHash);
+    const recomputedHash = await hashAuditEntry(entry.prevHash, entry);
+    if (entry.entryHash !== recomputedHash) return broken(i, recomputedHash, entry.entryHash ?? null);
 
     if (i + 1 < count) {
       const older = auditLog[i + 1];
       const olderHasHash = older && typeof older.entryHash === 'string' && older.entryHash.length > 0;
-      if (olderHasHash && entry.prevHash !== older.entryHash) return broken(i, expectedHash);
-      if (!olderHasHash && entry.prevHash !== 'GENESIS') return broken(i, expectedHash);
+      const expectedPrevHash = olderHasHash ? (older.entryHash as string) : 'GENESIS';
+      if (entry.prevHash !== expectedPrevHash) return broken(i, expectedPrevHash, entry.prevHash ?? null);
     }
   }
   return { valid: true, count, brokenIndex: null, expectedHash: null, actualHash: null, brokenEntry: null };

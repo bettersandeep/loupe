@@ -120,6 +120,11 @@ export function evaluateFreezeZonesFromBuffers(
     const y1 = Math.min(height, Math.ceil(((zone.yPct + zone.hPct) / 100) * height));
     const totalPixels = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
 
+    // A zone that covers no pixels (out of bounds or zero size) cannot prove anything. Fail closed.
+    if (totalPixels === 0) {
+      return { ...zone, driftPct: 100, violated: true, bestShift: { dx: 0, dy: 0 } };
+    }
+
     // Start with the unshifted position so ties keep bestShift at { 0, 0 }.
     let bestChanged = countChangedPixelsAtShift(
       baseData, activeData, width, height, x0, y0, x1, y1, 0, 0, Infinity
@@ -140,7 +145,7 @@ export function evaluateFreezeZonesFromBuffers(
       }
     }
 
-    const driftPct = totalPixels > 0 ? Number(((bestChanged / totalPixels) * 100).toFixed(2)) : 0;
+    const driftPct = Number(((bestChanged / totalPixels) * 100).toFixed(2));
     const tol = zone.tolerancePct ?? 1.5;
     return {
       ...zone,
