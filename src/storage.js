@@ -879,14 +879,21 @@ export async function getGuidelineImpact(projectKey) {
     }
     affected.push({
       issueKey: record.issueKey,
+      summary: record.issueKey,
       approved: Boolean(record.approvedAt),
       publishAllowed: record.gate.allowed,
+      gateAllowed: record.gate.allowed,
+      status: record.approvedAt ? 'Approved (now non-compliant)' : 'Blocked',
+      reason: violatedClauses.map((c) => c.ruleName).join('; '),
       violatedClauses
     });
   }
 
   return {
     projectKey: normalizeProjectKey(projectKey),
+    guideline: {
+      title: (guideline.pages && guideline.pages[0]?.title) || 'Built-in Compliance Rules'
+    },
     guidelineSource: guideline.source,
     guidelinePages: guideline.pages || [],
     checkedCount,
@@ -950,11 +957,26 @@ export async function getComplianceRadar(projectKeys) {
     .slice(0, 5)
     .map(([clause, count]) => ({ clause, count }));
 
+  const meanRevisions = totals.totalProofs > 0 ? Number((revisionSum / totals.totalProofs).toFixed(2)) : 0;
+  const projects = projectBreakdown.map((row) => ({
+    ...row,
+    proofCount: row.totalProofs,
+    meanRevisions
+  }));
+
   return {
+    generatedAt: new Date().toISOString(),
     ...totals,
+    kpis: {
+      blockedProofs: totals.blockedCount,
+      clearedProofs: totals.clearedCount,
+      tamperedChains: totals.tamperedCount,
+      meanRevisions
+    },
     topViolatedClauses,
-    meanRevisions: totals.totalProofs > 0 ? Number((revisionSum / totals.totalProofs).toFixed(2)) : 0,
-    projectBreakdown
+    meanRevisions,
+    projectBreakdown,
+    projects
   };
 }
 
