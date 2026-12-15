@@ -33,7 +33,7 @@ const STEPS: TourStepInfo[] = [
   {
     step: 4,
     title: 'Live prooflock-mcp',
-    hint: 'Send real JSON-RPC 2.0 calls to check-freeze-zones, audit-brand-guidelines and approve-proof-cert.',
+    hint: 'Send real JSON-RPC 2.0 calls to all 6 tools: check-freeze-zones, audit-brand-guidelines, approve-proof-cert, list-open-proofs, get-guideline-impact and verify-audit-chain.',
     actionLabel: 'Open MCP inspector'
   }
 ];

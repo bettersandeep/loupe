@@ -63,6 +63,107 @@ async function loadProductionEngines() {
   return import(dataUrl);
 }
 
+async function loadPlaygroundMcpServer() {
+  const requireFromLightTable = createRequire(path.join(lightTableDir, 'package.json'));
+  const esbuild = requireFromLightTable('esbuild');
+  const bundle = await esbuild.build({
+    stdin: {
+      contents: `
+        export { handleMcpJsonRpc } from './playground/browserMcpServer.ts';
+        export { appendHashedAuditEntry } from './playground/browserAuditChain.ts';
+      `,
+      resolveDir: path.join(lightTableDir, 'src'),
+      loader: 'ts'
+    },
+    bundle: true,
+    format: 'esm',
+    target: 'es2022',
+    write: false,
+    logLevel: 'silent'
+  });
+  const code = bundle.outputFiles[0].text;
+  return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`);
+}
+
+function callMcpTool(handleMcpJsonRpc, store, name, args) {
+  return handleMcpJsonRpc({ jsonrpc: '2.0', id: name, method: 'tools/call', params: { name, arguments: args } }, store);
+}
+
+test('playground prooflock-mcp serves all 6 tools, keeps project tools off the issue chain, and catches tampering', async () => {
+  const { handleMcpJsonRpc, appendHashedAuditEntry } = await loadPlaygroundMcpServer();
+
+  let saved = {
+    auditLog: await appendHashedAuditEntry([], { actor: 'Seeder', action: 'SEEDED_DEMO', detail: 'seed' }),
+    freezeZones: [],
+    pins: [],
+    gate: { allowed: false, summary: 'Blocked' },
+    tamperFrozen: false
+  };
+  const store = {
+    callerAccountId: 'judge',
+    async loadRecord(issueKey) {
+      return issueKey === 'MKT-101' ? structuredClone(saved) : null;
+    },
+    async saveRecord(_issueKey, record) {
+      saved = structuredClone(record);
+      return structuredClone(saved);
+    },
+    async runBrandAudit() {
+      throw new Error('not used in this test');
+    },
+    assertSeparationOfDuties() {},
+    async listOpenProofs(projectKey) {
+      return { projectKey: projectKey || 'MKT', proofs: [{ issueKey: 'MKT-101', summary: 'Banner' }] };
+    },
+    async getGuidelineImpact() {
+      return { ok: true, affected: [{ issueKey: 'MKT-101', summary: 'Banner' }], twgStatus: 'degraded' };
+    }
+  };
+
+  const list = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, store);
+  assert.deepEqual(
+    list.result.tools.map((tool) => tool.name),
+    [
+      'check-freeze-zones',
+      'audit-brand-guidelines',
+      'approve-proof-cert',
+      'list-open-proofs',
+      'get-guideline-impact',
+      'verify-audit-chain'
+    ]
+  );
+
+  const open = await callMcpTool(handleMcpJsonRpc, store, 'list-open-proofs', { projectKey: 'mkt' });
+  assert.equal(open.result.isError, false);
+  assert.equal(open.result.structuredContent.projectKey, 'MKT');
+  assert.equal(open.result.structuredContent.count, 1);
+  assert.equal(saved.auditLog.length, 1, 'A project-scoped tool must not write to an issue audit chain');
+
+  const badProject = await callMcpTool(handleMcpJsonRpc, store, 'list-open-proofs', { projectKey: 'MKT-1' });
+  assert.equal(badProject.result.isError, true);
+
+  const verified = await callMcpTool(handleMcpJsonRpc, store, 'verify-audit-chain', { issueKey: 'MKT-101' });
+  assert.equal(verified.result.structuredContent.valid, true);
+  assert.equal(verified.result.structuredContent.count, 1);
+  assert.equal(saved.auditLog.length, 2);
+  assert.equal(saved.auditLog[0].action, 'MCP_TOOL_INVOKED');
+
+  // Edit the seed entry without re-hashing it. The chain must break exactly there.
+  saved.auditLog[1] = { ...saved.auditLog[1], detail: 'forged' };
+  const tampered = await callMcpTool(handleMcpJsonRpc, store, 'verify-audit-chain', { issueKey: 'MKT-101' });
+  assert.equal(tampered.result.isError, false);
+  assert.equal(tampered.result.structuredContent.valid, false);
+  assert.equal(tampered.result.structuredContent.brokenIndex, 1);
+
+  const impact = await callMcpTool(handleMcpJsonRpc, store, 'get-guideline-impact', { issueKey: 'MKT-101' });
+  assert.equal(impact.result.isError, false);
+  assert.equal(impact.result.structuredContent.affected.length, 1);
+  assert.equal(impact.result.structuredContent.twgStatus, 'degraded');
+
+  const inherited = await callMcpTool(handleMcpJsonRpc, store, '__proto__', { issueKey: 'MKT-101' });
+  assert.equal(inherited.error.code, -32602);
+});
+
 test('pdfEngine.groupTokensIntoBlocks preserves strict reading order on skewed-Y tokens', async () => {
   const { groupTokensIntoBlocks } = await loadProductionEngines();
 

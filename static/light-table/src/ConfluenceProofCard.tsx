@@ -33,7 +33,7 @@ function extractSha256FromState(state: ProofStateResponse): string | null {
   return match ? match[1] : null;
 }
 
-/** Live Confluence macro card showing campaign proof Publish Gate, Freeze-Magnets, SHA-256 stamp, and Audit Chain status. */
+/** Live Confluence macro card showing campaign proof Publish Gate, Lock Boxes, SHA-256 stamp, and Audit Chain status. */
 export default function ConfluenceProofCard({ initialIssueKey = null }: ConfluenceProofCardProps) {
   const [items, setItems] = useState<ProjectProofItem[]>([]);
   const [selectedKey, setSelectedKey] = useState<string>(initialIssueKey || '');
@@ -240,8 +240,8 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
                   <span className="confluence-metric">
                     <Lock size={12} strokeWidth={1.75} />
                     <span>
-                      <strong className="num">{freezeCount ?? '-'}</strong> Freeze-Magnet
-                      {freezeCount === 1 ? '' : 's'}
+                      <strong className="num">{freezeCount ?? '-'}</strong>{' '}
+                      {freezeCount === 1 ? 'Lock Box' : 'Lock Boxes'}
                     </span>
                   </span>
 

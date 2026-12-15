@@ -76,7 +76,7 @@ export default function ProofModals({
         title={
           <span className="modal-title">
             <SquareDashed size={16} strokeWidth={1.75} />
-            New Legal Freeze-Magnet
+            New Lock Box
           </span>
         }
         size={400}
@@ -210,7 +210,7 @@ export default function ProofModals({
                 <dd>{certPreview.issueKey}</dd>
               </div>
               <div>
-                <dt>Verified Freeze-Magnets</dt>
+                <dt>Verified Lock Boxes</dt>
                 <dd>{certPreview.verifiedCount}</dd>
               </div>
               <div>

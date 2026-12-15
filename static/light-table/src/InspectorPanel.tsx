@@ -1,10 +1,15 @@
 import { useState, type MutableRefObject } from 'react';
-import { ActionIcon, Button, Kbd, Switch, Textarea, TextInput, Tooltip } from '@mantine/core';
+import { ActionIcon, Button, Kbd, Menu, Switch, Textarea, TextInput, Tooltip } from '@mantine/core';
 import {
+  BookOpen,
+  Check,
   ChevronDown,
   ChevronRight,
   CircleCheck,
+  Copy,
+  Download,
   Eye,
+  Layers,
   Lock,
   Plus,
   ShieldAlert,
@@ -13,15 +18,29 @@ import {
   Trash2,
   TriangleAlert
 } from 'lucide-react';
-import type { AuditChainStatus, FreezeZone, LinkedIssueInfo, ProofPin, ProofRecord } from './types';
+import type {
+  AuditChainStatus,
+  CampaignContext,
+  FreezeZone,
+  LinkedIssueInfo,
+  LockBoxTemplate,
+  ProofPin,
+  ProofRecord,
+  TeamworkGraphStatus
+} from './types';
 import type { VisualPreflightResult } from './pixelDiff';
+import GuidelineImpactDrawer from './GuidelineImpactDrawer';
 import {
   AUDIT_SOURCE_LABEL,
   classifyAuditSource,
+  copyText,
   formatShortTime,
   LinkedIssueBadge,
+  Lozenge,
   SEVERITY_LABEL,
   summarizeAuditSources,
+  TeamworkGraphDegradedBadge,
+  VERIFY_COMMAND,
   type ToolMode
 } from './shared';
 
@@ -61,9 +80,18 @@ interface InspectorPanelProps {
   onRunTamperDrill?: () => void;
   onClearTamperDrill?: () => void;
   onToggleStrictSod?: (strict: boolean) => void;
+  campaignContext?: CampaignContext | null;
+  twgStatus?: TeamworkGraphStatus;
+  lockBoxTemplates?: LockBoxTemplate[] | null;
+  lockBoxTemplatesError?: string | null;
+  templateBusy?: boolean;
+  onLoadLockBoxTemplates?: () => void;
+  onSaveLockBoxTemplate?: (name: string) => Promise<boolean>;
+  onApplyLockBoxTemplate?: (template: LockBoxTemplate) => void;
+  onDownloadProofImage?: () => void;
 }
 
-/** Right-hand Light-Table inspector: Publish Gate, Visual Preflight, Freeze-Magnets, Pins, and Audit trail. */
+/** Right-hand Light-Table inspector: Publish Gate, Campaign Context, Visual Preflight, Lock Boxes, Pins, and Audit trail. */
 export default function InspectorPanel({
   record,
   linkedIssues,
@@ -99,10 +127,46 @@ export default function InspectorPanel({
   onVerifyAuditChain,
   onRunTamperDrill,
   onClearTamperDrill,
-  onToggleStrictSod
+  onToggleStrictSod,
+  campaignContext = null,
+  twgStatus,
+  lockBoxTemplates = null,
+  lockBoxTemplatesError = null,
+  templateBusy = false,
+  onLoadLockBoxTemplates,
+  onSaveLockBoxTemplate,
+  onApplyLockBoxTemplate,
+  onDownloadProofImage
 }: InspectorPanelProps) {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pastedCopy, setPastedCopy] = useState('');
+  const [impactOpen, setImpactOpen] = useState(false);
+  const [templateFormOpen, setTemplateFormOpen] = useState(false);
+  const [templateName, setTemplateName] = useState('');
+  const [commandCopied, setCommandCopied] = useState(false);
+
+  const twgDegraded = (campaignContext?.twgStatus ?? twgStatus) === 'degraded';
+  const epic = campaignContext?.epic ?? null;
+  const reviewers = campaignContext?.reviewers || [];
+  const brandGuide = campaignContext?.brandGuide ?? null;
+  // Approval is cleared by the backend when a newer proof version arrives, so this is never stale.
+  const approvedSha256 = record?.approvedSha256 || null;
+  const zoneCount = record?.freezeZones?.length || 0;
+
+  const submitTemplate = async () => {
+    if (!onSaveLockBoxTemplate || !templateName.trim()) return;
+    const saved = await onSaveLockBoxTemplate(templateName);
+    if (saved) {
+      setTemplateName('');
+      setTemplateFormOpen(false);
+    }
+  };
+
+  const copyVerifyCommand = async () => {
+    if (await copyText(VERIFY_COMMAND)) {
+      setCommandCopied(true);
+    }
+  };
 
   const gate = record?.gate;
   const pendingVerification = Boolean(record?.pendingVerification || gate?.pendingVerification);
@@ -155,6 +219,101 @@ export default function InspectorPanel({
               onChange={(e) => onToggleStrictSod(e.currentTarget.checked)}
             />
           </div>
+        )}
+        {approvedSha256 && (
+          <div className="card verify-card">
+            <div className="card-title">Verify this certificate offline</div>
+            <div className="meta">
+              Download the verification bundle and proof.png, then run this outside Jira:
+            </div>
+            <code className="verify-command" title={`Certificate SHA-256: ${approvedSha256}`}>
+              {VERIFY_COMMAND}
+            </code>
+            <div className="card-foot">
+              <Button
+                size="compact-xs"
+                variant="subtle"
+                color="gray"
+                leftSection={commandCopied ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={2} />}
+                onClick={() => void copyVerifyCommand()}
+              >
+                {commandCopied ? 'Copied' : 'Copy command'}
+              </Button>
+              {onDownloadProofImage && (
+                <Button
+                  size="compact-xs"
+                  variant="subtle"
+                  color="gray"
+                  leftSection={<Download size={12} strokeWidth={2} />}
+                  onClick={onDownloadProofImage}
+                >
+                  Download proof.png
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section className="inspector-section">
+        <h3 className="section-title">
+          <span>Campaign Context (Teamwork Graph)</span>
+          {record?.issueKey && (
+            <Button
+              size="compact-xs"
+              variant="subtle"
+              color="gray"
+              leftSection={<BookOpen size={12} strokeWidth={2} />}
+              onClick={() => setImpactOpen(true)}
+            >
+              Guideline impact
+            </Button>
+          )}
+        </h3>
+        {twgDegraded && <TeamworkGraphDegradedBadge />}
+        <div className="card">
+          <dl className="context-list">
+            <div>
+              <dt>Campaign epic</dt>
+              <dd>
+                {epic ? (
+                  <span className="context-epic" title={epic.summary}>
+                    <span className="linked-key">{epic.key}</span>
+                    <span className="context-epic-summary">{epic.summary}</span>
+                    {epic.status && <Lozenge status={epic.status} />}
+                  </span>
+                ) : (
+                  <span className="meta">No campaign epic linked</span>
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>Reviewers</dt>
+              <dd>{reviewers.length > 0 ? reviewers.join(', ') : <span className="meta">None assigned</span>}</dd>
+            </div>
+            <div>
+              <dt>Brand Guide</dt>
+              <dd>
+                {brandGuide ? (
+                  <span className="context-epic">
+                    <span className="context-epic-summary" title={brandGuide.title}>
+                      {brandGuide.title}
+                    </span>
+                    {brandGuide.status && <span className="tag-neutral">{brandGuide.status}</span>}
+                  </span>
+                ) : (
+                  <span className="meta">No Confluence Brand Guide found</span>
+                )}
+              </dd>
+            </div>
+          </dl>
+        </div>
+        {record?.issueKey && (
+          <GuidelineImpactDrawer
+            opened={impactOpen}
+            onClose={() => setImpactOpen(false)}
+            issueKey={record.issueKey}
+          />
         )}
       </section>
 
@@ -246,22 +405,111 @@ export default function InspectorPanel({
       <section className="inspector-section">
         <h3 className="section-title">
           <span>
-            Freeze-Magnets <span className="count">{record?.freezeZones?.length || 0}</span>
+            Lock Boxes <span className="count">{zoneCount}</span>
           </span>
-          <Button
-            size="compact-xs"
-            variant="subtle"
-            color="gray"
-            leftSection={<Plus size={12} strokeWidth={2} />}
-            onClick={() => onSetTool('lockbox')}
-          >
-            Draw
-          </Button>
+          <span className="section-actions">
+            {onLoadLockBoxTemplates && (
+              <Menu position="bottom-end" shadow="md" width={240} onOpen={onLoadLockBoxTemplates}>
+                <Menu.Target>
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="gray"
+                    loading={templateBusy}
+                    leftSection={<Layers size={12} strokeWidth={2} />}
+                    rightSection={<ChevronDown size={12} strokeWidth={2} />}
+                  >
+                    Templates
+                  </Button>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  <Menu.Label>Apply template</Menu.Label>
+                  {lockBoxTemplatesError ? (
+                    <Menu.Item disabled title={lockBoxTemplatesError}>
+                      Templates are not available on this site
+                    </Menu.Item>
+                  ) : lockBoxTemplates === null ? (
+                    <Menu.Item disabled>Loading templates...</Menu.Item>
+                  ) : lockBoxTemplates.length === 0 ? (
+                    <Menu.Item disabled>No saved templates yet</Menu.Item>
+                  ) : (
+                    lockBoxTemplates.map((template) => (
+                      <Menu.Item
+                        key={template.id}
+                        disabled={!onApplyLockBoxTemplate}
+                        onClick={() => onApplyLockBoxTemplate?.(template)}
+                      >
+                        {template.name}
+                        {typeof template.zoneCount === 'number' && (
+                          <span className="menu-meta">
+                            {' '}
+                            · {template.zoneCount} {template.zoneCount === 1 ? 'Lock Box' : 'Lock Boxes'}
+                          </span>
+                        )}
+                      </Menu.Item>
+                    ))
+                  )}
+                  {onSaveLockBoxTemplate && (
+                    <>
+                      <Menu.Divider />
+                      <Menu.Item
+                        disabled={zoneCount === 0 || Boolean(lockBoxTemplatesError)}
+                        onClick={() => setTemplateFormOpen(true)}
+                      >
+                        Save as template
+                      </Menu.Item>
+                    </>
+                  )}
+                </Menu.Dropdown>
+              </Menu>
+            )}
+            <Button
+              size="compact-xs"
+              variant="subtle"
+              color="gray"
+              leftSection={<Plus size={12} strokeWidth={2} />}
+              onClick={() => onSetTool('lockbox')}
+            >
+              Draw
+            </Button>
+          </span>
         </h3>
-        {(record?.freezeZones || []).length === 0 ? (
+        {templateFormOpen && onSaveLockBoxTemplate && (
+          <form
+            className="template-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitTemplate();
+            }}
+          >
+            <TextInput
+              size="xs"
+              autoFocus
+              placeholder="Template name, e.g. Credit card banner legal set"
+              aria-label="Lock Box template name"
+              value={templateName}
+              disabled={templateBusy}
+              onChange={(e) => setTemplateName(e.currentTarget.value)}
+              style={{ flex: 1, minWidth: 0 }}
+            />
+            <Button type="submit" size="xs" loading={templateBusy} disabled={!templateName.trim()}>
+              Save
+            </Button>
+            <Button
+              size="xs"
+              variant="subtle"
+              color="gray"
+              disabled={templateBusy}
+              onClick={() => setTemplateFormOpen(false)}
+            >
+              Cancel
+            </Button>
+          </form>
+        )}
+        {zoneCount === 0 ? (
           <p className="meta">
-            Choose <strong>Lock box</strong> (or press <Kbd size="xs">L</Kbd>) and drag over a disclaimer, price,
-            or logo to lock its pixels.
+            Choose <strong>Lock Box</strong> (or press <Kbd size="xs">L</Kbd>) and drag over a disclaimer, price,
+            or logo to lock its pixels. You can also apply a saved template.
           </p>
         ) : (
           (record?.freezeZones || []).map((z) => {
@@ -299,12 +547,12 @@ export default function InspectorPanel({
                       <span className="tag-neutral">p.{zonePage}</span>
                     )
                   )}
-                  <Tooltip label="Remove lock box" withArrow>
+                  <Tooltip label="Remove Lock Box" withArrow>
                     <ActionIcon
                       variant="subtle"
                       color="gray"
                       size="sm"
-                      aria-label="Remove lock box"
+                      aria-label="Remove Lock Box"
                       onClick={(e) => {
                         e.stopPropagation();
                         onDeleteLockBox(z.id);
