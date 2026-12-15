@@ -51,6 +51,8 @@ export interface FreezeZone {
   evaluatedAttachmentId?: string | null;
   linkedIssueKey?: string | null;
   page?: number;
+  /** Pixel shift (within +/- 2px) that gave the lowest drift in the last local diff. */
+  bestShift?: { dx: number; dy: number };
 }
 
 export interface ProofPin {
@@ -67,6 +69,10 @@ export interface ProofPin {
   createdAt: string;
   replies?: PinReply[];
   linkedIssueKey?: string | null;
+  /** Brand rule that produced a Rovo pin. */
+  ruleId?: string;
+  /** Explicit finding source from the backend, when sent. */
+  auditSource?: 'deterministic' | 'semantic';
 }
 
 export interface GateState {
@@ -104,6 +110,8 @@ export interface ProofRecord {
   gate: GateState;
   strictSod?: boolean;
   certificateSha256?: string | null;
+  /** true while a tamper drill has broken the audit chain and frozen the Publish Gate */
+  tamperFrozen?: boolean;
 }
 
 export interface ProofStateResponse {
@@ -115,6 +123,7 @@ export interface ProofStateResponse {
   currentUserName?: string;
   linkedIssues?: Record<string, LinkedIssueInfo>;
   auditChain?: AuditChainStatus;
+  tamperFrozen?: boolean;
   strictSod?: boolean;
   selfApprovalWarning?: boolean;
   error?: string;
@@ -151,26 +160,5 @@ export interface SeedConfluenceResponse {
   };
   /** true when Confluence is unavailable and the built-in rules stay in effect */
   fallback?: boolean;
-  error?: string;
-}
-
-/** Chat providers supported by live webhook alerts. */
-export type WebhookProvider = 'slack' | 'teams' | 'gchat';
-
-/** Display-safe webhook settings returned by getWebhookConfig / saveWebhookConfig. */
-export interface WebhookConfigResponse {
-  ok?: boolean;
-  configured: boolean;
-  enabled: boolean;
-  provider: WebhookProvider | null;
-  maskedUrl: string | null;
-  error?: string;
-}
-
-/** Result of sendTestWebhook. */
-export interface WebhookTestResponse {
-  ok: boolean;
-  status: number;
-  provider: WebhookProvider | null;
   error?: string;
 }

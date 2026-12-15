@@ -1458,70 +1458,24 @@ body,
   color: var(--text-muted);
 }
 
-.webhook-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.webhook-head {
+/* Trust indicator at the top of Connect tools: the app has no outbound fetch hosts. */
+.zero-egress {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-}
-
-.webhook-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--green);
+  border-radius: 6px;
+  background: var(--green-bg);
+  color: var(--green);
+  font-size: 12px;
   font-weight: 600;
-  color: var(--text-strong);
 }
 
-.webhook-note {
-  margin: -4px 0 0;
-}
-
-.webhook-input {
-  font-family: var(--mono);
-  font-size: 11.5px;
-}
-
-.webhook-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.webhook-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-/* Labelled horizontal rule between the webhook section and the Automation recipe. */
-.connect-divider {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-}
-
-.connect-divider::before,
-.connect-divider::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  background: var(--border);
+.zero-egress-detail {
+  font-weight: 400;
+  color: var(--text-subtle);
 }
 
 .cred-stack {
@@ -1921,6 +1875,70 @@ body,
 .chain-badge.tampered {
   background: var(--red-bg);
   color: var(--red);
+}
+
+.audit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.tamper-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--red-solid);
+  border-radius: 6px;
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.tamper-banner > svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.tamper-banner-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.tamper-banner-detail {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.audit-source {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.audit-source.deterministic {
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+
+.audit-source.semantic {
+  background: var(--violet-bg);
+  color: var(--violet);
+}
+
+.audit-source-summary {
+  margin: 0 0 6px;
 }
 
 .confluence-macro {

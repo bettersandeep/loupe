@@ -27,6 +27,46 @@ export const SEVERITY_LABEL: Record<PinSeverity, string> = {
   blocker: 'Blocker'
 };
 
+export type AuditSource = 'deterministic' | 'semantic';
+
+export const AUDIT_SOURCE_LABEL: Record<AuditSource, string> = {
+  deterministic: 'Deterministic Lock',
+  semantic: 'Semantic Check'
+};
+
+/** Fields that tell an audit finding (or the Rovo pin made from it) where it came from. */
+export type AuditFindingLike = { auditSource?: string; ruleId?: string; source?: string };
+
+/**
+ * Classifies an audit finding as a deterministic rule hit (regex, required term, font size)
+ * or a semantic / paraphrase check. The backend can send `auditSource` explicitly.
+ * Without it, a ruleId or source that names "semantic" or "paraphrase" means semantic.
+ */
+export function classifyAuditSource(finding: AuditFindingLike): AuditSource {
+  if (finding.auditSource === 'semantic' || finding.auditSource === 'deterministic') {
+    return finding.auditSource;
+  }
+  const hint = `${finding.ruleId || ''} ${finding.source || ''}`;
+  return /semantic|paraphrase/i.test(hint) ? 'semantic' : 'deterministic';
+}
+
+/** "2 Deterministic Lock, 1 Semantic Check" for a list of audit findings. */
+export function summarizeAuditSources(findings: AuditFindingLike[]): string {
+  let deterministic = 0;
+  let semantic = 0;
+  for (const finding of findings) {
+    if (classifyAuditSource(finding) === 'semantic') {
+      semantic++;
+    } else {
+      deterministic++;
+    }
+  }
+  const parts: string[] = [];
+  if (deterministic > 0) parts.push(`${deterministic} ${AUDIT_SOURCE_LABEL.deterministic}`);
+  if (semantic > 0) parts.push(`${semantic} ${AUDIT_SOURCE_LABEL.semantic}`);
+  return parts.join(', ');
+}
+
 export function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;

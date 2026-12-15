@@ -7,9 +7,7 @@ import {
   Loader,
   Modal,
   SegmentedControl,
-  Switch,
   Tabs,
-  TextInput,
   Tooltip
 } from '@mantine/core';
 import {
@@ -25,18 +23,10 @@ import {
   MessageSquare,
   Plug,
   RefreshCw,
-  Save,
-  Send,
-  Terminal,
-  Trash2,
-  Webhook
+  ShieldCheck,
+  Terminal
 } from 'lucide-react';
-import type {
-  IngestConfigResponse,
-  SeedConfluenceResponse,
-  WebhookConfigResponse,
-  WebhookTestResponse
-} from './types';
+import type { IngestConfigResponse, SeedConfluenceResponse } from './types';
 
 type Notify = (msg: string, tone?: 'info' | 'success' | 'error') => void;
 
@@ -308,246 +298,6 @@ const RECIPE_FULL = [
   `   Message = ${RECIPE_MESSAGE}`
 ].join('\n');
 
-type Feedback = { tone: 'success' | 'danger' | 'warning'; text: string } | null;
-
-const PROVIDER_LABEL = { slack: 'Slack', teams: 'Teams', gchat: 'Google Chat' } as const;
-
-/**
- * "Live Webhook Alerts" section.
- * The raw webhook URL is write-only: it goes to the backend once on save and the backend only
- * ever returns a masked copy. Settings are per Jira project (derived from the issue key).
- */
-function WebhookAlerts({ issueKey, active }: { issueKey: string; active: boolean }) {
-  const [settings, setSettings] = useState<WebhookConfigResponse | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [urlInput, setUrlInput] = useState('');
-  const [enabled, setEnabled] = useState(true);
-  const [busy, setBusy] = useState<'save' | 'test' | 'remove' | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback>(null);
-
-  const applySettings = (res: WebhookConfigResponse) => {
-    setSettings(res);
-    setEnabled(res.configured ? res.enabled : true);
-  };
-
-  // Load once, the first time the Chat alerts tab becomes visible.
-  useEffect(() => {
-    if (!active || settings || loadError) return;
-    let cancelled = false;
-    (invoke('getWebhookConfig', { issueKey }) as Promise<WebhookConfigResponse>)
-      .then((res) => {
-        if (cancelled) return;
-        if (res.ok === false) {
-          setLoadError(res.error || 'Could not load webhook settings.');
-          return;
-        }
-        applySettings(res);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setLoadError(formatError(err));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [active, settings, loadError, issueKey]);
-
-  const disarmRemove = useCallback(() => setConfirmRemove(false), []);
-  useAutoDisarm(confirmRemove, disarmRemove);
-
-  // Shared wrapper: runs one resolver call with a busy flag and turns errors into inline feedback.
-  const executeAction = async (kind: 'save' | 'test' | 'remove', fn: () => Promise<void>) => {
-    setBusy(kind);
-    setFeedback(null);
-    try {
-      await fn();
-    } catch (err: unknown) {
-      setFeedback({ tone: 'danger', text: formatError(err) });
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const configured = Boolean(settings?.configured);
-  const newUrl = urlInput.trim();
-  // Save is useful when a new URL is typed, or when only the switch changed on an existing webhook.
-  const canSave = newUrl.length > 0 || (configured && enabled !== settings?.enabled);
-
-  const onSave = () =>
-    executeAction('save', async () => {
-      const res = (await invoke('saveWebhookConfig', {
-        issueKey,
-        ...(newUrl ? { url: newUrl } : {}),
-        enabled
-      })) as WebhookConfigResponse;
-      if (res.ok === false) {
-        setFeedback({ tone: 'danger', text: res.error || 'Could not save the webhook.' });
-        return;
-      }
-      applySettings(res);
-      setUrlInput('');
-      setFeedback({
-        tone: 'success',
-        text: res.enabled
-          ? 'Webhook saved. Blocked proofs in this project now send an alert.'
-          : 'Webhook saved. Alerts are disabled until you switch them on.'
-      });
-    });
-
-  const onTest = () =>
-    executeAction('test', async () => {
-      const res = (await invoke('sendTestWebhook', { issueKey })) as WebhookTestResponse;
-      setFeedback(
-        res.ok
-          ? { tone: 'success', text: `Test alert delivered to ${res.provider ? PROVIDER_LABEL[res.provider] : 'the channel'}.` }
-          : { tone: 'danger', text: res.error || `Test alert failed (HTTP ${res.status}).` }
-      );
-    });
-
-  const onRemove = () => {
-    if (!confirmRemove) {
-      setConfirmRemove(true);
-      return;
-    }
-    setConfirmRemove(false);
-    void executeAction('remove', async () => {
-      const res = (await invoke('saveWebhookConfig', { issueKey, url: '' })) as WebhookConfigResponse;
-      if (res.ok === false) {
-        setFeedback({ tone: 'danger', text: res.error || 'Could not remove the webhook.' });
-        return;
-      }
-      applySettings(res);
-      setFeedback({ tone: 'success', text: 'Webhook removed. No more alerts are sent.' });
-    });
-  };
-
-  return (
-    <section className="webhook-section">
-      <div className="webhook-head">
-        <span className="webhook-title">
-          <Webhook size={14} strokeWidth={1.75} />
-          Live webhook alerts
-        </span>
-        {settings && (
-          <Badge
-            variant="light"
-            radius="sm"
-            color={configured ? (settings.enabled ? 'teal' : 'yellow') : 'gray'}
-          >
-            {configured
-              ? `Configured (${settings.provider ? PROVIDER_LABEL[settings.provider] : 'Webhook'})${settings.enabled ? '' : ' - disabled'}`
-              : 'Not configured'}
-          </Badge>
-        )}
-      </div>
-      <p className="panel-note webhook-note">
-        Post to a Slack, Microsoft Teams, or Google Chat space when a proof in this project becomes blocked. Each
-        new set of violations sends one alert.
-      </p>
-
-      {!settings && !loadError && (
-        <div className="modal-state">
-          <Loader size="sm" />
-          <span>Loading webhook settings…</span>
-        </div>
-      )}
-      {loadError && (
-        <div className="callout danger">
-          <AlertTriangle size={16} strokeWidth={1.75} />
-          <div>
-            <strong>Could not load webhook settings.</strong>
-            <div>{loadError}</div>
-            <Button size="xs" variant="default" mt={8} onClick={() => setLoadError(null)}>
-              Try again
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {settings && (
-        <>
-          {configured && settings.maskedUrl && (
-            <div>
-              <span className="field-label">Current webhook</span>
-              <div className="cred-row">
-                <code className="cred-value" title={settings.maskedUrl}>
-                  {settings.maskedUrl}
-                </code>
-              </div>
-            </div>
-          )}
-          <TextInput
-            size="sm"
-            label={configured ? 'Replace webhook URL' : 'Webhook URL'}
-            placeholder="https://hooks.slack.com/services/..., https://....webhook.office.com/... or https://chat.googleapis.com/v1/spaces/..."
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.currentTarget.value)}
-            autoComplete="off"
-            spellCheck={false}
-            classNames={{ label: 'field-label', input: 'webhook-input' }}
-          />
-          <div className="webhook-actions">
-            <Switch
-              size="sm"
-              label="Send alerts"
-              checked={enabled}
-              onChange={(e) => setEnabled(e.currentTarget.checked)}
-            />
-            <div className="webhook-buttons">
-              {configured && (
-                <Button
-                  size="compact-sm"
-                  h={28}
-                  variant={confirmRemove ? 'light' : 'default'}
-                  color={confirmRemove ? 'red' : undefined}
-                  loading={busy === 'remove'}
-                  disabled={busy !== null && busy !== 'remove'}
-                  leftSection={<Trash2 size={14} strokeWidth={1.75} />}
-                  onClick={onRemove}
-                >
-                  {confirmRemove ? 'Confirm remove' : 'Remove'}
-                </Button>
-              )}
-              <Button
-                size="compact-sm"
-                h={28}
-                variant="default"
-                loading={busy === 'test'}
-                disabled={!configured || (busy !== null && busy !== 'test')}
-                leftSection={<Send size={14} strokeWidth={1.75} />}
-                onClick={onTest}
-              >
-                Send test alert
-              </Button>
-              <Button
-                size="compact-sm"
-                h={28}
-                loading={busy === 'save'}
-                disabled={!canSave || (busy !== null && busy !== 'save')}
-                leftSection={<Save size={14} strokeWidth={1.75} />}
-                onClick={onSave}
-              >
-                Save webhook
-              </Button>
-            </div>
-          </div>
-        </>
-      )}
-
-      {feedback && (
-        <div className={`callout ${feedback.tone}`}>
-          {feedback.tone === 'success' ? (
-            <CheckCircle2 size={16} strokeWidth={1.75} />
-          ) : (
-            <AlertTriangle size={16} strokeWidth={1.75} />
-          )}
-          <div>{feedback.text}</div>
-        </div>
-      )}
-    </section>
-  );
-}
-
 /**
  * "Connect Tools" modal.
  * Owns its own data: the ingest config is fetched lazily the first time the modal opens
@@ -700,6 +450,11 @@ export default function ConnectToolsModal({
         body: 'studio-modal-body'
       }}
     >
+      <div className="zero-egress" role="note">
+        <ShieldCheck size={16} strokeWidth={2} />
+        <span>Runs on Atlassian - Zero Outbound Egress</span>
+        <span className="zero-egress-detail">Every connection below is inbound. ProofLock sends no data outside Atlassian.</span>
+      </div>
       <Tabs value={tab} onChange={setTab} classNames={{ list: 'connect-tabs', tab: 'connect-tab' }}>
         <Tabs.List>
           <Tabs.Tab value="design" leftSection={<Frame size={14} strokeWidth={1.75} />}>
@@ -822,15 +577,14 @@ export default function ConnectToolsModal({
           )}
         </Tabs.Panel>
 
-        {/* Tab 3: live webhook alerts, then the native Jira Automation recipe (no webhook needed). */}
+        {/* Tab 3: native Jira Automation recipe. ProofLock itself makes no outbound calls. */}
         <Tabs.Panel value="alerts" className="connect-panel">
-          <WebhookAlerts issueKey={issueKey} active={opened && tab === 'alerts'} />
-          <div className="connect-divider">
-            <span>Or use native Jira Automation, with no webhook</span>
-          </div>
           <p className="panel-lead">
+            <span className="tag-neutral">Native Jira Automation</span>
             ProofLock writes its gate result to the <code className="inline-code">prooflock</code> issue property.
-            Create this rule in <em>Project settings → Automation</em> to alert a channel when a proof is blocked.
+            Create this rule in <em>Project settings → Automation</em> to alert a Slack, Microsoft Teams, or Google
+            Chat channel when a proof is blocked. Jira Automation sends the message, so ProofLock makes no outbound
+            call.
           </p>
           <div className="recipe">
             <div className="recipe-step">

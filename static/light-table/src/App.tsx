@@ -75,7 +75,9 @@ import {
   GateBadge,
   ICON,
   Lozenge,
+  summarizeAuditSources,
   Toast,
+  type AuditFindingLike,
   type BoxGeometry,
   type CertificatePreview,
   type CompareMode,
@@ -411,6 +413,7 @@ export default function App() {
   const [visualPreflight, setVisualPreflight] = useState<VisualPreflightResult | null>(null);
   const [auditingPastedCopy, setAuditingPastedCopy] = useState(false);
   const [verifyingChain, setVerifyingChain] = useState(false);
+  const [runningTamperDrill, setRunningTamperDrill] = useState(false);
   const [savingSod, setSavingSod] = useState(false);
 
   // Adding a new Pin
@@ -1350,7 +1353,13 @@ export default function App() {
       await enqueueIssueAction(issueKey, async () => {
         const res = (await invoke('runBrandAudit', { issueKey })) as {
           record?: ProofRecord;
-          result?: { findingCount?: number; audited?: boolean; message?: string; guidelineSource?: string };
+          result?: {
+            findingCount?: number;
+            findings?: AuditFindingLike[];
+            audited?: boolean;
+            message?: string;
+            guidelineSource?: string;
+          };
         };
         if (res?.record) {
           if (stateRef.current && stateRef.current.issueKey === issueKey) {
@@ -1363,9 +1372,10 @@ export default function App() {
           showToast(res.result.message || 'No copy layers available to audit yet.', 'info');
           return;
         }
+        const sourceSummary = summarizeAuditSources(res?.result?.findings || []);
         showToast(
           count > 0
-            ? `Brand audit pinned ${count} brand or compliance finding(s).`
+            ? `Brand audit pinned ${count} finding(s)${sourceSummary ? `: ${sourceSummary}` : ''}.`
             : `Brand audit passed with 0 findings (${res?.result?.guidelineSource}).`,
           count > 0 ? 'error' : 'success'
         );
@@ -1404,7 +1414,13 @@ export default function App() {
 
         const res = (await invoke('runBrandAudit', { issueKey })) as {
           record?: ProofRecord;
-          result?: { findingCount?: number; audited?: boolean; message?: string; guidelineSource?: string };
+          result?: {
+            findingCount?: number;
+            findings?: AuditFindingLike[];
+            audited?: boolean;
+            message?: string;
+            guidelineSource?: string;
+          };
         };
         if (res?.record) {
           if (stateRef.current && stateRef.current.issueKey === issueKey) {
@@ -1417,9 +1433,10 @@ export default function App() {
           showToast(res.result.message || 'No copy layers available to audit yet.', 'info');
           return;
         }
+        const sourceSummary = summarizeAuditSources(res?.result?.findings || []);
         showToast(
           count > 0
-            ? `Brand audit pinned ${count} brand or compliance finding(s).`
+            ? `Brand audit pinned ${count} finding(s)${sourceSummary ? `: ${sourceSummary}` : ''}.`
             : `Brand audit passed with 0 findings (${res?.result?.guidelineSource || 'built-in'}).`,
           count > 0 ? 'error' : 'success'
         );
@@ -1466,6 +1483,57 @@ export default function App() {
       showToast(`Verify chain failed: ${formatError(err)}`, 'error');
     } finally {
       setVerifyingChain(false);
+    }
+  };
+
+  /**
+   * Runs or clears the live tamper drill. The backend corrupts (or restores) one audit entry,
+   * re-verifies the SHA-256 chain, and freezes (or unfreezes) the Publish Gate.
+   * The response carries the new chain status, the frozen flag, and optionally the new record.
+   */
+  const handleTamperDrill = async (action: 'runTamperDrill' | 'clearTamperDrill') => {
+    if (!state || runningTamperDrill) return;
+    const issueKey = state.issueKey;
+    setRunningTamperDrill(true);
+    try {
+      const res = (await invoke(action, { issueKey })) as {
+        ok?: boolean;
+        tamperFrozen?: boolean;
+        valid?: boolean;
+        count?: number;
+        brokenIndex?: number | null;
+        auditChain?: AuditChainStatus;
+        record?: ProofRecord;
+        error?: string;
+      };
+      if (res?.ok === false) {
+        throw new Error(res.error || 'The tamper drill did not run.');
+      }
+      const chain: AuditChainStatus = res?.auditChain || {
+        valid: typeof res?.valid === 'boolean' ? res.valid : action === 'clearTamperDrill',
+        count: typeof res?.count === 'number' ? res.count : state.record?.auditLog?.length || 0,
+        brokenIndex: typeof res?.brokenIndex === 'number' ? res.brokenIndex : null
+      };
+      const tamperFrozen = typeof res?.tamperFrozen === 'boolean' ? res.tamperFrozen : action === 'runTamperDrill';
+      const applyDrill = (prev: ProofStateResponse): ProofStateResponse => ({
+        ...prev,
+        record: res?.record || prev.record,
+        auditChain: chain,
+        tamperFrozen
+      });
+      if (stateRef.current && stateRef.current.issueKey === issueKey) {
+        stateRef.current = applyDrill(stateRef.current);
+      }
+      setState((prev) => (prev && prev.issueKey === issueKey ? applyDrill(prev) : prev));
+      if (tamperFrozen) {
+        showToast(`Tamper detected at chain index ${chain.brokenIndex ?? 0}. Publish Gate frozen.`, 'error');
+      } else {
+        showToast(`Verified chain restored (${chain.count} entries). Publish Gate unfrozen.`, 'success');
+      }
+    } catch (err: unknown) {
+      showToast(`Tamper drill failed: ${formatError(err)}`, 'error');
+    } finally {
+      setRunningTamperDrill(false);
     }
   };
 
@@ -3013,6 +3081,8 @@ export default function App() {
             auditingPastedCopy={auditingPastedCopy}
             auditChain={state?.auditChain ?? null}
             verifyingChain={verifyingChain}
+            tamperFrozen={Boolean(state?.tamperFrozen ?? record?.tamperFrozen)}
+            runningTamperDrill={runningTamperDrill}
             strictSod={Boolean(state?.strictSod ?? record?.strictSod)}
             savingSod={savingSod}
             selectedZoneId={selectedZoneId}
@@ -3034,6 +3104,8 @@ export default function App() {
             onAddPinReply={(pinId) => void handleAddPinReply(pinId)}
             onAuditPastedCopy={(text) => void handleAuditPastedCopy(text)}
             onVerifyAuditChain={() => void handleVerifyAuditChain()}
+            onRunTamperDrill={() => void handleTamperDrill('runTamperDrill')}
+            onClearTamperDrill={() => void handleTamperDrill('clearTamperDrill')}
             onToggleStrictSod={(strict) => void handleToggleStrictSod(strict)}
           />
         </div>
