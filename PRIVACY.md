@@ -34,6 +34,8 @@ PROOFLOCK stores data only in Forge Key-Value Storage (`@forge/kvs`) and in Jira
 | `project_index:<projectKey>` | A list of proofs in a project for the project queue and the Confluence macro. |
 | `sod_policy:<projectKey>` | The Separation of Duties setting for a project. |
 | `ingest_token:<issueKey>` | The per-issue ingest token, stored with `kvs.setSecret()`. |
+| `ingest_config:<issueKey>` | The account ID of the user who created the ingest token, and the creation time. Ingested proofs are attributed to this account for Separation of Duties. |
+| `upload_chunk:<issueKey>:<uploadId>:<chunkIndex>` | Temporary base64 parts of a proof file or certificate image that is too large for one request. The app deletes all parts of an upload when it puts them together, also when the upload fails. Parts of an upload that the browser abandons before the final request stay until the app is uninstalled. |
 | Jira issue property `prooflock` | The current Publish Gate result, used by the workflow validator. |
 | Jira attachments | Proof files and exported approval certificates. |
 | Confluence pages | The optional Brand Guidelines page that the demo can create. |
@@ -41,6 +43,7 @@ PROOFLOCK stores data only in Forge Key-Value Storage (`@forge/kvs`) and in Jira
 ## Personal data
 
 PROOFLOCK stores Atlassian account IDs and display names in review pins and audit entries.
+It also stores the account ID of the uploader, the approver, and the ingest token creator.
 It uses account IDs to enforce Separation of Duties.
 PROOFLOCK does not store email addresses, passwords, phone numbers, or payment data.
 
@@ -63,9 +66,15 @@ Interactive resolvers run as the user and check Jira permissions.
 ## Inbound uploads
 
 The Figma plugin, the Photoshop UXP plugin, and scripts can send proofs to one Forge web trigger (`prooflock-ingest-hook`).
-Each request must include a per-issue 192-bit token.
-The app compares the token in constant time before it reads the payload.
-Only a user with the Jira "Create attachments" permission can get or rotate a token.
+Each request must include a random 192-bit token for one issue.
+The token goes in the `Authorization: Bearer` header, in the `X-ProofLock-Token` header, or in the JSON body.
+The app reads only the token and the issue key before it checks the token.
+It compares SHA-256 digests of the two tokens with a constant-time compare.
+The app decodes and validates the file only after the token is correct.
+A request with a wrong token gets HTTP 401 and changes no data.
+Tokens do not expire.
+A new token replaces the old token immediately.
+Only a user with the Jira "Create attachments" permission can get or replace a token.
 The web trigger accepts files of 3 MB or less and checks the file type from its first bytes.
 
 ## Security

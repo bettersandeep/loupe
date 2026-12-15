@@ -2,11 +2,12 @@ import {
   appendToolInvocationAudit,
   assertIssuePermission,
   assertSeparationOfDuties,
+  fetchLiveActiveProofSha256,
   loadProofRecord,
   saveProofRecord,
   auditAndPinBrandViolations
 } from './storage';
-import { ISSUE_KEY_RX, appendHashedAuditEntry } from './proofHelpers';
+import { ISSUE_KEY_RX, appendHashedAuditEntry, verifyAuditChain } from './proofHelpers';
 
 const MISSING_KEY = { ok: false, error: 'Missing or invalid issueKey. Provide a Jira issue key such as MKT-1.' };
 const ROVO_ACTOR = 'ProofLock Rovo Auditor';
@@ -16,14 +17,10 @@ const TOOL_KEYS = {
   approveProofCertificate: 'approve-proof-cert'
 };
 
-// The agent acts as the calling user. Forge can pass that account in the payload or in the invocation context.
+// The agent acts as the calling user. Only the Forge invocation context is trusted for that account.
+// The payload is model-controlled input, so an accountId in the payload is ignored: it could spoof the approver.
 export function extractCallerAccountId(payload, context) {
-  const raw =
-    payload?.context?.accountId ||
-    payload?.accountId ||
-    context?.principal?.accountId ||
-    context?.accountId ||
-    null;
+  const raw = context?.principal?.accountId || context?.accountId || null;
   return typeof raw === 'string' && raw ? raw : null;
 }
 
@@ -40,11 +37,17 @@ export function extractIssueKey(payload) {
 }
 
 // Wraps an action so the Rovo agent always gets a JSON object, never an unhandled throw.
-// Every call with a valid issueKey is written to the hash-chained audit trail, including refused calls.
-function safeAction(name, fn) {
+// The Jira permission check runs first: a caller without access gets no audit entry, so it cannot write into the chain.
+// Every call from a permitted caller is written to the hash-chained audit trail, including refused calls.
+function safeAction(name, permission, fn) {
   return async (payload, context) => {
     const issueKey = extractIssueKey(payload);
     if (!issueKey) return MISSING_KEY;
+    try {
+      await assertIssuePermission(issueKey, permission);
+    } catch (err) {
+      return { ok: false, issueKey, error: `Could not complete ${name} for ${issueKey}: ${err?.message || err}` };
+    }
     let result;
     try {
       result = await fn(issueKey, payload, context);
@@ -68,8 +71,7 @@ function safeAction(name, fn) {
   };
 }
 
-export const checkFreezeZones = safeAction('checkFreezeZones', async (issueKey) => {
-  await assertIssuePermission(issueKey, 'BROWSE_PROJECTS');
+export const checkFreezeZones = safeAction('checkFreezeZones', 'BROWSE_PROJECTS', async (issueKey) => {
   const record = await loadProofRecord(issueKey);
   const isPending = Boolean(record.pendingVerification);
   const activeId = record.activeAttachmentId ? String(record.activeAttachmentId) : null;
@@ -112,8 +114,7 @@ export const checkFreezeZones = safeAction('checkFreezeZones', async (issueKey) 
   };
 });
 
-export const auditBrandGuidelines = safeAction('auditBrandGuidelines', async (issueKey) => {
-  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+export const auditBrandGuidelines = safeAction('auditBrandGuidelines', 'EDIT_ISSUES', async (issueKey) => {
   const result = await auditAndPinBrandViolations(issueKey);
   return {
     ok: true,
@@ -121,8 +122,7 @@ export const auditBrandGuidelines = safeAction('auditBrandGuidelines', async (is
   };
 });
 
-export const approveProofCertificate = safeAction('approveProofCertificate', async (issueKey, payload, context) => {
-  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+export const approveProofCertificate = safeAction('approveProofCertificate', 'EDIT_ISSUES', async (issueKey, payload, context) => {
   const record = await loadProofRecord(issueKey);
   if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
     return {
@@ -130,6 +130,16 @@ export const approveProofCertificate = safeAction('approveProofCertificate', asy
       issueKey,
       publishAllowed: false,
       error: `No proof found on ${issueKey} yet. Open PROOFLOCK on the issue to upload a proof or seed the demo first.`
+    };
+  }
+  // record.gate already includes the audit chain check. The explicit check keeps the refusal message precise.
+  const chain = verifyAuditChain(record.auditLog);
+  if (!chain.valid) {
+    return {
+      ok: false,
+      issueKey,
+      publishAllowed: false,
+      error: `Cannot approve ${issueKey}. The audit chain is broken at entry ${chain.brokenIndex}.`
     };
   }
   if (!record.gate.allowed) {
@@ -141,19 +151,35 @@ export const approveProofCertificate = safeAction('approveProofCertificate', asy
     };
   }
 
+  let approverAccountId;
   try {
-    await assertSeparationOfDuties(issueKey, record, extractCallerAccountId(payload, context));
+    approverAccountId = await assertSeparationOfDuties(issueKey, record, extractCallerAccountId(payload, context));
   } catch (err) {
     return { ok: false, issueKey, publishAllowed: false, error: err.message };
   }
 
+  // Fail closed: approval binds to the live bytes of the newest Jira proof attachment.
+  let liveSha256;
+  try {
+    liveSha256 = await fetchLiveActiveProofSha256(issueKey, record);
+  } catch (err) {
+    return {
+      ok: false,
+      issueKey,
+      publishAllowed: false,
+      error: `Cannot approve ${issueKey}. Could not verify the current proof attachment: ${err?.message || err}`
+    };
+  }
+
   record.approvedAt = new Date().toISOString();
   record.approvedBy = ROVO_ACTOR;
+  record.approvedByAccountId = approverAccountId;
+  record.approvedSha256 = liveSha256;
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
     at: record.approvedAt,
-    actor: ROVO_ACTOR,
+    actor: approverAccountId ? `${ROVO_ACTOR} (on behalf of ${approverAccountId})` : ROVO_ACTOR,
     action: 'APPROVED_CERTIFICATE',
-    detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins. Publish gate unlocked.`
+    detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins${liveSha256 ? ` (SHA-256: ${liveSha256})` : ''}. Publish gate unlocked.`
   });
 
   await saveProofRecord(issueKey, record, { useApp: false });

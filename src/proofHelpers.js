@@ -175,6 +175,13 @@ export function validateFreezeZones(zones) {
     if (z.hPct !== undefined && z.hPct <= 0) {
       throw new Error(`freezeZone ${z.id} must have hPct > 0`);
     }
+    // A Lock Box must sit fully inside the proof. The small epsilon absorbs float rounding such as 10.1 + 89.9.
+    if (z.xPct !== undefined && z.wPct !== undefined && z.xPct + z.wPct > 100 + 1e-9) {
+      throw new Error(`freezeZone ${z.id} extends past the right edge (xPct + wPct > 100)`);
+    }
+    if (z.yPct !== undefined && z.hPct !== undefined && z.yPct + z.hPct > 100 + 1e-9) {
+      throw new Error(`freezeZone ${z.id} extends past the bottom edge (yPct + hPct > 100)`);
+    }
     if (z.driftPct !== undefined && (typeof z.driftPct !== 'number' || !Number.isFinite(z.driftPct) || z.driftPct < 0)) {
       throw new Error(`freezeZone ${z.id} has invalid driftPct`);
     }
@@ -663,6 +670,15 @@ export function findParaphrasedClaim(text) {
   return null;
 }
 
+// A new proof version voids any earlier approval, so every upload path clears all approval fields.
+export function clearApprovalFields(record) {
+  record.approvedAt = null;
+  record.approvedBy = null;
+  record.approvedByAccountId = null;
+  record.approvedSha256 = null;
+  return record;
+}
+
 export function hashAuditEntry(prevHash, entry) {
   const prev = prevHash ?? 'GENESIS';
   const payload = `${prev}|${entry?.at ?? ''}|${entry?.action ?? ''}|${entry?.actor ?? ''}|${entry?.detail ?? ''}`;
@@ -686,11 +702,15 @@ export function appendHashedAuditEntry(auditLog, { action, actor, detail, at } =
   return [entry, ...list].slice(0, 50);
 }
 
+// The audit log is stored newest first (index 0 is the newest entry).
+// Unhashed legacy entries are allowed only as the oldest tail, from before hashing existed.
+// An unhashed entry that is newer than a hashed entry is an unsigned insert, so the chain fails at that entry.
 export function verifyAuditChain(auditLog) {
   if (!Array.isArray(auditLog) || auditLog.length === 0) {
     return { valid: true, count: 0, brokenIndex: null };
   }
   const n = auditLog.length;
+  let newestUnhashedIndex = null;
   for (let i = 0; i < n; i += 1) {
     const entry = auditLog[i];
     if (!entry || typeof entry !== 'object') {
@@ -699,7 +719,13 @@ export function verifyAuditChain(auditLog) {
     const hasEntryHash = typeof entry.entryHash === 'string' && entry.entryHash.length > 0;
     const hasPrevHash = typeof entry.prevHash === 'string' && entry.prevHash.length > 0;
     if (!hasEntryHash && !hasPrevHash) {
+      if (newestUnhashedIndex === null) {
+        newestUnhashedIndex = i;
+      }
       continue;
+    }
+    if (newestUnhashedIndex !== null) {
+      return { valid: false, count: n, brokenIndex: newestUnhashedIndex };
     }
     if (!hasEntryHash || !hasPrevHash) {
       return { valid: false, count: n, brokenIndex: i };

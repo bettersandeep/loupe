@@ -8,8 +8,10 @@ import {
   appendHashedAuditEntry,
   findParaphrasedClaim,
   findUndersizedDisclaimers,
+  isProofAttachment,
   normalizeProjectKey,
-  sanitizeFilename
+  sanitizeFilename,
+  verifyAuditChain
 } from './proofHelpers';
 
 export const proofKey = (issueKey) => `proof:${issueKey}`;
@@ -17,6 +19,7 @@ const PROOF_KEY = proofKey;
 const COPY_LAYER_KEY = (issueKey, attachmentId) => `copy:${issueKey}:${attachmentId}`;
 const PROJECT_INDEX_KEY = (projectKey) => `project_index:${projectKey}`;
 const INGEST_TOKEN_KEY = (issueKey) => `ingest_token:${issueKey}`;
+const INGEST_CONFIG_KEY = (issueKey) => `ingest_config:${issueKey}`;
 const SOD_POLICY_KEY = (projectKey) => `sod_policy:${projectKey}`;
 
 export async function getSodPolicy(projectKey) {
@@ -26,14 +29,25 @@ export async function getSodPolicy(projectKey) {
   return { strict: Boolean(stored?.strict) };
 }
 
-export async function saveSodPolicy(projectKey, { strict } = {}) {
+// The policy record keeps its own SHA-256 hash-chained audit log, because the policy is project-wide.
+// A save that does not change the setting writes nothing.
+export async function saveSodPolicy(projectKey, { strict } = {}, { actor = 'Jira User' } = {}) {
   const key = normalizeProjectKey(projectKey);
   if (!key) {
     throw new Error('A valid projectKey is required.');
   }
-  const policy = { strict: Boolean(strict) };
-  await kvs.set(SOD_POLICY_KEY(key), policy);
-  return policy;
+  const stored = (await kvs.get(SOD_POLICY_KEY(key))) || {};
+  const nextStrict = Boolean(strict);
+  if (Boolean(stored.strict) === nextStrict) {
+    return { strict: nextStrict, changed: false };
+  }
+  const auditLog = appendHashedAuditEntry(stored.auditLog, {
+    actor,
+    action: 'SOD_POLICY_UPDATED',
+    detail: `Strict separation of duties ${nextStrict ? 'enabled' : 'disabled'} for project ${key}.`
+  });
+  await kvs.set(SOD_POLICY_KEY(key), { strict: nextStrict, auditLog });
+  return { strict: nextStrict, changed: true };
 }
 
 async function fetchCallerAccountId() {
@@ -51,24 +65,31 @@ async function fetchCallerAccountId() {
 // One Separation of Duties check for every approval path (manual certificate and Rovo/MCP agent).
 // An agent acts as the calling user, so the caller's account is the approver.
 // Under strict SoD an unknown approver fails closed.
+// Returns the approver account ID (null when SoD is off and the caller is unknown), so callers can store it.
 export async function assertSeparationOfDuties(issueKey, record, approverAccountId) {
   const { strict } = await getSodPolicy(String(issueKey).split('-')[0]);
-  if (!strict || !record?.uploadedByAccountId) return;
+  if (!strict) return approverAccountId || null;
   const approver = approverAccountId || (await fetchCallerAccountId());
   if (!approver) {
     throw new Error('Separation of duties: the approving account could not be verified, so approval is refused.');
   }
-  if (approver === record.uploadedByAccountId) {
+  if (record?.uploadedByAccountId && approver === record.uploadedByAccountId) {
     throw new Error('Separation of duties: the account that uploaded this proof cannot self-approve it.');
   }
+  return approver;
 }
 
 // Appends a tool-call entry to the hash-chained audit log of an existing proof record.
 // Writes KVS only (the gate does not change), so read-only callers can be audited too.
 // Issues without a proof record are skipped: creating one would put an unrelated issue under the gate.
+// A broken chain is never extended: a new valid hash on top would hide where the tamper is.
 export async function appendToolInvocationAudit(issueKey, { tool, source, actor, onBehalfOf, outcome }) {
   const existing = await kvs.get(PROOF_KEY(issueKey));
   if (!existing) return false;
+  if (!verifyAuditChain(existing.auditLog).valid) {
+    console.warn(`Audit chain on ${issueKey} is broken; MCP_TOOL_INVOKED entry refused.`);
+    return false;
+  }
   existing.auditLog = appendHashedAuditEntry(existing.auditLog, {
     actor: onBehalfOf ? `${actor} (on behalf of ${onBehalfOf})` : actor,
     action: 'MCP_TOOL_INVOKED',
@@ -93,10 +114,60 @@ export async function getIngestToken(issueKey) {
   return null;
 }
 
-export async function setIngestToken(issueKey, token) {
+// The ingest config records who generated the token. Ingested proofs are attributed to that account for Separation of Duties.
+export async function setIngestToken(issueKey, token, createdByAccountId = null) {
   const key = INGEST_TOKEN_KEY(issueKey);
   await kvs.setSecret(key, token);
   await kvs.delete(key).catch(() => {});
+  await kvs.set(INGEST_CONFIG_KEY(issueKey), {
+    createdByAccountId: createdByAccountId || null,
+    createdAt: new Date().toISOString()
+  });
+}
+
+export async function loadIngestConfig(issueKey) {
+  const stored = await kvs.get(INGEST_CONFIG_KEY(issueKey));
+  return stored && typeof stored === 'object' ? stored : {};
+}
+
+// Reads the live Jira attachment list and returns the newest proof attachment ID (certificates excluded).
+// Throws on any Jira error so callers fail closed.
+export async function fetchLatestProofAttachmentId(issueKey, { useApp = false } = {}) {
+  const client = useApp ? api.asApp() : api.asUser();
+  const res = await client.requestJira(route`/rest/api/3/issue/${issueKey}?fields=attachment`);
+  if (!res.ok) {
+    throw new Error(`Could not read the attachments of ${issueKey} (${res.status}).`);
+  }
+  const data = await res.json();
+  const proofAttachments = (data?.fields?.attachment || [])
+    .filter(isProofAttachment)
+    .filter((a) => !String(a.filename || '').startsWith('PROOFLOCK_CERTIFICATE_'))
+    .sort((a, b) => new Date(a.created).getTime() - new Date(b.created).getTime());
+  if (proofAttachments.length === 0) return null;
+  return String(proofAttachments[proofAttachments.length - 1].id);
+}
+
+export async function fetchAttachmentSha256(attachmentId, { useApp = false } = {}) {
+  const client = useApp ? api.asApp() : api.asUser();
+  const res = await client.requestJira(route`/rest/api/3/attachment/content/${attachmentId}`);
+  if (!res.ok) {
+    throw new Error(`Could not read attachment ${attachmentId} (${res.status}).`);
+  }
+  const bytes = Buffer.from(await res.arrayBuffer());
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+// Confirms the verified active proof is still the newest Jira attachment and returns its live SHA-256.
+// Returns null when the record has no active attachment.
+// Throws when Jira cannot be read or a newer unverified proof exists, so callers fail closed.
+export async function fetchLiveActiveProofSha256(issueKey, record, { useApp = false } = {}) {
+  const latestId = await fetchLatestProofAttachmentId(issueKey, { useApp });
+  const activeId = record.activeAttachmentId ? String(record.activeAttachmentId) : null;
+  if (latestId && activeId !== latestId) {
+    throw new Error('A newer proof attachment has not been verified yet.');
+  }
+  if (!activeId) return null;
+  return fetchAttachmentSha256(activeId, { useApp });
 }
 
 export const BUILT_IN_RULES_SOURCE = 'Built-in Brand & Compliance Rules';
@@ -228,6 +299,7 @@ export function defaultProofRecord(issueKey) {
     auditLog: [],
     approvedAt: null,
     approvedBy: null,
+    approvedByAccountId: null,
     approvedSha256: null,
     uploadedByAccountId: null,
     pendingVerification: false,
@@ -244,19 +316,48 @@ export function defaultProofRecord(issueKey) {
   };
 }
 
-export function computeGate(record) {
+// Under strict Separation of Duties, publish also needs an approval from a verified account
+// that is not the uploader. approvedBy is a display name, so the account check uses approvedByAccountId.
+function findStrictSodGap(record, currentSha256) {
+  if (!record.approvedAt || !record.approvedBy) {
+    return 'Strict separation of duties: an independent approval is required';
+  }
+  if (!record.approvedByAccountId || record.approvedByAccountId === record.uploadedByAccountId) {
+    return 'Strict separation of duties: the approval is not from a verified account other than the uploader';
+  }
+  if (record.approvedSha256 && currentSha256 && record.approvedSha256 !== currentSha256) {
+    return 'The approved SHA-256 does not match the current proof attachment';
+  }
+  return null;
+}
+
+// strictSod and currentSha256 are only known on publish paths (transition, workflow validator).
+// Approval paths call this without them, because an approval cannot depend on itself.
+export function computeGate(record, { strictSod = false, currentSha256 = null } = {}) {
   const violatedZones = (record.freezeZones || []).filter((z) => z.violated);
   const openBlockers = (record.pins || []).filter(
     (p) => !p.resolved && p.severity === 'blocker'
   );
   const pending = Boolean(record.pendingVerification);
   const tamperFrozen = record.tamperFrozen === true;
+  const chain = verifyAuditChain(record.auditLog);
+  const sodGap = strictSod ? findStrictSodGap(record, currentSha256) : null;
   const allowed =
-    !tamperFrozen && violatedZones.length === 0 && openBlockers.length === 0 && !pending;
+    !tamperFrozen &&
+    chain.valid &&
+    !sodGap &&
+    violatedZones.length === 0 &&
+    openBlockers.length === 0 &&
+    !pending;
 
   const reasons = [];
   if (tamperFrozen) {
     reasons.push('Audit chain tamper detected, Publish Gate frozen until the verified SHA-256 chain is restored');
+  } else if (!chain.valid) {
+    reasons.push(`Audit chain broken at entry ${chain.brokenIndex}`);
+  }
+  if (sodGap) {
+    reasons.push(sodGap);
   }
   if (pending) {
     reasons.push('New attachment pending Lock Box verification');
@@ -342,27 +443,42 @@ export async function saveProofRecord(issueKey, record, { useApp = false, projec
   return record;
 }
 
+// Decodes the HTML entities that Confluence storage format uses for plain text.
+// &amp; is decoded last, so "&amp;lt;" becomes the text "&lt;" and not "<".
+export function decodeHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+// The exact seeded page title wins. The keyword search over recent pages is only a fallback,
+// so an unrelated "Legal" or "Policy" page cannot replace the real Brand Guide.
+async function findBrandGuidePages() {
+  const exactRes = await api.asUser().requestConfluence(
+    route`/wiki/api/v2/pages?title=${SEEDED_BRAND_GUIDE_TITLE}&status=current&body-format=storage`
+  );
+  if (exactRes.ok) {
+    const exactData = await exactRes.json();
+    const exactPages = (exactData.results || []).filter((p) => p.title === SEEDED_BRAND_GUIDE_TITLE);
+    if (exactPages.length > 0) return exactPages;
+  }
+  const res = await api.asUser().requestConfluence(
+    route`/wiki/api/v2/pages?status=current&limit=50&body-format=storage`
+  );
+  if (!res.ok) return [];
+  const data = await res.json();
+  return (data.results || []).filter((p) =>
+    /brand|guideline|compliance|marketing|legal|policy/i.test(p.title || '')
+  );
+}
+
 export async function fetchConfluenceBrandGuidelines() {
   try {
-    const res = await api.asUser().requestConfluence(
-      route`/wiki/api/v2/pages?status=current&limit=50&body-format=storage`
-    );
-    if (!res.ok) {
-      return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
-    }
-    const data = await res.json();
-    let pages = (data.results || []).filter((p) =>
-      /brand|guideline|compliance|marketing|legal|policy/i.test(p.title || '')
-    );
-    if (pages.length === 0) {
-      const exactRes = await api.asUser().requestConfluence(
-        route`/wiki/api/v2/pages?title=${SEEDED_BRAND_GUIDE_TITLE}&status=current&body-format=storage`
-      );
-      if (exactRes.ok) {
-        const exactData = await exactRes.json();
-        pages = exactData.results || [];
-      }
-    }
+    const pages = await findBrandGuidePages();
     if (pages.length === 0) {
       return { source: BUILT_IN_RULES_SOURCE, pages: [], rules: DEFAULT_BRAND_RULES };
     }
@@ -371,8 +487,8 @@ export async function fetchConfluenceBrandGuidelines() {
     const withLineBreaks = html
       .replace(/<li\b[^>]*>/gi, '\n- ')
       .replace(/<\/?(?:p|li|div|h[1-6]|tr|br)\b[^>]*>/gi, '\n');
-    const plain = withLineBreaks
-      .replace(/<[^>]+>/g, ' ')
+    const withoutTags = withLineBreaks.replace(/<[^>]+>/g, ' ');
+    const plain = decodeHtmlEntities(withoutTags)
       .replace(/[ \t]+/g, ' ')
       .replace(/\n+/g, '\n')
       .trim();

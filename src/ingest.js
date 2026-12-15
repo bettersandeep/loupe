@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import {
   getIngestToken,
+  loadIngestConfig,
   loadProofRecord,
   saveCopyLayer,
   saveProofRecord,
@@ -8,6 +10,7 @@ import {
 } from './storage';
 import {
   appendHashedAuditEntry,
+  clearApprovalFields,
   normalizeProofMime,
   parseIngestAuth,
   parseRawIngestAuth,
@@ -118,36 +121,28 @@ export async function handler(req) {
       await saveCopyLayer(issueKey, attachmentId, copyBlocks);
     }
 
-    const record = await loadProofRecord(issueKey);
+    const [record, ingestConfig] = await Promise.all([loadProofRecord(issueKey), loadIngestConfig(issueKey)]);
     if (!record.baselineAttachmentId) {
       record.baselineAttachmentId = attachmentId;
     }
     record.activeAttachmentId = attachmentId;
-    record.uploadedByAccountId = null;
+    // The token holder is the uploader for Separation of Duties. Tokens from before attribution existed
+    // get a fixed marker, never null, so the strict SoD check always has an uploader to compare against.
+    record.uploadedByAccountId = ingestConfig.createdByAccountId || 'external-ingest';
     record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, attachmentId);
     record.pendingVerification = (record.freezeZones || []).length > 0;
-    record.approvedAt = null;
-    record.approvedBy = null;
+    clearApprovalFields(record);
     record.auditLog = appendHashedAuditEntry(record.auditLog, {
       actor: source,
       action: 'INGESTED_EXTERNAL',
       detail: `Ingested ${filename} from ${source}${copyBlockCount > 0 ? ` with ${copyBlockCount} text layer(s)` : ''}.`
     });
 
-    const saved = await saveProofRecord(issueKey, record, { useApp: true });
+    await saveProofRecord(issueKey, record, { useApp: true });
 
-    return jsonResponse(
-      200,
-      {
-        ok: true,
-        issueKey,
-        attachmentId,
-        filename,
-        copyBlockCount,
-        gate: saved.gate
-      },
-      'OK'
-    );
+    // The caller holds only an ingest token, so the response carries no gate or record state.
+    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+    return jsonResponse(200, { ok: true, issueKey, attachmentId, sha256 }, 'OK');
   } catch (err) {
     console.error('PROOFLOCK ingest error:', err);
     return jsonResponse(

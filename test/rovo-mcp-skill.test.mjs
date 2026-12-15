@@ -142,7 +142,7 @@ function parseFrontmatter(markdown) {
   return { fields, body };
 }
 
-test('manifest.yml declares rovo:agent, rovo:mcp, rovo:skill, and valid app.rovo metadata', () => {
+test('manifest.yml declares rovo:agent, rovo:mcp, rovo:skill, no app.rovo, and only local icons', () => {
   const manifest = fs.readFileSync(MANIFEST_PATH, 'utf8');
 
   const agentBlock = getYamlBlock(manifest, '  rovo:agent:');
@@ -161,23 +161,16 @@ test('manifest.yml declares rovo:agent, rovo:mcp, rovo:skill, and valid app.rovo
   assert.match(skillBlock, /dir:\s*skills\/proof-compliance-audit/);
   assert.deepEqual(extractListUnderKey(skillBlock, 'tools'), EXPECTED_TOOLS);
 
-  const appRovoBlock = getYamlBlock(manifest, '  rovo:');
-  const tag = extractScalarOrFoldedField(appRovoBlock, 'tag');
-  assert.ok(tag.length > 0 && tag.length <= 8, `app.rovo.tag must be 1..8 chars, got ${tag.length}`);
+  // @forge/manifest rejects an app.rovo property, so the app block must not declare one.
+  assert.equal(/^  rovo:\s*$/m.test(getYamlBlock(manifest, 'app:')), false, 'app.rovo must not exist');
 
-  const keywords = extractListUnderKey(appRovoBlock, 'keywords');
-  assert.ok(keywords.length > 0, 'app.rovo.keywords must be non-empty');
-  const keywordsTotalChars = keywords.join('').length;
-  assert.ok(
-    keywordsTotalChars <= 50,
-    `app.rovo.keywords total length must be <= 50 chars, got ${keywordsTotalChars}`
-  );
-
-  const description = extractScalarOrFoldedField(appRovoBlock, 'description');
-  assert.ok(
-    description.length > 0 && description.length <= 100,
-    `app.rovo.description must be 1..100 chars, got ${description.length}`
-  );
+  // Icons come from the bundled resource, never from a remote URL.
+  const iconValues = [...manifest.matchAll(/^\s+icon:\s*(.+?)\s*$/gm)].map((m) => m[1]);
+  assert.equal(iconValues.length, 3);
+  for (const icon of iconValues) {
+    assert.equal(icon, 'resource:main;icon.svg');
+  }
+  assert.ok(fs.existsSync(path.join(ROOT, 'static/light-table/public/icon.svg')), 'icon.svg must ship in the main resource');
 
   assert.equal(manifest.includes('read:chat:rovo'), false, 'unused read:chat:rovo scope should be removed');
 });
@@ -347,28 +340,28 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
   });
 
   // Default (strict: false) allows solo approval by uploader.
-  const soloOk = await rovo.approveProofCertificate({
-    issueKey: 'MKT-13',
-    context: { accountId: 'acct-uploader' }
-  });
+  const soloOk = await rovo.approveProofCertificate(
+    { issueKey: 'MKT-13' },
+    { principal: { accountId: 'acct-uploader' } }
+  );
   assert.equal(soloOk.ok, true);
   assert.equal(soloOk.publishAllowed, true);
 
   // Strict SoD blocks self-approval by uploader.
   kvsMap.set('sod_policy:MKT', { strict: true });
-  const selfBlocked = await rovo.approveProofCertificate({
-    issueKey: 'MKT-13',
-    context: { accountId: 'acct-uploader' }
-  });
+  const selfBlocked = await rovo.approveProofCertificate(
+    { issueKey: 'MKT-13' },
+    { principal: { accountId: 'acct-uploader' } }
+  );
   assert.equal(selfBlocked.ok, false);
   assert.equal(selfBlocked.publishAllowed, false);
-  assert.match(selfBlocked.error, /Separation of duties/);
+  assert.match(selfBlocked.error, /cannot self-approve/);
 
   // Strict SoD allows a different reviewer account.
-  const secondUserOk = await rovo.approveProofCertificate({
-    issueKey: 'MKT-13',
-    context: { accountId: 'acct-reviewer-2' }
-  });
+  const secondUserOk = await rovo.approveProofCertificate(
+    { issueKey: 'MKT-13' },
+    { principal: { accountId: 'acct-reviewer-2' } }
+  );
   assert.equal(secondUserOk.ok, true);
   assert.equal(secondUserOk.publishAllowed, true);
 });
@@ -443,7 +436,7 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
 
   const toolEntries = () => kvsMap.get('proof:MCP-1').auditLog.filter((e) => e.action === 'MCP_TOOL_INVOKED');
 
-  await rovo.checkFreezeZones({ issueKey: 'MCP-1', context: { accountId: 'acct-a' } });
+  await rovo.checkFreezeZones({ issueKey: 'MCP-1' }, { accountId: 'acct-a' });
   assert.equal(toolEntries().length, 1);
   assert.equal(toolEntries()[0].actor, 'ProofLock Rovo Auditor (on behalf of acct-a)');
   assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=check-freeze-zones outcome=ok');
@@ -454,7 +447,7 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
 
   // Refused calls are logged too.
   perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: false };
-  const denied = await rovo.approveProofCertificate({ issueKey: 'MCP-1', context: { accountId: 'acct-a' } });
+  const denied = await rovo.approveProofCertificate({ issueKey: 'MCP-1' }, { accountId: 'acct-a' });
   assert.equal(denied.ok, false);
   assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=approve-proof-cert outcome=refused');
 
@@ -467,8 +460,9 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
   const unknownApprover = await rovo.approveProofCertificate({ issueKey: 'MCP-1' });
   assert.equal(unknownApprover.ok, false);
   assert.match(unknownApprover.error, /Separation of duties: the approving account could not be verified/);
-  const reviewer = await rovo.approveProofCertificate({ issueKey: 'MCP-1', context: { accountId: 'acct-reviewer' } });
+  const reviewer = await rovo.approveProofCertificate({ issueKey: 'MCP-1' }, { principal: { accountId: 'acct-reviewer' } });
   assert.equal(reviewer.ok, true);
+  assert.equal(kvsMap.get('proof:MCP-1').approvedByAccountId, 'acct-reviewer');
 
   assert.equal(toolEntries().length, 6, 'one audit entry per tool call');
   assert.equal(verifyAuditChain(kvsMap.get('proof:MCP-1').auditLog).valid, true, 'tool-call entries keep the hash chain valid');
@@ -476,4 +470,46 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
   // Issues without a proof record are not put under the gate by a read-only call.
   await rovo.checkFreezeZones({ issueKey: 'MCP-404' });
   assert.equal(kvsMap.has('proof:MCP-404'), false);
+});
+
+test('extractCallerAccountId trusts only the Forge context and ignores a spoofed accountId in the model payload', async (t) => {
+  const rovo = await importRovoWithMocks(t);
+  const spoofed = { issueKey: 'SPF-1', accountId: 'acct-spoof', context: { accountId: 'acct-spoof' } };
+
+  assert.equal(rovo.extractCallerAccountId(spoofed, undefined), null);
+  assert.equal(rovo.extractCallerAccountId(spoofed, {}), null);
+  assert.equal(rovo.extractCallerAccountId(spoofed, { principal: { accountId: 'acct-real' } }), 'acct-real');
+  assert.equal(rovo.extractCallerAccountId(spoofed, { accountId: 'acct-real' }), 'acct-real');
+  assert.equal(rovo.extractCallerAccountId(spoofed, { accountId: 42 }), null);
+
+  // End to end: under strict SoD, a payload that claims another reviewer cannot approve for the uploader.
+  const kvsMap = new Map([
+    ['sod_policy:SPF', { strict: true }],
+    ['proof:SPF-1', {
+      issueKey: 'SPF-1',
+      activeAttachmentId: 'att-1',
+      uploadedByAccountId: 'acct-uploader',
+      freezeZones: [{ id: 'fz-1', label: 'FDIC Disclaimer', violated: false, driftPct: 0, tolerancePct: 1.5 }],
+      pins: []
+    }]
+  ]);
+  globalThis.__rovoMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) {
+        return jsonRes(200, { permissions: { EDIT_ISSUES: { havePermission: true } } });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__rovoMock; });
+
+  const res = await rovo.approveProofCertificate(
+    { issueKey: 'SPF-1', accountId: 'acct-reviewer', context: { accountId: 'acct-reviewer' } },
+    { principal: { accountId: 'acct-uploader' } }
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.error, /cannot self-approve/);
+  assert.equal(kvsMap.get('proof:SPF-1').approvedAt, undefined, 'a refused approval must not write approval fields');
 });

@@ -6,7 +6,7 @@ modules:
         function: resolver
       viewportSize: xlarge
       title: PROOFLOCK Light-Table
-      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+      icon: resource:main;icon.svg
 
   jira:issueContext:
     - key: prooflock-context
@@ -15,7 +15,7 @@ modules:
         function: resolver
       title: PROOFLOCK Gate
       label: PROOFLOCK Creative Proofing
-      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+      icon: resource:main;icon.svg
 
   jira:globalPage:
     - key: prooflock-global
@@ -31,7 +31,7 @@ modules:
       resolver:
         function: resolver
       title: PROOFLOCK Studio
-      icon: https://developer.atlassian.com/platform/forge/images/issue-panel-icon.svg
+      icon: resource:main;icon.svg
 
   jira:workflowValidator:
     - key: prooflock-publish-gate
@@ -181,12 +181,3 @@ app:
     memoryMB: 256
     architecture: arm64
   id: ari:cloud:ecosystem::app/b96a0bd0-f44a-4034-8473-2551c6bfa2dc
-  rovo:
-    tag: proofing
-    keywords:
-      - proofing
-      - compliance
-      - brand
-      - creative
-    description: Visual creative proofing with pixel-locked Legal Freeze-Magnets and
-      Rovo brand audits.
