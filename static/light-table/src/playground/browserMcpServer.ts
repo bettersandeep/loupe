@@ -194,7 +194,8 @@ export async function handleMcpJsonRpc(request: JsonRpcRequest, store: McpStore)
 
   if (request.method === 'tools/call') {
     const name = request.params?.name;
-    if (typeof name !== 'string' || !TOOL_HANDLERS[name]) {
+    // Object.hasOwn so names like "constructor" or "__proto__" never resolve to inherited properties.
+    if (typeof name !== 'string' || !Object.hasOwn(TOOL_HANDLERS, name)) {
       return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${String(name)}` } };
     }
     const payload = await callTool(name, request.params?.arguments, store);

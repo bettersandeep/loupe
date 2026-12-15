@@ -237,6 +237,15 @@ function getGatedActiveId(res: ProofStateResponse | null): string | null {
   );
 }
 
+const SELF_APPROVAL_BLOCKED_MSG =
+  'Strict separation of duties is on. You uploaded this proof, so another reviewer must export the certificate.';
+
+/** Mirrors the backend rule: under strict SoD, the uploader cannot export (approve) their own proof. */
+function isSelfApprovalBlocked(res: ProofStateResponse): boolean {
+  const strictSod = Boolean(res.strictSod ?? res.record?.strictSod);
+  return strictSod && Boolean(res.selfApprovalWarning);
+}
+
 /**
  * Stages large base64/data-URI payloads in 240k-char chunks via `stageUploadChunk`
  * to stay comfortably under Forge bridge payload limits.
@@ -1496,40 +1505,44 @@ export default function App() {
     const issueKey = state.issueKey;
     setRunningTamperDrill(true);
     try {
-      const res = (await invoke(action, { issueKey })) as {
-        ok?: boolean;
-        tamperFrozen?: boolean;
-        valid?: boolean;
-        count?: number;
-        brokenIndex?: number | null;
-        auditChain?: AuditChainStatus;
-        record?: ProofRecord;
-        error?: string;
-      };
-      if (res?.ok === false) {
-        throw new Error(res.error || 'The tamper drill did not run.');
-      }
-      const chain: AuditChainStatus = res?.auditChain || {
-        valid: typeof res?.valid === 'boolean' ? res.valid : action === 'clearTamperDrill',
-        count: typeof res?.count === 'number' ? res.count : state.record?.auditLog?.length || 0,
-        brokenIndex: typeof res?.brokenIndex === 'number' ? res.brokenIndex : null
-      };
-      const tamperFrozen = typeof res?.tamperFrozen === 'boolean' ? res.tamperFrozen : action === 'runTamperDrill';
-      const applyDrill = (prev: ProofStateResponse): ProofStateResponse => ({
-        ...prev,
-        record: res?.record || prev.record,
-        auditChain: chain,
-        tamperFrozen
+      // Serialize with every other record mutation on this issue so the drill never races a save.
+      await enqueueIssueAction(issueKey, async () => {
+        const res = (await invoke(action, { issueKey })) as {
+          ok?: boolean;
+          tamperFrozen?: boolean;
+          valid?: boolean;
+          count?: number;
+          brokenIndex?: number | null;
+          auditChain?: AuditChainStatus;
+          record?: ProofRecord;
+          error?: string;
+        };
+        if (res?.ok === false) {
+          throw new Error(res.error || 'The tamper drill did not run.');
+        }
+        const chain: AuditChainStatus = res?.auditChain || {
+          valid: typeof res?.valid === 'boolean' ? res.valid : action === 'clearTamperDrill',
+          count: typeof res?.count === 'number' ? res.count : stateRef.current?.record?.auditLog?.length || 0,
+          brokenIndex: typeof res?.brokenIndex === 'number' ? res.brokenIndex : null
+        };
+        const tamperFrozen =
+          typeof res?.tamperFrozen === 'boolean' ? res.tamperFrozen : action === 'runTamperDrill';
+        const applyDrill = (prev: ProofStateResponse): ProofStateResponse => ({
+          ...prev,
+          record: res?.record || prev.record,
+          auditChain: chain,
+          tamperFrozen
+        });
+        if (stateRef.current && stateRef.current.issueKey === issueKey) {
+          stateRef.current = applyDrill(stateRef.current);
+        }
+        setState((prev) => (prev && prev.issueKey === issueKey ? applyDrill(prev) : prev));
+        if (tamperFrozen) {
+          showToast(`Tamper detected at chain index ${chain.brokenIndex ?? 0}. Publish Gate frozen.`, 'error');
+        } else {
+          showToast(`Verified chain restored (${chain.count} entries). Publish Gate unfrozen.`, 'success');
+        }
       });
-      if (stateRef.current && stateRef.current.issueKey === issueKey) {
-        stateRef.current = applyDrill(stateRef.current);
-      }
-      setState((prev) => (prev && prev.issueKey === issueKey ? applyDrill(prev) : prev));
-      if (tamperFrozen) {
-        showToast(`Tamper detected at chain index ${chain.brokenIndex ?? 0}. Publish Gate frozen.`, 'error');
-      } else {
-        showToast(`Verified chain restored (${chain.count} entries). Publish Gate unfrozen.`, 'success');
-      }
     } catch (err: unknown) {
       showToast(`Tamper drill failed: ${formatError(err)}`, 'error');
     } finally {
@@ -1544,6 +1557,7 @@ export default function App() {
     try {
       const res = (await invoke('saveSodPolicy', { issueKey, strict })) as {
         ok?: boolean;
+        strict?: boolean;
         strictSod?: boolean;
         record?: ProofRecord;
         error?: string;
@@ -1551,7 +1565,9 @@ export default function App() {
       if (res?.ok === false) {
         throw new Error(res.error || 'Could not update separation of duties policy.');
       }
-      const nextStrict = typeof res?.strictSod === 'boolean' ? res.strictSod : strict;
+      // The backend returns `strict`; older builds and the playground also send `strictSod`.
+      const savedStrict = res?.strict ?? res?.strictSod;
+      const nextStrict = typeof savedStrict === 'boolean' ? savedStrict : strict;
       if (stateRef.current && stateRef.current.issueKey === issueKey) {
         stateRef.current = {
           ...stateRef.current,
@@ -1644,11 +1660,19 @@ export default function App() {
   };
 
   const handleExportCertificate = async () => {
-    if (!state || !activeId) return;
-    const activeAtt = state.attachments.find((a) => a.id === activeId);
+    if (!state || !gatedActiveId) return;
+    if (isSelfApprovalBlocked(state)) {
+      showToast(SELF_APPROVAL_BLOCKED_MSG, 'error');
+      return;
+    }
+    // Always stamp the gated latest version. The Publish Gate verified that one, not an older version on screen.
+    const activeAtt = state.attachments.find((a) => a.id === gatedActiveId);
     const activeKey = imageCacheKey(activeAtt, pdfPage);
     const uri = activeKey ? imgCache[activeKey] : undefined;
-    if (!uri) return;
+    if (!uri) {
+      showToast('The gated proof image is still loading. Try again in a moment.', 'info');
+      return;
+    }
 
     setBusyMsg('Rendering the proof certificate…');
     try {
@@ -2419,6 +2443,7 @@ export default function App() {
   const attachments = state?.attachments || [];
   const record = state?.record;
   const gate = record?.gate;
+  const selfApprovalBlocked = isSelfApprovalBlocked(state);
   const baseAtt = attachments.find((a) => a.id === baselineId);
   const activeAtt = attachments.find((a) => a.id === activeId);
   const gatedAtt = attachments.find((a) => a.id === gatedActiveId);
@@ -2570,19 +2595,21 @@ export default function App() {
           {attachments.length > 0 && (
             <Tooltip
               label={
-                gate?.allowed
-                  ? 'Preview the stamped certificate, then attach or download it'
-                  : 'Clear all Freeze-Magnets and blocker pins first'
+                selfApprovalBlocked
+                  ? SELF_APPROVAL_BLOCKED_MSG
+                  : gate?.allowed
+                    ? 'Preview the stamped certificate, then attach or download it'
+                    : 'Clear all Freeze-Magnets and blocker pins first'
               }
               withArrow
             >
               <span>
                 <Button
                   size="xs"
-                  variant={gate?.allowed ? 'filled' : 'default'}
+                  variant={gate?.allowed && !selfApprovalBlocked ? 'filled' : 'default'}
                   leftSection={<Award {...ICON} />}
                   onClick={handleExportCertificate}
-                  disabled={Boolean(busyMsg) || !gate?.allowed}
+                  disabled={Boolean(busyMsg) || !gate?.allowed || selfApprovalBlocked}
                 >
                   Export certificate
                 </Button>

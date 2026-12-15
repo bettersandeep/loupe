@@ -100,17 +100,24 @@ function emitPlaygroundEvent(detail: PlaygroundEventDetail) {
   window.dispatchEvent(new CustomEvent<PlaygroundEventDetail>('prooflock:playground-event', { detail }));
 }
 
-/** Mirror of computeGate in src/storage.js. */
-function computeGate(record: PlaygroundRecord): PlaygroundGate {
+/**
+ * Mirror of computeGate in src/storage.js, plus a live SHA-256 chain check.
+ * A broken chain blocks the gate even when no tamper drill set tamperFrozen.
+ */
+async function computeGate(record: PlaygroundRecord): Promise<PlaygroundGate> {
   const violatedZones = record.freezeZones.filter((z) => z.violated);
   const openBlockers = record.pins.filter((p) => !p.resolved && p.severity === 'blocker');
   const pending = Boolean(record.pendingVerification);
   const tamperFrozen = record.tamperFrozen === true;
-  const allowed = !tamperFrozen && violatedZones.length === 0 && openBlockers.length === 0 && !pending;
+  const chain = await verifyAuditChain(record.auditLog);
+  const allowed =
+    !tamperFrozen && chain.valid && violatedZones.length === 0 && openBlockers.length === 0 && !pending;
 
   const reasons: string[] = [];
   if (tamperFrozen) {
     reasons.push('Audit chain tamper detected, Publish Gate frozen until the verified SHA-256 chain is restored');
+  } else if (!chain.valid) {
+    reasons.push(`Audit chain broken at entry ${chain.brokenIndex}, the SHA-256 ledger cannot be trusted`);
   }
   if (pending) reasons.push('New attachment pending Lock Box verification');
   if (violatedZones.length > 0) {
@@ -217,7 +224,7 @@ async function buildSeededDb(): Promise<PlaygroundDb> {
       summary: ''
     }
   };
-  record.gate = computeGate(record);
+  record.gate = await computeGate(record);
 
   return {
     issue: {
@@ -258,8 +265,8 @@ async function requireIssue(payload: Record<string, unknown>): Promise<IssueStat
   return db.issue;
 }
 
-function saveRecord(issue: IssueState, record: PlaygroundRecord): PlaygroundRecord {
-  record.gate = computeGate(record);
+async function saveRecord(issue: IssueState, record: PlaygroundRecord): Promise<PlaygroundRecord> {
+  record.gate = await computeGate(record);
   issue.record = record;
   return record;
 }
@@ -289,8 +296,38 @@ async function buildProofState(issue: IssueState) {
   };
 }
 
+/** Allows float rounding from the canvas (round2 of a clamped value can overshoot 100 by 0.005). */
+const ZONE_BOUNDS_EPSILON_PCT = 0.01;
+
+/**
+ * Rejects a Lock Box that does not sit fully inside the proof. A zone outside the image covers
+ * no pixels, so it could never detect drift and would silently pass the Publish Gate.
+ */
+function assertFreezeZoneInBounds(zone: FreezeZone) {
+  const { xPct, yPct, wPct, hPct } = zone;
+  const allFinite = [xPct, yPct, wPct, hPct].every((v) => typeof v === 'number' && Number.isFinite(v));
+  const inBounds =
+    allFinite &&
+    xPct >= 0 &&
+    yPct >= 0 &&
+    wPct > 0 &&
+    hPct > 0 &&
+    xPct + wPct <= 100 + ZONE_BOUNDS_EPSILON_PCT &&
+    yPct + hPct <= 100 + ZONE_BOUNDS_EPSILON_PCT;
+  if (!inBounds) {
+    throw new Error(
+      `Lock Box "${zone.label || zone.id}" is outside the proof (x ${xPct}%, y ${yPct}%, w ${wPct}%, h ${hPct}%). ` +
+        'Draw it inside the image.'
+    );
+  }
+}
+
+/** Mirror of assertSeparationOfDuties in src/storage.js. Fails closed when the approver is unknown. */
 function assertSeparationOfDuties(db: PlaygroundDb, record: PlaygroundRecord, approverAccountId: string) {
   if (!db.strictSod || !record.uploadedByAccountId) return;
+  if (!approverAccountId || !approverAccountId.trim()) {
+    throw new Error('Separation of duties: the approving account could not be verified, so approval is refused.');
+  }
   if (approverAccountId === record.uploadedByAccountId) {
     throw new Error('Separation of duties: the account that uploaded this proof cannot self-approve it.');
   }
@@ -319,7 +356,7 @@ async function runBrandAuditOn(issue: IssueState): Promise<BrandAuditResult> {
     action: 'BRAND_AUDIT',
     detail: `Checked against ${guide.source}: ${findings.length} finding(s).`
   });
-  const saved = saveRecord(issue, record);
+  const saved = await saveRecord(issue, record);
   emitTourStep(2);
   return {
     issueKey: issue.issueKey,
@@ -422,6 +459,7 @@ const RESOLVERS: Record<string, Resolver> = {
       const existingZoneIds = new Set(record.freezeZones.map((z) => z.id));
       const zones: FreezeZone[] = [];
       for (const raw of payload.freezeZones as FreezeZone[]) {
+        assertFreezeZoneInBounds(raw);
         const isNew = !existingZoneIds.has(raw.id) && raw.owner === 'Reviewer';
         zones.push(isNew ? { ...raw, owner: CURRENT_USER_NAME } : raw);
       }
@@ -462,7 +500,7 @@ const RESOLVERS: Record<string, Resolver> = {
       record.approvedBy = null;
       record.approvedSha256 = null;
     }
-    return { ok: true, record: structuredClone(saveRecord(issue, record)) };
+    return { ok: true, record: structuredClone(await saveRecord(issue, record)) };
   },
 
   async saveCopyLayers(payload) {
@@ -491,7 +529,7 @@ const RESOLVERS: Record<string, Resolver> = {
       return { ok: true, skipped: true, record };
     }
     record.copyLayers[attachmentId] = { blocks };
-    return { ok: true, skipped: false, record: structuredClone(saveRecord(issue, record)) };
+    return { ok: true, skipped: false, record: structuredClone(await saveRecord(issue, record)) };
   },
 
   async runBrandAudit(payload) {
@@ -533,7 +571,7 @@ const RESOLVERS: Record<string, Resolver> = {
     record.tamperFrozen = true;
 
     const verdict = await verifyAuditChainDetailed(record.auditLog);
-    const saved = saveRecord(issue, record);
+    const saved = await saveRecord(issue, record);
     emitTourStep(3);
     emitPlaygroundEvent({ type: 'tamper', verdict });
     return {
@@ -569,7 +607,7 @@ const RESOLVERS: Record<string, Resolver> = {
         ? `Tamper drill cleared, but the audit chain is still broken at entry ${chain.brokenIndex}. Publish Gate stays frozen.`
         : 'Tamper drill cleared: forged entry restored and SHA-256 chain verified. Publish Gate unfrozen.'
     });
-    const saved = saveRecord(issue, record);
+    const saved = await saveRecord(issue, record);
     const verdict = await verifyAuditChainDetailed(saved.auditLog);
     emitPlaygroundEvent({ type: 'restore', verdict });
     return {
@@ -616,7 +654,7 @@ const RESOLVERS: Record<string, Resolver> = {
       action: 'PIN_REPLY',
       detail: `Replied on pin ${pinId}: "${reply.text.slice(0, 80)}"`
     });
-    return { ok: true, reply, record: structuredClone(saveRecord(issue, record)) };
+    return { ok: true, reply, record: structuredClone(await saveRecord(issue, record)) };
   },
 
   async createLinkedJiraTask(payload) {
@@ -643,7 +681,12 @@ const RESOLVERS: Record<string, Resolver> = {
       action: 'LINKED_TASK_CREATED',
       detail: `Created linked Jira task ${key}: "${summary}"`
     });
-    return { ok: true, linkedIssueKey: key, linkedIssueStatus: 'To Do', record: structuredClone(saveRecord(issue, record)) };
+    return {
+      ok: true,
+      linkedIssueKey: key,
+      linkedIssueStatus: 'To Do',
+      record: structuredClone(await saveRecord(issue, record))
+    };
   },
 
   async getIssueTransitions(payload) {
@@ -669,7 +712,7 @@ const RESOLVERS: Record<string, Resolver> = {
       if (!chain.valid) {
         return { ok: false, blocked: true, error: 'PROOFLOCK Blocked: audit chain tamper detected.' };
       }
-      const gate = computeGate(record);
+      const gate = await computeGate(record);
       if (!gate.allowed) {
         return { ok: false, blocked: true, error: `PROOFLOCK Blocked: ${gate.summary}` };
       }
@@ -702,7 +745,7 @@ const RESOLVERS: Record<string, Resolver> = {
       action: 'UPLOADED_V3',
       detail: 'Uploaded novacard_banner_v3_fixed.png with restored FDIC disclaimer & compliant copy.'
     });
-    saveRecord(issue, record);
+    await saveRecord(issue, record);
     return { ok: true, ...(await buildProofState(issue)) };
   },
 
@@ -747,7 +790,7 @@ const RESOLVERS: Record<string, Resolver> = {
       action: 'PROOF_UPLOADED',
       detail: `Uploaded ${filename} (${sizeKb} KB) as new proof version.`
     });
-    return { ok: true, attachment: { id, filename, mimeType }, record: structuredClone(saveRecord(issue, record)) };
+    return { ok: true, attachment: { id, filename, mimeType }, record: structuredClone(await saveRecord(issue, record)) };
   },
 
   async attachCertificate(payload) {
@@ -772,7 +815,11 @@ const RESOLVERS: Record<string, Resolver> = {
       action: 'CERTIFICATE_EXPORTED',
       detail: `Attached immutable proof certificate ${filename} to ${issue.issueKey} by ${CURRENT_USER_NAME}${sha256 ? ` (SHA-256: ${sha256})` : ''}.`
     });
-    return { ok: true, attachment: { id: `cert-${Date.now()}`, filename }, record: structuredClone(saveRecord(issue, record)) };
+    return {
+      ok: true,
+      attachment: { id: `cert-${Date.now()}`, filename },
+      record: structuredClone(await saveRecord(issue, record))
+    };
   },
 
   async getIngestConfig() {
@@ -798,7 +845,7 @@ function mcpStoreFor(db: PlaygroundDb): McpStore {
     },
     async saveRecord(issueKey, record) {
       if (issueKey !== db.issue.issueKey) throw new Error(`Issue ${issueKey} does not exist in the playground.`);
-      return structuredClone(saveRecord(db.issue, record));
+      return structuredClone(await saveRecord(db.issue, record));
     },
     async runBrandAudit(issueKey) {
       if (issueKey !== db.issue.issueKey) throw new Error(`Issue ${issueKey} does not exist in the playground.`);
@@ -812,7 +859,8 @@ function mcpStoreFor(db: PlaygroundDb): McpStore {
 
 /** Drop-in for invoke() from '@forge/bridge'. Payloads and results are deep-copied like the real bridge. */
 export function invoke<T = unknown>(functionKey: string, payload?: Record<string, unknown>): Promise<T> {
-  const resolver = RESOLVERS[functionKey];
+  // Object.hasOwn so keys like "constructor" or "__proto__" never resolve to inherited properties.
+  const resolver = Object.hasOwn(RESOLVERS, functionKey) ? RESOLVERS[functionKey] : undefined;
   if (!resolver) {
     return Promise.reject(new Error(`Resolver "${functionKey}" is not available in the web playground.`));
   }

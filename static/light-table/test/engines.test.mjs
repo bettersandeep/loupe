@@ -187,6 +187,33 @@ test('pixelDiff evaluates 4-channel RGBA parity between freeze zones and heatmap
   assert.equal(clamped.height, MAX_DIFF_DIMENSION / 2);
 });
 
+test('pixelDiff fails closed on an out-of-bounds Freeze-Magnet (100% drift, violated)', async () => {
+  const { evaluateFreezeZonesFromBuffers } = await loadProductionEngines();
+
+  const width = 10;
+  const height = 10;
+  // Identical images: an in-bounds zone would report 0% drift.
+  const baseData = new Uint8ClampedArray(width * height * 4).fill(200);
+  const activeData = new Uint8ClampedArray(width * height * 4).fill(200);
+  const outOfBoundsZone = {
+    id: 'oob-zone',
+    label: 'Off-canvas disclaimer',
+    owner: 'Legal',
+    xPct: 120,
+    yPct: 120,
+    wPct: 10,
+    hPct: 10,
+    tolerancePct: 1.5,
+    driftPct: 0,
+    violated: false,
+    baselineAttachmentId: 'v1'
+  };
+
+  const [evaluated] = evaluateFreezeZonesFromBuffers(baseData, activeData, width, height, [outOfBoundsZone]);
+  assert.equal(evaluated.driftPct, 100);
+  assert.equal(evaluated.violated, true);
+});
+
 /**
  * Decodes an 8-bit RGB or RGBA, non-interlaced PNG (the demo banners) into RGBA bytes.
  * Node has no canvas, so this stands in for ctx.getImageData in the browser.

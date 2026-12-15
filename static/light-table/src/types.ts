@@ -110,8 +110,12 @@ export interface ProofRecord {
   gate: GateState;
   strictSod?: boolean;
   certificateSha256?: string | null;
+  /** SHA-256 of the exported certificate, written by attachCertificate. */
+  approvedSha256?: string | null;
   /** true while a tamper drill has broken the audit chain and frozen the Publish Gate */
   tamperFrozen?: boolean;
+  /** Backup of the entry a tamper drill edited. Only present while a drill can be restored. */
+  tamperDrill?: { entryHash: string; originalDetail: string; startedAt?: string; startedBy: string } | null;
 }
 
 export interface ProofStateResponse {
