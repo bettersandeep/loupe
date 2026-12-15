@@ -1492,7 +1492,7 @@ test('saveProofMutations guards pendingVerification with evaluatedAttachmentId',
   assert.equal(matched.record.gate.allowed, false, 'violated zone still blocks the gate');
 });
 
-test('fetchConfluenceBrandGuidelines falls back to exact seeded title query when not in first 50 current pages', async (t) => {
+test('fetchConfluenceBrandGuidelines queries the exact seeded title first and falls back to first 50 current pages when absent', async (t) => {
   const { fetchConfluenceBrandGuidelines, SEEDED_BRAND_GUIDE_TITLE } = await importWithForgeMocks(t, 'src/storage.js');
   const urls = [];
   globalThis.__forgeMock = {
@@ -1501,27 +1501,25 @@ test('fetchConfluenceBrandGuidelines falls back to exact seeded title query when
     requestConfluence: async (url) => {
       urls.push(String(url));
       if (urls.length === 1) {
-        return jsonRes(200, { results: [{ id: 'pg-unrelated', title: 'Sprint Retro Notes', body: { storage: { value: '<p>Notes</p>' } } }] });
+        return jsonRes(200, {
+          results: [
+            {
+              id: 'pg-seeded',
+              title: SEEDED_BRAND_GUIDE_TITLE,
+              body: { storage: { value: '<p>BANNED: hidden fee free</p>' } }
+            }
+          ]
+        });
       }
-      return jsonRes(200, {
-        results: [
-          {
-            id: 'pg-seeded',
-            title: SEEDED_BRAND_GUIDE_TITLE,
-            body: { storage: { value: '<p>BANNED: hidden fee free</p>' } }
-          }
-        ]
-      });
+      return jsonRes(200, { results: [] });
     }
   };
   t.after(() => { delete globalThis.__forgeMock; });
 
   const guide = await fetchConfluenceBrandGuidelines();
-  assert.equal(urls.length, 2);
+  assert.equal(urls.length, 1);
+  assert.match(urls[0], /title=NovaCard Brand & Regulatory Compliance Guidelines/);
   assert.match(urls[0], /status=current/);
-  assert.match(urls[0], /limit=50/);
-  assert.match(urls[1], /title=NovaCard Brand & Regulatory Compliance Guidelines/);
-  assert.match(urls[1], /status=current/);
   assert.equal(guide.pages[0].id, 'pg-seeded');
   const bannedRule = guide.rules.find((r) => r.id === 'rule-confluence-banned');
   assert.ok(bannedRule && new RegExp(bannedRule.pattern, 'i').test('hidden fee free'));

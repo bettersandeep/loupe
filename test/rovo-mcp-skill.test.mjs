@@ -230,6 +230,30 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
           }
         });
       }
+      if (String(url).startsWith('/rest/api/3/issue/MKT-11?fields=attachment')) {
+        return jsonRes(200, {
+          fields: {
+            attachment: [
+              { id: 'att-3', filename: 'novacard_v3.png', mimeType: 'image/png', created: '2026-12-15T00:00:00Z' }
+            ]
+          }
+        });
+      }
+      if (String(url) === '/rest/api/3/attachment/content/att-3') {
+        return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer };
+      }
+      if (String(url).startsWith('/rest/api/3/issue/MKT-13?fields=attachment')) {
+        return jsonRes(200, {
+          fields: {
+            attachment: [
+              { id: 'att-6', filename: 'novacard_v6.png', mimeType: 'image/png', created: '2026-12-15T00:00:00Z' }
+            ]
+          }
+        });
+      }
+      if (String(url) === '/rest/api/3/attachment/content/att-6') {
+        return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([9, 10, 11, 12]).buffer };
+      }
       return jsonRes(204);
     },
     requestConfluence: async () => jsonRes(404)
@@ -419,6 +443,18 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
           }
         });
       }
+      if (String(url).startsWith('/rest/api/3/issue/MCP-1?fields=attachment')) {
+        return jsonRes(200, {
+          fields: {
+            attachment: [
+              { id: 'att-1', filename: 'proof_v1.png', mimeType: 'image/png', created: '2026-12-15T00:00:00Z' }
+            ]
+          }
+        });
+      }
+      if (String(url) === '/rest/api/3/attachment/content/att-1') {
+        return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([5, 6, 7, 8]).buffer };
+      }
       return jsonRes(204);
     },
     requestConfluence: async () => jsonRes(404)
@@ -445,18 +481,20 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
   assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=audit-brand-guidelines outcome=ok');
   assert.equal(toolEntries()[0].actor, 'ProofLock Rovo Auditor (on behalf of acct-b)');
 
-  // Refused calls are logged too.
+  // Unauthorized calls must NOT write to the audit chain (prevents audit-log eviction DoS).
   perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: false };
   const denied = await rovo.approveProofCertificate({ issueKey: 'MCP-1' }, { accountId: 'acct-a' });
   assert.equal(denied.ok, false);
-  assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=approve-proof-cert outcome=refused');
+  assert.equal(toolEntries().length, 2);
+  assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=audit-brand-guidelines outcome=ok');
 
-  // Strict SoD: the agent acting for the uploader is refused, and an unknown approver fails closed.
+  // Strict SoD: the agent acting for the uploader is refused (and logged as refused), and an unknown approver fails closed.
   perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: true };
   kvsMap.set('sod_policy:MCP', { strict: true });
   const selfApproval = await rovo.approveProofCertificate({ issueKey: 'MCP-1' }, { principal: { accountId: 'acct-uploader' } });
   assert.equal(selfApproval.ok, false);
   assert.match(selfApproval.error, /Separation of duties: the account that uploaded this proof cannot self-approve it/);
+  assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=approve-proof-cert outcome=refused');
   const unknownApprover = await rovo.approveProofCertificate({ issueKey: 'MCP-1' });
   assert.equal(unknownApprover.ok, false);
   assert.match(unknownApprover.error, /Separation of duties: the approving account could not be verified/);
@@ -464,7 +502,7 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
   assert.equal(reviewer.ok, true);
   assert.equal(kvsMap.get('proof:MCP-1').approvedByAccountId, 'acct-reviewer');
 
-  assert.equal(toolEntries().length, 6, 'one audit entry per tool call');
+  assert.equal(toolEntries().length, 5, 'one audit entry per authorized tool call');
   assert.equal(verifyAuditChain(kvsMap.get('proof:MCP-1').auditLog).valid, true, 'tool-call entries keep the hash chain valid');
 
   // Issues without a proof record are not put under the gate by a read-only call.
