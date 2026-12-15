@@ -58,6 +58,54 @@ export function pixelRgbaDiff(
   );
 }
 
+/** Max re-export shift (px) that a Lock Box forgives. A harmless 1px nudge must not fail the gate. */
+export const ALIGNMENT_TOLERANCE_PX = 2;
+
+/**
+ * Counts pixels in [x0, x1) x [y0, y1) of the baseline that differ from the active image
+ * read at (x + dx, y + dy). Active reads outside the image clamp to the nearest edge pixel.
+ * Stops early once the count passes `stopAbove`, because a worse shift can never win.
+ */
+function countChangedPixelsAtShift(
+  baseData: Uint8ClampedArray,
+  activeData: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  dx: number,
+  dy: number,
+  stopAbove: number
+): number {
+  let changedPixels = 0;
+  for (let y = y0; y < y1; y++) {
+    const activeY = Math.min(height - 1, Math.max(0, y + dy));
+    for (let x = x0; x < x1; x++) {
+      const activeX = Math.min(width - 1, Math.max(0, x + dx));
+      const b = (y * width + x) * 4;
+      const a = (activeY * width + activeX) * 4;
+      const diff =
+        Math.abs(baseData[b] - activeData[a]) +
+        Math.abs(baseData[b + 1] - activeData[a + 1]) +
+        Math.abs(baseData[b + 2] - activeData[a + 2]) +
+        Math.abs(baseData[b + 3] - activeData[a + 3]);
+      if (diff > PIXEL_DIFF_THRESHOLD) {
+        changedPixels++;
+        if (changedPixels > stopAbove) return changedPixels;
+      }
+    }
+  }
+  return changedPixels;
+}
+
+/**
+ * Deterministic Lock Box drift with +/- ALIGNMENT_TOLERANCE_PX alignment tolerance.
+ * For each zone, tries every shift (dx, dy) in [-2, 2] x [-2, 2] (25 shifts) and keeps the
+ * lowest drift. A pure 1px re-export shift reaches 0% at the matching shift. A real content
+ * edit (a rewritten disclaimer) stays high at every shift, so it still fails.
+ */
 export function evaluateFreezeZonesFromBuffers(
   baseData: Uint8ClampedArray,
   activeData: Uint8ClampedArray,
@@ -70,26 +118,35 @@ export function evaluateFreezeZonesFromBuffers(
     const y0 = Math.max(0, Math.floor((zone.yPct / 100) * height));
     const x1 = Math.min(width, Math.ceil(((zone.xPct + zone.wPct) / 100) * width));
     const y1 = Math.min(height, Math.ceil(((zone.yPct + zone.hPct) / 100) * height));
+    const totalPixels = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
 
-    let totalPixels = 0;
-    let changedPixels = 0;
-
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) {
-        const i = (y * width + x) * 4;
-        totalPixels++;
-        if (pixelRgbaDiff(baseData, activeData, i) > PIXEL_DIFF_THRESHOLD) {
-          changedPixels++;
+    // Start with the unshifted position so ties keep bestShift at { 0, 0 }.
+    let bestChanged = countChangedPixelsAtShift(
+      baseData, activeData, width, height, x0, y0, x1, y1, 0, 0, Infinity
+    );
+    let bestShift = { dx: 0, dy: 0 };
+    // Never shift more than 1/8 of the box's smaller dimension, so tiny boxes cannot slide off themselves.
+    const shiftRadius = Math.min(ALIGNMENT_TOLERANCE_PX, Math.floor(Math.min(x1 - x0, y1 - y0) / 8));
+    for (let dy = -shiftRadius; dy <= shiftRadius && bestChanged > 0; dy++) {
+      for (let dx = -shiftRadius; dx <= shiftRadius && bestChanged > 0; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const changed = countChangedPixelsAtShift(
+          baseData, activeData, width, height, x0, y0, x1, y1, dx, dy, bestChanged
+        );
+        if (changed < bestChanged) {
+          bestChanged = changed;
+          bestShift = { dx, dy };
         }
       }
     }
 
-    const driftPct = totalPixels > 0 ? Number(((changedPixels / totalPixels) * 100).toFixed(2)) : 0;
+    const driftPct = totalPixels > 0 ? Number(((bestChanged / totalPixels) * 100).toFixed(2)) : 0;
     const tol = zone.tolerancePct ?? 1.5;
     return {
       ...zone,
       driftPct,
-      violated: driftPct > tol
+      violated: driftPct > tol,
+      bestShift
     };
   });
 }

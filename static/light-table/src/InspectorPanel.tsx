@@ -15,7 +15,15 @@ import {
 } from 'lucide-react';
 import type { AuditChainStatus, FreezeZone, LinkedIssueInfo, ProofPin, ProofRecord } from './types';
 import type { VisualPreflightResult } from './pixelDiff';
-import { formatShortTime, LinkedIssueBadge, SEVERITY_LABEL, type ToolMode } from './shared';
+import {
+  AUDIT_SOURCE_LABEL,
+  classifyAuditSource,
+  formatShortTime,
+  LinkedIssueBadge,
+  SEVERITY_LABEL,
+  summarizeAuditSources,
+  type ToolMode
+} from './shared';
 
 interface InspectorPanelProps {
   record: ProofRecord | undefined;
@@ -27,6 +35,8 @@ interface InspectorPanelProps {
   auditingPastedCopy?: boolean;
   auditChain?: AuditChainStatus | null;
   verifyingChain?: boolean;
+  tamperFrozen?: boolean;
+  runningTamperDrill?: boolean;
   strictSod?: boolean;
   savingSod?: boolean;
   selectedZoneId: string | null;
@@ -48,6 +58,8 @@ interface InspectorPanelProps {
   onAddPinReply: (pinId: string) => void;
   onAuditPastedCopy?: (text: string) => void;
   onVerifyAuditChain?: () => void;
+  onRunTamperDrill?: () => void;
+  onClearTamperDrill?: () => void;
   onToggleStrictSod?: (strict: boolean) => void;
 }
 
@@ -62,6 +74,8 @@ export default function InspectorPanel({
   auditingPastedCopy = false,
   auditChain = null,
   verifyingChain = false,
+  tamperFrozen = false,
+  runningTamperDrill = false,
   strictSod = false,
   savingSod = false,
   selectedZoneId,
@@ -83,6 +97,8 @@ export default function InspectorPanel({
   onAddPinReply,
   onAuditPastedCopy,
   onVerifyAuditChain,
+  onRunTamperDrill,
+  onClearTamperDrill,
   onToggleStrictSod
 }: InspectorPanelProps) {
   const [pasteOpen, setPasteOpen] = useState(false);
@@ -90,7 +106,10 @@ export default function InspectorPanel({
 
   const gate = record?.gate;
   const pendingVerification = Boolean(record?.pendingVerification || gate?.pendingVerification);
-  const chainTampered = auditChain?.valid === false;
+  const chainTampered = tamperFrozen || auditChain?.valid === false;
+  const brokenChainIndex = auditChain?.brokenIndex ?? null;
+  const openRovoPins = (record?.pins || []).filter((p) => p.authorType === 'rovo' && !p.resolved);
+  const auditSourceSummary = summarizeAuditSources(openRovoPins);
 
   return (
     <aside className="inspector">
@@ -105,6 +124,19 @@ export default function InspectorPanel({
             <div className="meta">{gate?.summary}</div>
           </div>
         </div>
+        {chainTampered && (
+          <div className="tamper-banner" role="alert">
+            <ShieldAlert size={16} strokeWidth={2} />
+            <div>
+              <div className="tamper-banner-title">TAMPER DETECTED - PUBLISH GATE FROZEN</div>
+              <div className="tamper-banner-detail">
+                {brokenChainIndex !== null
+                  ? `SHA-256 chain broken at index ${brokenChainIndex} (entry #${brokenChainIndex + 1}).`
+                  : 'SHA-256 chain broken. Run Verify chain to locate the index.'}
+              </div>
+            </div>
+          </div>
+        )}
         {onToggleStrictSod && (
           <div className="sod-row">
             <Switch
@@ -327,7 +359,11 @@ export default function InspectorPanel({
             Press <Kbd size="xs">P</Kbd>, double-click the proof, or run a Brand audit to add findings.
           </p>
         ) : (
-          (record?.pins || []).map((p, idx) => {
+          <>
+          {auditSourceSummary && (
+            <p className="meta audit-source-summary">Open audit findings: {auditSourceSummary}</p>
+          )}
+          {(record?.pins || []).map((p, idx) => {
             const isSelected = selectedPinId === p.id;
             const replies = p.replies || [];
             const draft = replyDrafts[p.id] || '';
@@ -382,7 +418,9 @@ export default function InspectorPanel({
                 <div className="card-text">{p.text}</div>
                 <div className="meta card-tags">
                   {isRovo ? (
-                    <span className="sev rovo">Rovo</span>
+                    <span className={`audit-source ${classifyAuditSource(p)}`}>
+                      {AUDIT_SOURCE_LABEL[classifyAuditSource(p)]}
+                    </span>
                   ) : (
                     <span className={`sev ${p.severity}`}>{SEVERITY_LABEL[p.severity]}</span>
                   )}
@@ -484,7 +522,8 @@ export default function InspectorPanel({
                 )}
               </div>
             );
-          })
+          })}
+          </>
         )}
       </section>
 
@@ -511,17 +550,46 @@ export default function InspectorPanel({
                 {chainTampered ? 'Chain tampered' : 'Chain verified'}
               </span>
             </span>
-            {onVerifyAuditChain && (
-              <Button
-                size="compact-xs"
-                variant="subtle"
-                color="gray"
-                loading={verifyingChain}
-                onClick={onVerifyAuditChain}
-              >
-                Verify chain
-              </Button>
-            )}
+            <span className="audit-actions">
+              {onVerifyAuditChain && (
+                <Button
+                  size="compact-xs"
+                  variant="subtle"
+                  color="gray"
+                  loading={verifyingChain}
+                  onClick={onVerifyAuditChain}
+                >
+                  Verify chain
+                </Button>
+              )}
+              {tamperFrozen
+                ? onClearTamperDrill && (
+                    <Button
+                      size="compact-xs"
+                      variant="light"
+                      color="teal"
+                      loading={runningTamperDrill}
+                      leftSection={<ShieldCheck size={12} strokeWidth={2} />}
+                      onClick={onClearTamperDrill}
+                    >
+                      Restore verified chain
+                    </Button>
+                  )
+                : onRunTamperDrill && (
+                    <Tooltip label="Corrupts one audit entry to prove the SHA-256 chain catches it" withArrow>
+                      <Button
+                        size="compact-xs"
+                        variant="light"
+                        color="red"
+                        loading={runningTamperDrill}
+                        leftSection={<ShieldAlert size={12} strokeWidth={2} />}
+                        onClick={onRunTamperDrill}
+                      >
+                        Run tamper drill
+                      </Button>
+                    </Tooltip>
+                  )}
+            </span>
           </h3>
           <ol className="audit">
             {(record?.auditLog || []).slice(0, 6).map((a, i) => (

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 
 const lightTableDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -24,6 +25,7 @@ async function loadProductionEngines() {
           MAX_DIFF_DIMENSION,
           PIXEL_DIFF_THRESHOLD
         } from './pixelDiff.ts';
+        export { DEMO_BANNERS } from '../../../src/demoAssets.js';
       `,
       resolveDir: path.join(lightTableDir, 'src'),
       loader: 'ts'
@@ -183,6 +185,171 @@ test('pixelDiff evaluates 4-channel RGBA parity between freeze zones and heatmap
   const clamped = clampDiffDimensions(4096, 2048);
   assert.equal(clamped.width, MAX_DIFF_DIMENSION);
   assert.equal(clamped.height, MAX_DIFF_DIMENSION / 2);
+});
+
+/**
+ * Decodes an 8-bit RGB or RGBA, non-interlaced PNG (the demo banners) into RGBA bytes.
+ * Node has no canvas, so this stands in for ctx.getImageData in the browser.
+ */
+function decodePngToRgba(base64) {
+  const png = Buffer.from(base64, 'base64');
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let channels = 0;
+  const idat = [];
+  while (offset < png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString('latin1', offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      assert.equal(data[8], 8, 'Only 8-bit PNGs are supported');
+      assert.equal(data[12], 0, 'Interlaced PNGs are not supported');
+      channels = data[9] === 6 ? 4 : data[9] === 2 ? 3 : 0;
+      assert.ok(channels > 0, `Unsupported PNG color type ${data[9]}`);
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    }
+    offset += 12 + length;
+  }
+
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const pixels = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    for (let i = 0; i < stride; i++) {
+      const left = i >= channels ? pixels[y * stride + i - channels] : 0;
+      const up = y > 0 ? pixels[(y - 1) * stride + i] : 0;
+      const upLeft = y > 0 && i >= channels ? pixels[(y - 1) * stride + i - channels] : 0;
+      let predictor = 0;
+      if (filter === 1) predictor = left;
+      else if (filter === 2) predictor = up;
+      else if (filter === 3) predictor = (left + up) >> 1;
+      else if (filter === 4) {
+        const p = left + up - upLeft;
+        const pa = Math.abs(p - left);
+        const pb = Math.abs(p - up);
+        const pc = Math.abs(p - upLeft);
+        predictor = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+      }
+      pixels[y * stride + i] = (line[i] + predictor) & 0xff;
+    }
+  }
+
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let p = 0; p < width * height; p++) {
+    rgba[p * 4] = pixels[p * channels];
+    rgba[p * 4 + 1] = pixels[p * channels + 1];
+    rgba[p * 4 + 2] = pixels[p * channels + 2];
+    rgba[p * 4 + 3] = channels === 4 ? pixels[p * channels + 3] : 255;
+  }
+  return { width, height, rgba };
+}
+
+// Same Lock Boxes that the backend demo seed creates for the NovaCard Pro proof.
+const NOVACARD_ZONES = [
+  {
+    id: 'fz-fdic-disclaimer',
+    label: 'FDIC & APR Legal Disclaimer',
+    owner: 'Legal Compliance',
+    xPct: 4.3,
+    yPct: 84.4,
+    wPct: 91.4,
+    hPct: 11.4,
+    tolerancePct: 1.5,
+    driftPct: 0,
+    violated: false,
+    baselineAttachmentId: 'v1'
+  },
+  {
+    id: 'fz-price-badge',
+    label: 'Approved $59/mo Price Badge',
+    owner: 'Finance & Pricing',
+    xPct: 5.2,
+    yPct: 55.2,
+    wPct: 21.8,
+    hPct: 14.6,
+    tolerancePct: 1.5,
+    driftPct: 0,
+    violated: false,
+    baselineAttachmentId: 'v1'
+  }
+];
+
+test('pixelDiff forgives a 1px shift of an identical banner inside a Lock Box (0.00% drift)', async () => {
+  const { evaluateFreezeZonesFromBuffers } = await loadProductionEngines();
+
+  // A sharp high-contrast banner: alternating 3px black and white stripes with a text-like block.
+  const width = 120;
+  const height = 60;
+  const paintBanner = (shiftX, shiftY) => {
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const sx = x - shiftX;
+        const sy = y - shiftY;
+        const stripe = Math.floor(sx / 3) % 2 === 0;
+        const block = sx > 30 && sx < 90 && sy > 20 && sy < 40 && (sx + sy) % 5 < 2;
+        const v = stripe !== block ? 255 : 0;
+        const i = (y * width + x) * 4;
+        data[i] = v;
+        data[i + 1] = v;
+        data[i + 2] = v;
+        data[i + 3] = 255;
+      }
+    }
+    return data;
+  };
+
+  const baseData = paintBanner(0, 0);
+  const shiftedData = paintBanner(1, 1);
+  const zone = {
+    ...NOVACARD_ZONES[0],
+    xPct: 10,
+    yPct: 10,
+    wPct: 80,
+    hPct: 80
+  };
+
+  const [evaluated] = evaluateFreezeZonesFromBuffers(baseData, shiftedData, width, height, [zone]);
+  assert.equal(evaluated.driftPct, 0);
+  assert.equal(evaluated.violated, false);
+  assert.deepEqual(evaluated.bestShift, { dx: 1, dy: 1 });
+
+  // Control: the same shift beyond the +/- 2px tolerance is still caught.
+  const farData = paintBanner(3, 0);
+  const [far] = evaluateFreezeZonesFromBuffers(baseData, farData, width, height, [zone]);
+  assert.ok(far.driftPct > zone.tolerancePct, `Expected a 3px shift to drift, got ${far.driftPct}%`);
+  assert.equal(far.violated, true);
+});
+
+test('pixelDiff still fails the real NovaCard Pro v2 FDIC tamper and keeps the $59/mo badge at 0.00%', async () => {
+  const { evaluateFreezeZonesFromBuffers, DEMO_BANNERS } = await loadProductionEngines();
+
+  const v1 = decodePngToRgba(DEMO_BANNERS['novacard_banner_v1.png']);
+  const v2 = decodePngToRgba(DEMO_BANNERS['novacard_banner_v2_agency.png']);
+  assert.equal(v1.width, v2.width);
+  assert.equal(v1.height, v2.height);
+
+  const [fdic, priceBadge] = evaluateFreezeZonesFromBuffers(
+    v1.rgba,
+    v2.rgba,
+    v1.width,
+    v1.height,
+    NOVACARD_ZONES
+  );
+
+  assert.equal(fdic.violated, true, `FDIC disclaimer must fail, got ${fdic.driftPct}%`);
+  assert.ok(
+    fdic.driftPct > fdic.tolerancePct,
+    `FDIC disclaimer drift must exceed ${fdic.tolerancePct}%, got ${fdic.driftPct}%`
+  );
+  assert.equal(priceBadge.driftPct, 0);
+  assert.equal(priceBadge.violated, false);
 });
 
 test('pixelDiff.renderCertificatePng clamps tag X and footer maxWidth on narrow images and zeroes canvas', async () => {
