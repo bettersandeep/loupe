@@ -431,7 +431,7 @@ export function renderCertificatePng(
     ctx.fillStyle = '#94a3b8';
     ctx.font = '13px ui-monospace, Menlo, monospace';
     ctx.fillText(
-      `Work item: ${issueKey}  |  Asset: ${filename}  |  Verified Freeze-Magnets: ${verifiedCount}  |  Timestamp: ${timestamp}`,
+      `Work item: ${issueKey}  |  Asset: ${filename}  |  Verified Lock Boxes: ${verifiedCount}  |  Timestamp: ${timestamp}`,
       24,
       H + 54,
       footerMaxWidth

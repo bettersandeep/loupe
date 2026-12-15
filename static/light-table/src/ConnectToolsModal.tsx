@@ -27,6 +27,7 @@ import {
   Terminal
 } from 'lucide-react';
 import type { IngestConfigResponse, SeedConfluenceResponse } from './types';
+import { copyText } from './shared';
 
 type Notify = (msg: string, tone?: 'info' | 'success' | 'error') => void;
 
@@ -51,33 +52,6 @@ function useAutoDisarm(active: boolean, disarm: () => void, ms = 4000) {
 /** Single-quote escapes a value for safe interpolation in POSIX shells. */
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-/**
- * Copy text to the clipboard.
- * Forge Custom UI runs in a sandboxed iframe where `navigator.clipboard` can be blocked
- * by the host's permissions policy, so we fall back to the legacy textarea + execCommand trick.
- */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const ta = document.createElement('textarea');
-    try {
-      ta.value = text;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      return document.execCommand('copy');
-    } catch {
-      return false;
-    } finally {
-      ta.remove();
-    }
-  }
 }
 
 /** Show only the last 4 characters of a secret until the user explicitly reveals it. */
@@ -252,7 +226,7 @@ const DESIGN_PLUGINS = {
       </>,
       <>
         <strong>Send.</strong> Click <em>Send Selected Frame to Jira</em>. The frame appears here as a new version
-        and every Freeze-Magnet is checked again.
+        and every Lock Box is checked again.
       </>
     ]
   },
@@ -271,7 +245,7 @@ const DESIGN_PLUGINS = {
       </>,
       <>
         <strong>Send.</strong> Click <em>Send Active Document to Jira</em>. The document appears here as a new
-        version and every Freeze-Magnet is checked again.
+        version and every Lock Box is checked again.
       </>
     ]
   }

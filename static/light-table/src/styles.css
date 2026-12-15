@@ -2073,3 +2073,287 @@ body,
   font-size: 11px;
   font-weight: 500;
 }
+
+/* Executive Compliance Radar (jira:dashboardGadget) */
+.radar-gadget {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px 14px 16px;
+  background: var(--surface);
+  color: var(--text);
+  min-height: 240px;
+}
+
+.radar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.radar-brand,
+.radar-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.radar-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  white-space: nowrap;
+}
+
+.radar-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  gap: 8px;
+}
+
+.radar-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+.radar-kpi.is-danger {
+  border-color: var(--red-bg);
+  background: var(--red-bg);
+}
+
+.radar-kpi.is-ok {
+  border-color: var(--green-bg);
+  background: var(--green-bg);
+}
+
+.radar-kpi-value {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-strong);
+}
+
+.radar-kpi.is-danger .radar-kpi-value {
+  color: var(--red);
+}
+
+.radar-kpi.is-ok .radar-kpi-value {
+  color: var(--green);
+}
+
+.radar-kpi-label {
+  font-size: 11px;
+  color: var(--text-subtle);
+}
+
+.radar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.radar-clauses {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.radar-clause-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(60px, 2fr) 28px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.radar-clause-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-strong);
+}
+
+.radar-clause-track {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--neutral-bg);
+  overflow: hidden;
+}
+
+.radar-clause-bar {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--red);
+}
+
+.radar-clause-count {
+  text-align: right;
+  color: var(--text-subtle);
+}
+
+.radar-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.radar-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.radar-table th {
+  padding: 6px 10px;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-subtle);
+  background: var(--surface-sunken);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.radar-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.radar-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.radar-table tbody tr:hover td {
+  background: var(--surface-hover);
+}
+
+.radar-table .num-col {
+  text-align: right;
+}
+
+.radar-table td.danger {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.radar-table .action-col {
+  text-align: right;
+  width: 1%;
+  white-space: nowrap;
+}
+
+.radar-project-name {
+  margin-left: 8px;
+  color: var(--text-subtle);
+}
+
+/* Campaign Context (Teamwork Graph) */
+.twg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  margin-bottom: 6px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.context-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.context-list > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+
+.context-list dt {
+  font-size: 11px;
+  color: var(--text-subtle);
+}
+
+.context-list dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-strong);
+}
+
+.context-epic {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.context-epic-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.impact-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Offline certificate verification */
+.verify-card {
+  margin-top: 8px;
+}
+
+.verify-command {
+  display: block;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-strong);
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: all;
+}
+
+/* Lock Box templates */
+.section-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.template-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}

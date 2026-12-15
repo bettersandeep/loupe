@@ -1,14 +1,27 @@
 // JSON-RPC 2.0 dispatcher for the prooflock-mcp tools, mirroring src/rovo.js against the in-memory playground store.
-// Every tools/call with a valid issueKey appends an MCP_TOOL_INVOKED entry to the SHA-256 audit chain,
+// Every issue-scoped tools/call with a valid issueKey appends an MCP_TOOL_INVOKED entry to the SHA-256 audit chain,
 // including refused calls, exactly like safeAction() + appendToolInvocationAudit() on the backend.
-import { appendHashedAuditEntry } from './browserAuditChain';
+// list-open-proofs is project-scoped: it touches no single issue, so it writes no audit entry.
+import { appendHashedAuditEntry, verifyAuditChainDetailed } from './browserAuditChain';
 import type { BrandAuditResult, PlaygroundRecord } from './forgeBridgeShim';
+import type { GuidelineImpactResponse } from '../types';
+
+export interface OpenProofSummary {
+  issueKey: string;
+  summary: string;
+  status: string;
+  publishAllowed: boolean;
+  gateSummary: string;
+  lockBoxCount: number;
+}
 
 export interface McpStore {
   loadRecord(issueKey: string): Promise<PlaygroundRecord | null>;
   saveRecord(issueKey: string, record: PlaygroundRecord): Promise<PlaygroundRecord>;
   runBrandAudit(issueKey: string): Promise<BrandAuditResult>;
   assertSeparationOfDuties(record: PlaygroundRecord, approverAccountId: string): void;
+  listOpenProofs(projectKey: string | null): Promise<{ projectKey: string; proofs: OpenProofSummary[] }>;
+  getGuidelineImpact(issueKey: string): Promise<GuidelineImpactResponse>;
   callerAccountId: string;
 }
 
@@ -26,6 +39,7 @@ export type JsonRpcResponse =
 type ToolPayload = Record<string, unknown> & { ok: boolean };
 
 const ISSUE_KEY_RX = /^[A-Z][A-Z0-9_]*-\d+$/;
+const PROJECT_KEY_RX = /^[A-Z][A-Z0-9_]*$/;
 const ROVO_ACTOR = 'ProofLock Rovo Auditor';
 const MISSING_KEY: ToolPayload = {
   ok: false,
@@ -46,12 +60,12 @@ function issueKeySchema(verb: string) {
   };
 }
 
-/** Tool definitions copied from the `action` modules in manifest.yml. */
+/** Tool definitions mirrored from the `action` modules in manifest.yml. */
 export const MCP_TOOLS = [
   {
     name: 'check-freeze-zones',
-    title: 'Check Legal Freeze-Magnets',
-    description: 'Checks if a Jira issue passes all pixel-locked Legal Freeze-Magnets and blocker pins.',
+    title: 'Check Lock Boxes',
+    description: 'Checks if a Jira issue passes all pixel-locked legal Lock Boxes and blocker pins.',
     inputSchema: issueKeySchema('verify')
   },
   {
@@ -65,6 +79,34 @@ export const MCP_TOOLS = [
     title: 'Approve Proof Gate',
     description: 'Verifies zero violations or blocker pins and unlocks the Jira publish gate.',
     inputSchema: issueKeySchema('approve')
+  },
+  {
+    name: 'list-open-proofs',
+    title: 'List Open Proofs',
+    description: 'Lists every open creative proof in a Jira project with its Publish Gate result.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectKey: {
+          type: 'string',
+          title: 'Jira Project Key',
+          description: 'The Jira project key (e.g. MKT). Leave empty for the default project.'
+        }
+      },
+      required: []
+    }
+  },
+  {
+    name: 'get-guideline-impact',
+    title: 'Get Guideline Impact',
+    description: 'Lists every open creative in the project that the current Confluence Brand Guidelines apply to.',
+    inputSchema: issueKeySchema('use as the starting point')
+  },
+  {
+    name: 'verify-audit-chain',
+    title: 'Verify Audit Chain',
+    description: 'Re-hashes the SHA-256 audit chain of a Jira issue and reports the first broken entry.',
+    inputSchema: issueKeySchema('verify')
   }
 ];
 
@@ -140,7 +182,7 @@ async function approveProofCertificate(issueKey: string, store: McpStore): Promi
     at: record.approvedAt,
     actor: ROVO_ACTOR,
     action: 'APPROVED_CERTIFICATE',
-    detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins. Publish gate unlocked.`
+    detail: `Verified ${record.freezeZones.length} Lock Box(es) and 0 blocker pins. Publish gate unlocked.`
   });
   const saved = await store.saveRecord(issueKey, record);
   return {
@@ -152,18 +194,72 @@ async function approveProofCertificate(issueKey: string, store: McpStore): Promi
   };
 }
 
-const TOOL_HANDLERS: Record<string, (issueKey: string, store: McpStore) => Promise<ToolPayload>> = {
+async function getGuidelineImpact(issueKey: string, store: McpStore): Promise<ToolPayload> {
+  const impact = await store.getGuidelineImpact(issueKey);
+  return { ...impact, ok: impact.ok !== false, issueKey };
+}
+
+/** Reports the chain as it was before this call; the MCP_TOOL_INVOKED entry is appended afterwards. */
+async function verifyAuditChain(issueKey: string, store: McpStore): Promise<ToolPayload> {
+  const record = await store.loadRecord(issueKey);
+  if (!record) throw new Error(`Issue ${issueKey} does not exist in the playground.`);
+  const verdict = await verifyAuditChainDetailed(record.auditLog);
+  return {
+    ok: true,
+    issueKey,
+    valid: verdict.valid,
+    count: verdict.count,
+    brokenIndex: verdict.brokenIndex,
+    expectedHash: verdict.expectedHash,
+    actualHash: verdict.actualHash,
+    tamperFrozen: record.tamperFrozen === true
+  };
+}
+
+async function listOpenProofs(args: Record<string, unknown> | undefined, store: McpStore): Promise<ToolPayload> {
+  const rawKey = String(args?.projectKey ?? '').trim().toUpperCase();
+  if (rawKey && !PROJECT_KEY_RX.test(rawKey)) {
+    return { ok: false, error: `Invalid projectKey "${rawKey}". Provide a Jira project key such as MKT.` };
+  }
+  const result = await store.listOpenProofs(rawKey || null);
+  return { ok: true, projectKey: result.projectKey, count: result.proofs.length, proofs: result.proofs };
+}
+
+const ISSUE_TOOL_HANDLERS: Record<string, (issueKey: string, store: McpStore) => Promise<ToolPayload>> = {
   'check-freeze-zones': checkFreezeZones,
   'audit-brand-guidelines': auditBrandGuidelines,
-  'approve-proof-cert': approveProofCertificate
+  'approve-proof-cert': approveProofCertificate,
+  'get-guideline-impact': getGuidelineImpact,
+  'verify-audit-chain': verifyAuditChain
 };
 
+const PROJECT_TOOL_HANDLERS: Record<
+  string,
+  (args: Record<string, unknown> | undefined, store: McpStore) => Promise<ToolPayload>
+> = {
+  'list-open-proofs': listOpenProofs
+};
+
+// Object.hasOwn so names like "constructor" or "__proto__" never resolve to inherited properties.
+function isKnownTool(name: unknown): name is string {
+  return typeof name === 'string' && (Object.hasOwn(ISSUE_TOOL_HANDLERS, name) || Object.hasOwn(PROJECT_TOOL_HANDLERS, name));
+}
+
 async function callTool(name: string, args: Record<string, unknown> | undefined, store: McpStore): Promise<ToolPayload> {
+  if (Object.hasOwn(PROJECT_TOOL_HANDLERS, name)) {
+    try {
+      return await PROJECT_TOOL_HANDLERS[name](args, store);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: `Could not complete ${name}: ${message}` };
+    }
+  }
+
   const issueKey = extractIssueKey(args);
   if (!issueKey) return MISSING_KEY;
   let result: ToolPayload;
   try {
-    result = await TOOL_HANDLERS[name](issueKey, store);
+    result = await ISSUE_TOOL_HANDLERS[name](issueKey, store);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     result = { ok: false, issueKey, error: `Could not complete ${name} for ${issueKey}: ${message}` };
@@ -194,8 +290,7 @@ export async function handleMcpJsonRpc(request: JsonRpcRequest, store: McpStore)
 
   if (request.method === 'tools/call') {
     const name = request.params?.name;
-    // Object.hasOwn so names like "constructor" or "__proto__" never resolve to inherited properties.
-    if (typeof name !== 'string' || !Object.hasOwn(TOOL_HANDLERS, name)) {
+    if (!isKnownTool(name)) {
       return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${String(name)}` } };
     }
     const payload = await callTool(name, request.params?.arguments, store);

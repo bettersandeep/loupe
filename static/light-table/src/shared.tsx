@@ -21,6 +21,52 @@ export type CertificatePreview = {
 /** Shared props for every lucide icon so stroke weight and size stay uniform. */
 export const ICON = { size: 14, strokeWidth: 1.75 } as const;
 
+/** Offline check that judges run outside Jira. File names match the downloads of the verification bundle. */
+export const VERIFY_COMMAND = 'node scripts/verify-certificate.mjs proof-cert.json proof.png';
+
+/** Saves a data URI as a file through a temporary <a download> link. */
+export function downloadDataUri(filename: string, dataUri: string) {
+  const link = document.createElement('a');
+  link.href = dataUri;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+/** Saves a value as a pretty-printed JSON file. */
+export function downloadJsonFile(filename: string, data: unknown) {
+  const json = JSON.stringify(data, null, 2);
+  downloadDataUri(filename, `data:application/json;charset=utf-8,${encodeURIComponent(json)}`);
+}
+
+/**
+ * Copies text to the clipboard.
+ * Forge Custom UI runs in a sandboxed iframe where `navigator.clipboard` can be blocked
+ * by the host's permissions policy, so we fall back to the legacy textarea + execCommand trick.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement('textarea');
+    try {
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+    }
+  }
+}
+
 export const SEVERITY_LABEL: Record<PinSeverity, string> = {
   info: 'Info',
   change: 'Change',
@@ -110,6 +156,19 @@ export function GateBadge({ allowed, children }: { allowed: boolean; children: R
     <span className={`gate-badge ${allowed ? 'ok' : 'blocked'}`}>
       {allowed ? <ShieldCheck size={13} strokeWidth={2} /> : <ShieldAlert size={13} strokeWidth={2} />}
       {children}
+    </span>
+  );
+}
+
+/** Honest notice that campaign data came from the Jira/Confluence REST fallback, not Teamwork Graph. */
+export function TeamworkGraphDegradedBadge() {
+  return (
+    <span
+      className="twg-badge"
+      title="Teamwork Graph did not answer, so ProofLock read the campaign data from the Jira and Confluence REST APIs."
+    >
+      <Info size={11} strokeWidth={2} />
+      Teamwork Graph degraded - using Jira/Confluence REST fallback
     </span>
   );
 }

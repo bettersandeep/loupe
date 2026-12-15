@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { invoke } from '@forge/bridge';
+// `forgeView` because App already has a `view` state for the canvas camera.
+import { invoke, view as forgeView } from '@forge/bridge';
 import {
   ActionIcon,
   Button,
@@ -20,6 +21,7 @@ import {
   ChevronsLeftRight,
   Columns2,
   Diff,
+  Download,
   FileText,
   Image as ImageIcon,
   Layers,
@@ -43,6 +45,7 @@ import type {
   FreezeZone,
   JiraTransition,
   LinkedIssueInfo,
+  LockBoxTemplate,
   ProjectProofItem,
   ProofAttachment,
   ProofPin,
@@ -62,6 +65,7 @@ import {
 // Type-only import: the PDF engine (and its large pdfjs-dist dependency) is loaded lazily
 // with a dynamic import() the first time a PDF attachment is rendered.
 import type { PdfRenderResult } from './pdfEngine';
+import ComplianceRadarGadget from './ComplianceRadarGadget';
 import ConfluenceProofCard from './ConfluenceProofCard';
 import ConnectToolsModal from './ConnectToolsModal';
 import IssueContextSidebar from './IssueContextSidebar';
@@ -70,6 +74,8 @@ import InspectorPanel from './InspectorPanel';
 import ProofModals from './ProofModals';
 import {
   BrandMark,
+  downloadDataUri,
+  downloadJsonFile,
   EmptyState,
   formatError,
   GateBadge,
@@ -77,6 +83,7 @@ import {
   Lozenge,
   summarizeAuditSources,
   Toast,
+  VERIFY_COMMAND,
   type AuditFindingLike,
   type BoxGeometry,
   type CertificatePreview,
@@ -133,9 +140,9 @@ const TOOL_DATA = [
   {
     value: 'lockbox',
     label: (
-      <span className="seg-label" title="Draw a Legal Freeze-Magnet (L)">
+      <span className="seg-label" title="Draw a Lock Box (L)">
         <SquareDashed {...ICON} />
-        Lock box
+        Lock Box
       </span>
     )
   }
@@ -315,6 +322,23 @@ function isConfluenceMacroContext(ctx: ContextInfo | null | undefined): boolean 
   );
 }
 
+/** Module key of the jira:dashboardGadget in manifest.yml. */
+const COMPLIANCE_RADAR_MODULE_KEY = 'prooflock-compliance-radar';
+
+function isComplianceRadarContext(ctx: ContextInfo | null | undefined): boolean {
+  return Boolean(ctx && ctx.moduleKey === COMPLIANCE_RADAR_MODULE_KEY);
+}
+
+/** Reads the Forge module key from the host. Returns null when the host does not answer. */
+async function readForgeModuleKey(): Promise<string | null> {
+  try {
+    const context = await forgeView.getContext();
+    return typeof context?.moduleKey === 'string' ? context.moduleKey : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [contextInfo, setContextInfo] = useState<ContextInfo | null>(null);
   const [selectedIssueKey, setSelectedIssueKey] = useState<string | null>(null);
@@ -425,6 +449,11 @@ export default function App() {
   const [runningTamperDrill, setRunningTamperDrill] = useState(false);
   const [savingSod, setSavingSod] = useState(false);
 
+  // Reusable Lock Box templates. null means "not loaded yet".
+  const [lockBoxTemplates, setLockBoxTemplates] = useState<LockBoxTemplate[] | null>(null);
+  const [lockBoxTemplatesError, setLockBoxTemplatesError] = useState<string | null>(null);
+  const [templateBusy, setTemplateBusy] = useState(false);
+
   // Adding a new Pin
   const [pendingPin, setPendingPin] = useState<{ xPct: number; yPct: number } | null>(null);
   const [pinTitle, setPinTitle] = useState('');
@@ -501,6 +530,8 @@ export default function App() {
     setDragCurr(null);
     dragCurrRef.current = null;
     setConnectOpen(false);
+    setLockBoxTemplates(null);
+    setLockBoxTemplatesError(null);
   }, [selectedIssueKey]);
 
   /**
@@ -641,9 +672,21 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
+        // The dashboard gadget has no issue or project, so detect it before asking the backend for context.
+        const moduleKey = await readForgeModuleKey();
+        if (moduleKey === COMPLIANCE_RADAR_MODULE_KEY) {
+          setContextInfo({
+            moduleType: 'jira:dashboardGadget',
+            moduleKey,
+            issueKey: null,
+            projectKey: null
+          });
+          setLoading(false);
+          return;
+        }
         const ctx = (await invoke('getContextInfo')) as ContextInfo;
         setContextInfo(ctx);
-        if (isConfluenceMacroContext(ctx)) {
+        if (isConfluenceMacroContext(ctx) || isComplianceRadarContext(ctx)) {
           setLoading(false);
           return;
         }
@@ -1090,7 +1133,7 @@ export default function App() {
     setPdfPage(clamped);
   };
 
-  // Automatically run deterministic pixel-diff across every Legal Freeze-Magnet when images load.
+  // Automatically run deterministic pixel-diff across every Lock Box when images load.
   // Always evaluates baselineAttachmentId vs gatedActiveId (never cleared by viewing older versions).
   // Evaluates ONLY Lock Boxes on the current page, preserving other pages' driftPct and violated.
   useEffect(() => {
@@ -1283,7 +1326,7 @@ export default function App() {
     }
     setConfirmSeedOverwrite(false);
 
-    setBusyMsg('Seeding NovaCard Pro v1 + v2 and Legal Freeze-Magnets…');
+    setBusyMsg('Seeding NovaCard Pro v1 + v2 and legal Lock Boxes…');
     try {
       const res = (await invoke('seedGoldenDemo', {
         issueKey: selectedIssueKey || contextInfo?.issueKey || undefined,
@@ -1345,7 +1388,7 @@ export default function App() {
               }
             : prev
         );
-        showToast('Uploaded v3 fix. Verifying Freeze-Magnets…', 'success');
+        showToast('Uploaded v3 fix. Verifying Lock Boxes…', 'success');
       });
     } catch (err: unknown) {
       showToast(`Upload v3 failed: ${formatError(err)}`, 'error');
@@ -1651,7 +1694,7 @@ export default function App() {
       lastEvalSig.current = '';
       setDiffUri(null);
       await loadIssueState(issueKey);
-      showToast(`Uploaded ${file.name}. Verifying Freeze-Magnets…`, 'success');
+      showToast(`Uploaded ${file.name}. Verifying Lock Boxes…`, 'success');
     } catch (err: unknown) {
       showToast(`Upload failed: ${formatError(err)}`, 'error');
     } finally {
@@ -1745,12 +1788,145 @@ export default function App() {
 
   const handleDownloadCertificate = () => {
     if (!certPreview) return;
-    const link = document.createElement('a');
-    link.href = certPreview.dataUri;
-    link.download = `PROOFLOCK_CERTIFICATE_${certPreview.issueKey}.png`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    downloadDataUri(`PROOFLOCK_CERTIFICATE_${certPreview.issueKey}.png`, certPreview.dataUri);
+  };
+
+  /**
+   * Saves the gated proof exactly as it was hashed for the certificate (the rendered page for a PDF),
+   * so `node scripts/verify-certificate.mjs` recomputes the same SHA-256 outside Jira.
+   */
+  const handleDownloadProofImage = () => {
+    if (!state) return;
+    const gatedAtt = state.attachments.find((a) => a.id === gatedActiveId);
+    const gatedKey = imageCacheKey(gatedAtt, pdfPage);
+    const uri = gatedKey ? imgCache[gatedKey] : undefined;
+    if (!uri) {
+      showToast('The gated proof image is still loading. Try again in a moment.', 'info');
+      return;
+    }
+    downloadDataUri('proof.png', uri);
+  };
+
+  /** Saves proof-cert.json: the approved SHA-256, the gate result, the Lock Boxes, and the hash-chained audit log. */
+  const handleDownloadVerificationBundle = () => {
+    if (!state) return;
+    const record = state.record;
+    if (!record.approvedSha256) {
+      showToast('Attach the certificate first. The bundle needs the approved SHA-256.', 'info');
+      return;
+    }
+    const gatedAtt = state.attachments.find((a) => a.id === gatedActiveId);
+    const lockBoxes = [];
+    for (const z of record.freezeZones || []) {
+      lockBoxes.push({
+        id: z.id,
+        label: z.label,
+        owner: z.owner,
+        page: z.page || 1,
+        xPct: z.xPct,
+        yPct: z.yPct,
+        wPct: z.wPct,
+        hPct: z.hPct,
+        tolerancePct: z.tolerancePct,
+        driftPct: z.driftPct,
+        violated: z.violated
+      });
+    }
+    downloadJsonFile('proof-cert.json', {
+      format: 'prooflock-verification-bundle',
+      version: 1,
+      issueKey: state.issueKey,
+      proofFilename: gatedAtt?.filename || 'proof.png',
+      proofAttachmentId: gatedActiveId,
+      sha256: record.approvedSha256,
+      approvedAt: record.approvedAt ?? null,
+      approvedBy: record.approvedBy ?? null,
+      gate: record.gate,
+      lockBoxes,
+      auditChain: state.auditChain ?? null,
+      auditLog: record.auditLog || [],
+      verifyCommand: VERIFY_COMMAND
+    });
+  };
+
+  const handleLoadLockBoxTemplates = async () => {
+    if (!state) return;
+    const issueKey = state.issueKey;
+    try {
+      const res = (await invoke('listLockBoxTemplates', { issueKey })) as {
+        ok?: boolean;
+        error?: string;
+        templates?: LockBoxTemplate[];
+      };
+      if (res?.ok === false) {
+        throw new Error(res.error || 'Could not load Lock Box templates.');
+      }
+      if (activeIssueKeyRef.current !== issueKey) return;
+      setLockBoxTemplates(Array.isArray(res?.templates) ? res.templates : []);
+      setLockBoxTemplatesError(null);
+    } catch (err: unknown) {
+      // An older backend has no template resolvers. Show that honestly instead of an empty list.
+      if (activeIssueKeyRef.current !== issueKey) return;
+      setLockBoxTemplates([]);
+      setLockBoxTemplatesError(formatError(err));
+    }
+  };
+
+  const handleSaveLockBoxTemplate = async (name: string): Promise<boolean> => {
+    const trimmed = name.trim();
+    if (!state || !trimmed || templateBusy) return false;
+    setTemplateBusy(true);
+    try {
+      // The backend reads the Lock Boxes from the stored record, not from this payload.
+      const res = (await invoke('saveLockBoxTemplate', { issueKey: state.issueKey, name: trimmed })) as {
+        ok?: boolean;
+        error?: string;
+        template?: LockBoxTemplate;
+      };
+      if (res?.ok === false) {
+        throw new Error(res.error || 'Could not save the Lock Box template.');
+      }
+      // Force a fresh list the next time the Templates menu opens.
+      setLockBoxTemplates(null);
+      showToast(`Saved "${trimmed}" as a Lock Box template.`, 'success');
+      return true;
+    } catch (err: unknown) {
+      showToast(`Template save failed: ${formatError(err)}`, 'error');
+      return false;
+    } finally {
+      setTemplateBusy(false);
+    }
+  };
+
+  const handleApplyLockBoxTemplate = async (template: LockBoxTemplate) => {
+    if (!state || templateBusy) return;
+    const issueKey = state.issueKey;
+    setTemplateBusy(true);
+    try {
+      await enqueueIssueAction(issueKey, async () => {
+        const res = (await invoke('applyLockBoxTemplate', { issueKey, templateId: template.id })) as {
+          ok?: boolean;
+          error?: string;
+          record?: ProofRecord;
+        };
+        if (res?.ok === false) {
+          throw new Error(res.error || 'Could not apply the Lock Box template.');
+        }
+        if (res?.record) {
+          // New Lock Boxes must be diffed against the latest version before the gate can clear.
+          lastEvalSig.current = '';
+          if (stateRef.current && stateRef.current.issueKey === issueKey) {
+            stateRef.current = { ...stateRef.current, record: res.record };
+          }
+          setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
+        }
+        showToast(`Applied the "${template.name}" Lock Box template.`, 'success');
+      });
+    } catch (err: unknown) {
+      showToast(`Template apply failed: ${formatError(err)}`, 'error');
+    } finally {
+      setTemplateBusy(false);
+    }
   };
 
   const handleRunTransition = async (tr: JiraTransition) => {
@@ -1919,7 +2095,7 @@ export default function App() {
         setPendingBox(null);
         setTool('pan');
         focusZone(newZone.id);
-        showToast(`Locked "${newZone.label}" as a Freeze-Magnet.`, 'success');
+        showToast(`Locked "${newZone.label}" as a Lock Box.`, 'success');
       }
     } finally {
       setSavingBox(false);
@@ -2327,8 +2503,8 @@ export default function App() {
     void createLinkedTask({
       keyTag: `zone:${zone.id}`,
       payload: { freezeZoneId: zone.id },
-      summary: `Fix Freeze-Magnet violation: ${zone.label}`,
-      description: `PROOFLOCK detected ${zone.driftPct.toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Legal Freeze-Magnet "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`,
+      summary: `Fix Lock Box violation: ${zone.label}`,
+      description: `PROOFLOCK detected ${zone.driftPct.toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Lock Box "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`,
       successNoun: 'linked fix ticket',
       errorPrefix: 'Create fix ticket failed'
     });
@@ -2340,7 +2516,12 @@ export default function App() {
   const shellClass = isFullPage ? 'studio-shell full-page' : 'studio-shell';
   const toastNode = toast && <Toast msg={toast.msg} tone={toast.tone} />;
 
-  // View 0: Confluence macro proof card
+  // View 0a: executive Compliance Radar (jira:dashboardGadget)
+  if (isComplianceRadarContext(contextInfo)) {
+    return <ComplianceRadarGadget />;
+  }
+
+  // View 0b: Confluence macro proof card
   if (isConfluenceMacroContext(contextInfo)) {
     return <ConfluenceProofCard initialIssueKey={contextInfo?.issueKey || null} />;
   }
@@ -2599,7 +2780,7 @@ export default function App() {
                   ? SELF_APPROVAL_BLOCKED_MSG
                   : gate?.allowed
                     ? 'Preview the stamped certificate, then attach or download it'
-                    : 'Clear all Freeze-Magnets and blocker pins first'
+                    : 'Clear all Lock Boxes and blocker pins first'
               }
               withArrow
             >
@@ -2614,6 +2795,18 @@ export default function App() {
                   Export certificate
                 </Button>
               </span>
+            </Tooltip>
+          )}
+          {attachments.length > 0 && record?.approvedSha256 && (
+            <Tooltip label={`Verify offline with: ${VERIFY_COMMAND}`} withArrow>
+              <Button
+                size="xs"
+                variant="default"
+                leftSection={<Download {...ICON} />}
+                onClick={handleDownloadVerificationBundle}
+              >
+                Download verification bundle (.json)
+              </Button>
             </Tooltip>
           )}
           {attachments.length > 0 && (
@@ -2687,7 +2880,7 @@ export default function App() {
         >
           Supports PNG, JPG, WebP, multi-page PDF (Google Docs / Word / Canva exports), and live Figma frames. Attach a
           proof to this work item, push a frame from Figma, or seed the demo: a v1 baseline, a v2 agency edit with a
-          shrunken disclaimer, and two Legal Freeze-Magnets.
+          shrunken disclaimer, and two legal Lock Boxes.
         </EmptyState>
       ) : (
         <div className="workspace">
@@ -2817,7 +3010,7 @@ export default function App() {
                       : 'Changed pixels highlight in crimson'}
                 </span>
                 <span className="dot" />
-                <span>Select a lock box to move or resize it</span>
+                <span>Select a Lock Box to move or resize it</span>
                 <span className="dot" />
                 <span>
                   <Kbd size="xs">Ctrl</Kbd> / <Kbd size="xs">⌘</Kbd> + scroll to zoom
@@ -2829,14 +3022,14 @@ export default function App() {
                   </>
                 )}
                 <span className="hint-keys">
-                  <Kbd size="xs">P</Kbd> Pin <Kbd size="xs">L</Kbd> Lock box <Kbd size="xs">Esc</Kbd> Inspect
+                  <Kbd size="xs">P</Kbd> Pin <Kbd size="xs">L</Kbd> Lock Box <Kbd size="xs">Esc</Kbd> Inspect
                 </span>
               </div>
             ) : (
               <div className="mode-bar">
                 {tool === 'pin' ? <MapPin {...ICON} /> : <SquareDashed {...ICON} />}
                 <span className="mode-bar-text">
-                  <strong>{tool === 'pin' ? 'Pin mode.' : 'Lock box mode.'}</strong>{' '}
+                  <strong>{tool === 'pin' ? 'Pin mode.' : 'Lock Box mode.'}</strong>{' '}
                   {tool === 'pin'
                     ? 'Click the proof to place a comment.'
                     : 'Drag a rectangle over legal text, a price, or a logo to freeze its pixels.'}
@@ -3134,6 +3327,15 @@ export default function App() {
             onRunTamperDrill={() => void handleTamperDrill('runTamperDrill')}
             onClearTamperDrill={() => void handleTamperDrill('clearTamperDrill')}
             onToggleStrictSod={(strict) => void handleToggleStrictSod(strict)}
+            campaignContext={state?.campaignContext ?? null}
+            twgStatus={state?.twgStatus}
+            lockBoxTemplates={lockBoxTemplates}
+            lockBoxTemplatesError={lockBoxTemplatesError}
+            templateBusy={templateBusy}
+            onLoadLockBoxTemplates={() => void handleLoadLockBoxTemplates()}
+            onSaveLockBoxTemplate={handleSaveLockBoxTemplate}
+            onApplyLockBoxTemplate={(template) => void handleApplyLockBoxTemplate(template)}
+            onDownloadProofImage={handleDownloadProofImage}
           />
         </div>
       )}

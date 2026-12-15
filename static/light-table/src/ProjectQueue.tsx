@@ -52,7 +52,7 @@ export default function ProjectQueue({
           <div className="queue-head">
             <h1 className="queue-title">Creative proof queue</h1>
             <p className="queue-sub">
-              Open a work item to compare versions, inspect Legal Freeze-Magnets, and run a Rovo brand audit.
+              Open a work item to compare versions, inspect legal Lock Boxes, and run a Rovo brand audit.
             </p>
           </div>
           <div className="queue-list" role="list">
@@ -99,7 +99,7 @@ export default function ProjectQueue({
             </Button>
           }
         >
-          Create a demo work item with a baseline banner, an agency edit, and two Legal Freeze-Magnets.
+          Create a demo work item with a baseline banner, an agency edit, and two legal Lock Boxes.
         </EmptyState>
       )}
       {toastNode}

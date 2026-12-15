@@ -112,6 +112,8 @@ export interface ProofRecord {
   certificateSha256?: string | null;
   /** SHA-256 of the exported certificate, written by attachCertificate. */
   approvedSha256?: string | null;
+  approvedAt?: string | null;
+  approvedBy?: string | null;
   /** true while a tamper drill has broken the audit chain and frozen the Publish Gate */
   tamperFrozen?: boolean;
   /** Backup of the entry a tamper drill edited. Only present while a drill can be restored. */
@@ -130,7 +132,79 @@ export interface ProofStateResponse {
   tamperFrozen?: boolean;
   strictSod?: boolean;
   selfApprovalWarning?: boolean;
+  campaignContext?: CampaignContext | null;
+  /** 'degraded' when Teamwork Graph is down and the backend used the Jira/Confluence REST fallback. */
+  twgStatus?: TeamworkGraphStatus;
   error?: string;
+}
+
+export type TeamworkGraphStatus = 'ok' | 'degraded';
+
+/** Campaign facts that the backend reads from Teamwork Graph, or from Jira/Confluence REST as a fallback. */
+export interface CampaignContext {
+  epic?: { key: string; summary: string; status?: string } | null;
+  reviewers?: string[];
+  brandGuide?: { title: string; status?: string; url?: string } | null;
+  twgStatus?: TeamworkGraphStatus;
+}
+
+export interface GuidelineImpactItem {
+  issueKey: string;
+  summary: string;
+  status?: string;
+  gateAllowed?: boolean;
+  reason?: string;
+}
+
+/** Result of the getGuidelineImpact resolver: open creatives that the current brand guide applies to. */
+export interface GuidelineImpactResponse {
+  ok?: boolean;
+  error?: string;
+  guideline?: { title: string; updatedAt?: string; url?: string } | null;
+  affected?: GuidelineImpactItem[];
+  twgStatus?: TeamworkGraphStatus;
+}
+
+export interface LockBoxTemplate {
+  id: string;
+  name: string;
+  zoneCount?: number;
+  createdBy?: string;
+  createdAt?: string;
+}
+
+export interface ComplianceRadarKpis {
+  blockedProofs: number;
+  clearedProofs: number;
+  tamperedChains: number;
+  meanRevisions: number;
+}
+
+export interface ComplianceRadarClause {
+  clause: string;
+  count: number;
+}
+
+export interface ComplianceRadarProject {
+  projectKey: string;
+  projectName?: string;
+  proofCount: number;
+  blockedCount: number;
+  clearedCount: number;
+  tamperedCount: number;
+  meanRevisions: number;
+  /** Full audit pack for this project, when the backend sends it. */
+  auditPack?: unknown;
+}
+
+/** Result of the getComplianceRadar resolver that feeds the executive dashboard gadget. */
+export interface ComplianceRadarResponse {
+  ok?: boolean;
+  error?: string;
+  generatedAt?: string;
+  kpis?: ComplianceRadarKpis;
+  topViolatedClauses?: ComplianceRadarClause[];
+  projects?: ComplianceRadarProject[];
 }
 
 export interface ProjectProofItem {

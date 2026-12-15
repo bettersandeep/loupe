@@ -41,8 +41,9 @@ export default function IssueContextSidebar({
       <div className={`card ${g && !g.allowed ? 'is-danger' : ''}`}>
         <div className="card-title">{g?.summary || 'No proofs on this work item yet.'}</div>
         <div className="meta">
-          {atts.length} proof{atts.length === 1 ? '' : 's'} · {rec?.freezeZones?.length || 0} Freeze-Magnet
-          {(rec?.freezeZones?.length || 0) === 1 ? '' : 's'} · {openPins} open pin{openPins === 1 ? '' : 's'}
+          {atts.length} proof{atts.length === 1 ? '' : 's'} · {rec?.freezeZones?.length || 0}{' '}
+          {(rec?.freezeZones?.length || 0) === 1 ? 'Lock Box' : 'Lock Boxes'} · {openPins} open pin
+          {openPins === 1 ? '' : 's'}
         </div>
       </div>
 

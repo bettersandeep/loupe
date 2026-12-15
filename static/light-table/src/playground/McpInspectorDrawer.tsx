@@ -5,25 +5,41 @@ import skillMarkdown from 'prooflock-skills/proof-compliance-audit/SKILL.md?raw'
 import { playgroundMcpCall, PLAYGROUND_ISSUE_KEY } from './forgeBridgeShim';
 import type { JsonRpcRequest, JsonRpcResponse } from './browserMcpServer';
 
-type MethodChoice = 'tools/list' | 'check-freeze-zones' | 'audit-brand-guidelines' | 'approve-proof-cert';
+type MethodChoice =
+  | 'tools/list'
+  | 'check-freeze-zones'
+  | 'audit-brand-guidelines'
+  | 'approve-proof-cert'
+  | 'list-open-proofs'
+  | 'get-guideline-impact'
+  | 'verify-audit-chain';
 
 const METHOD_DATA: { value: MethodChoice; label: string }[] = [
   { value: 'check-freeze-zones', label: 'tools/call: check-freeze-zones' },
   { value: 'audit-brand-guidelines', label: 'tools/call: audit-brand-guidelines' },
   { value: 'approve-proof-cert', label: 'tools/call: approve-proof-cert' },
+  { value: 'list-open-proofs', label: 'tools/call: list-open-proofs' },
+  { value: 'get-guideline-impact', label: 'tools/call: get-guideline-impact' },
+  { value: 'verify-audit-chain', label: 'tools/call: verify-audit-chain' },
   { value: 'tools/list', label: 'tools/list' }
 ];
 
 function buildRequest(choice: MethodChoice, id: number): string {
-  const request: JsonRpcRequest =
-    choice === 'tools/list'
-      ? { jsonrpc: '2.0', id: `prooflock-mcp-${id}`, method: 'tools/list' }
-      : {
-          jsonrpc: '2.0',
-          id: `prooflock-mcp-${id}`,
-          method: 'tools/call',
-          params: { name: choice, arguments: { issueKey: PLAYGROUND_ISSUE_KEY } }
-        };
+  const requestId = `prooflock-mcp-${id}`;
+  let request: JsonRpcRequest;
+  if (choice === 'tools/list') {
+    request = { jsonrpc: '2.0', id: requestId, method: 'tools/list' };
+  } else if (choice === 'list-open-proofs') {
+    // Project-scoped: the only tool that takes a project key instead of an issue key.
+    request = { jsonrpc: '2.0', id: requestId, method: 'tools/call', params: { name: choice, arguments: { projectKey: 'MKT' } } };
+  } else {
+    request = {
+      jsonrpc: '2.0',
+      id: requestId,
+      method: 'tools/call',
+      params: { name: choice, arguments: { issueKey: PLAYGROUND_ISSUE_KEY } }
+    };
+  }
   return JSON.stringify(request, null, 2);
 }
 
@@ -123,8 +139,9 @@ export default function McpInspectorDrawer({ opened, onClose }: McpInspectorDraw
           {parseError && <pre className="pg-code pg-response is-error">{parseError}</pre>}
           {response && <pre className="pg-code pg-response">{JSON.stringify(response, null, 2)}</pre>}
           <p className="pg-footnote">
-            Each tools/call appends an MCP_TOOL_INVOKED entry to the SHA-256 audit chain of {PLAYGROUND_ISSUE_KEY}. Close
-            the inspector to see new pins and audit entries on the canvas.
+            Each issue tools/call appends an MCP_TOOL_INVOKED entry to the SHA-256 audit chain of {PLAYGROUND_ISSUE_KEY}.
+            list-open-proofs reads the whole project, so it writes no entry. Close the inspector to see new pins and
+            audit entries on the canvas.
           </p>
         </Tabs.Panel>
 

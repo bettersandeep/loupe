@@ -2,12 +2,18 @@
 // It runs the resolver logic of src/index.js, src/storage.js and src/rovo.js against an in-memory store,
 // pre-seeded exactly like seedGoldenDemo on MKT-101. Nothing leaves the browser.
 import type {
+  CampaignContext,
+  ComplianceRadarProject,
+  ComplianceRadarResponse,
   CopyBlock,
   CopyLayer,
   FreezeZone,
   GateState,
+  GuidelineImpactItem,
+  GuidelineImpactResponse,
   JiraTransition,
   LinkedIssueInfo,
+  LockBoxTemplate,
   ProofAttachment,
   ProofPin,
   ProofRecord
@@ -20,7 +26,13 @@ import {
   type DetailedChainVerdict
 } from './browserAuditChain';
 import { auditCopyBlocks, parseBrandGuide, pinBrandFindings, type BrandFinding } from './browserBrandAudit';
-import { handleMcpJsonRpc, type JsonRpcRequest, type JsonRpcResponse, type McpStore } from './browserMcpServer';
+import {
+  handleMcpJsonRpc,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type McpStore,
+  type OpenProofSummary
+} from './browserMcpServer';
 
 export interface PlaygroundGate extends GateState {
   tamperFrozen: boolean;
@@ -64,6 +76,16 @@ interface IssueState {
   record: PlaygroundRecord;
 }
 
+type TemplateZone = Pick<FreezeZone, 'label' | 'owner' | 'xPct' | 'yPct' | 'wPct' | 'hPct' | 'tolerancePct'>;
+
+interface StoredLockBoxTemplate {
+  id: string;
+  name: string;
+  zones: TemplateZone[];
+  createdBy: string;
+  createdAt: string;
+}
+
 interface PlaygroundDb {
   issue: IssueState;
   linkedIssues: Record<string, LinkedIssueInfo>;
@@ -71,6 +93,7 @@ interface PlaygroundDb {
   strictSod: boolean;
   uploadedData: Record<string, string>;
   uploadChunks: Record<string, string[]>;
+  lockBoxTemplates: StoredLockBoxTemplate[];
 }
 
 export const PLAYGROUND_ISSUE_KEY = 'MKT-101';
@@ -80,6 +103,52 @@ const CURRENT_USER_NAME = 'Playground Judge';
 const CURRENT_ACCOUNT_ID = 'playground-judge';
 const AGENCY_ACCOUNT_ID = 'agency-uploader';
 const TAMPER_DRILL_MARK = ' [UNAUTHORIZED EDIT: approval record forged by tamper drill]';
+
+/** Other open MKT creatives. They are static samples: only MKT-101 is live in the playground. */
+const SAMPLE_OPEN_CREATIVES: GuidelineImpactItem[] = [
+  {
+    issueKey: 'MKT-104',
+    summary: 'NovaCard Pro spring cashback email header (sample)',
+    status: 'In Progress',
+    gateAllowed: true,
+    reason: 'Must carry the MANDATORY "Member FDIC" disclosure.'
+  },
+  {
+    issueKey: 'MKT-109',
+    summary: 'NovaCard Pro airport billboard (sample)',
+    status: 'In Review',
+    gateAllowed: false,
+    reason: 'Copy uses the BANNED claim "zero risk".'
+  }
+];
+
+/** Static sample projects for the Compliance Radar. Only the MKT row is computed from the live store. */
+const SAMPLE_RADAR_PROJECTS: ComplianceRadarProject[] = [
+  {
+    projectKey: 'BRND',
+    projectName: 'Brand Studio (sample)',
+    proofCount: 6,
+    blockedCount: 2,
+    clearedCount: 4,
+    tamperedCount: 0,
+    meanRevisions: 2.3
+  },
+  {
+    projectKey: 'RTL',
+    projectName: 'Retail Promotions (sample)',
+    proofCount: 4,
+    blockedCount: 2,
+    clearedCount: 2,
+    tamperedCount: 1,
+    meanRevisions: 3
+  }
+];
+
+const SAMPLE_RADAR_CLAUSES: Record<string, number> = {
+  'MANDATORY: Member FDIC disclosure missing': 3,
+  'BANNED: "guaranteed" claim': 2,
+  'RETIRED_PRICE: $49/mo': 1
+};
 
 /** Workflow statuses for MKT-101. Each status lists the transitions Jira would offer from it. */
 const WORKFLOW: Record<string, JiraTransition[]> = {
@@ -130,7 +199,7 @@ async function computeGate(record: PlaygroundRecord): Promise<PlaygroundGate> {
   if (allowed) {
     summary =
       record.freezeZones.length > 0
-        ? `Cleared: all ${record.freezeZones.length} Legal Freeze-Magnet(s) verified and 0 blocker pins open.`
+        ? `Cleared: all ${record.freezeZones.length} Lock Box(es) verified and 0 blocker pins open.`
         : 'Cleared: no active blocks.';
   }
   return {
@@ -151,7 +220,10 @@ async function loadDemoAssets() {
   return import('prooflock-demo-assets');
 }
 
-/** Builds MKT-101 exactly as seedGoldenDemo leaves it: v1 baseline, v2 agency revision, 2 Freeze-Magnets. */
+/**
+ * Builds MKT-101 like seedGoldenDemo leaves it: v1 baseline, v2 agency revision, 2 Lock Boxes.
+ * Strict separation of duties starts ON so judges see the hardened default.
+ */
 async function buildSeededDb(): Promise<PlaygroundDb> {
   const { DEMO_COPY_LAYERS } = await loadDemoAssets();
   const v1Id = 'att-v1';
@@ -169,7 +241,7 @@ async function buildSeededDb(): Promise<PlaygroundDb> {
     at: now,
     actor: 'PROOFLOCK Demo Seeder',
     action: 'SEEDED_DEMO',
-    detail: 'Uploaded NovaCard Pro v1 (baseline) + v2 (agency revision) and locked 2 Legal Freeze-Magnets.'
+    detail: 'Uploaded NovaCard Pro v1 (baseline) + v2 (agency revision) and locked 2 legal Lock Boxes.'
   });
   auditLog = await appendHashedAuditEntry(auditLog, {
     at: now,
@@ -211,7 +283,7 @@ async function buildSeededDb(): Promise<PlaygroundDb> {
     approvedBy: null,
     approvedSha256: null,
     uploadedByAccountId: AGENCY_ACCOUNT_ID,
-    strictSod: false,
+    strictSod: true,
     certificateSha256: null,
     tamperFrozen: false,
     tamperDrill: null,
@@ -240,9 +312,10 @@ async function buildSeededDb(): Promise<PlaygroundDb> {
     },
     linkedIssues: {},
     nextIssueNumber: 102,
-    strictSod: false,
+    strictSod: true,
     uploadedData: {},
-    uploadChunks: {}
+    uploadChunks: {},
+    lockBoxTemplates: []
   };
 }
 
@@ -292,7 +365,153 @@ async function buildProofState(issue: IssueState) {
     linkedIssues: structuredClone(db.linkedIssues),
     auditChain: await verifyAuditChain(record.auditLog),
     strictSod: db.strictSod,
-    selfApprovalWarning: record.uploadedByAccountId === CURRENT_ACCOUNT_ID
+    selfApprovalWarning: record.uploadedByAccountId === CURRENT_ACCOUNT_ID,
+    campaignContext: buildCampaignContext()
+  };
+}
+
+/**
+ * The playground has no Teamwork Graph, so it reports 'degraded' exactly like the backend does
+ * when Teamwork Graph does not answer and the campaign data comes from the REST fallback.
+ */
+function buildCampaignContext(): CampaignContext {
+  return {
+    epic: { key: 'MKT-100', summary: 'NovaCard Pro Q1 Launch Campaign', status: 'In Progress' },
+    reviewers: ['Maya (Brand Lead)', 'Legal Compliance', 'Finance & Pricing'],
+    brandGuide: { title: parseBrandGuide().pages[0].title, status: 'Current' },
+    twgStatus: 'degraded'
+  };
+}
+
+function isOpenStatus(status: string): boolean {
+  return status !== 'Published';
+}
+
+function buildGuidelineImpact(db: PlaygroundDb): GuidelineImpactResponse {
+  const issue = db.issue;
+  const affected: GuidelineImpactItem[] = [];
+  if (isOpenStatus(issue.status)) {
+    affected.push({
+      issueKey: issue.issueKey,
+      summary: issue.summary,
+      status: issue.status,
+      gateAllowed: issue.record.gate.allowed,
+      reason: issue.record.gate.summary
+    });
+  }
+  for (const sample of SAMPLE_OPEN_CREATIVES) {
+    affected.push(structuredClone(sample));
+  }
+  return {
+    ok: true,
+    guideline: { title: parseBrandGuide().pages[0].title },
+    affected,
+    twgStatus: 'degraded'
+  };
+}
+
+function listOpenProofsIn(db: PlaygroundDb, projectKey: string | null): { projectKey: string; proofs: OpenProofSummary[] } {
+  const key = projectKey || PROJECT_KEY;
+  const issue = db.issue;
+  const proofs: OpenProofSummary[] = [];
+  if (key === issue.projectKey && isOpenStatus(issue.status)) {
+    proofs.push({
+      issueKey: issue.issueKey,
+      summary: issue.summary,
+      status: issue.status,
+      publishAllowed: issue.record.gate.allowed,
+      gateSummary: issue.record.gate.summary,
+      lockBoxCount: issue.record.freezeZones.length
+    });
+  }
+  return { projectKey: key, proofs };
+}
+
+/** KPIs and clause counts add the live MKT-101 numbers to the static sample projects. */
+async function buildComplianceRadar(db: PlaygroundDb): Promise<ComplianceRadarResponse> {
+  const issue = db.issue;
+  const record = issue.record;
+  const chain = await verifyAuditChain(record.auditLog);
+  const generatedAt = new Date().toISOString();
+  const liveTampered = !chain.valid || record.tamperFrozen ? 1 : 0;
+
+  const liveProject: ComplianceRadarProject = {
+    projectKey: PROJECT_KEY,
+    projectName: 'Marketing (live)',
+    proofCount: 1,
+    blockedCount: record.gate.allowed ? 0 : 1,
+    clearedCount: record.gate.allowed ? 1 : 0,
+    tamperedCount: liveTampered,
+    meanRevisions: issue.attachments.length,
+    auditPack: {
+      format: 'prooflock-audit-pack',
+      version: 1,
+      generatedAt,
+      projectKey: PROJECT_KEY,
+      proofs: [
+        {
+          issueKey: issue.issueKey,
+          summary: issue.summary,
+          status: issue.status,
+          gate: structuredClone(record.gate),
+          auditChain: chain,
+          approvedSha256: record.approvedSha256,
+          auditLog: structuredClone(record.auditLog)
+        }
+      ]
+    }
+  };
+  const projects = [liveProject, ...structuredClone(SAMPLE_RADAR_PROJECTS)];
+
+  let blockedProofs = 0;
+  let clearedProofs = 0;
+  let tamperedChains = 0;
+  let proofTotal = 0;
+  let revisionTotal = 0;
+  for (const project of projects) {
+    blockedProofs += project.blockedCount;
+    clearedProofs += project.clearedCount;
+    tamperedChains += project.tamperedCount;
+    proofTotal += project.proofCount;
+    revisionTotal += project.meanRevisions * project.proofCount;
+  }
+
+  const clauseCounts: Record<string, number> = { ...SAMPLE_RADAR_CLAUSES };
+  for (const zone of record.freezeZones) {
+    if (!zone.violated) continue;
+    const clause = `Lock Box: ${zone.label}`;
+    clauseCounts[clause] = (clauseCounts[clause] || 0) + 1;
+  }
+  for (const pin of record.pins) {
+    if (pin.resolved || pin.authorType !== 'rovo') continue;
+    clauseCounts[pin.title] = (clauseCounts[pin.title] || 0) + 1;
+  }
+  const topViolatedClauses = Object.entries(clauseCounts)
+    .map(([clause, count]) => ({ clause, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5);
+
+  return {
+    ok: true,
+    generatedAt,
+    kpis: {
+      blockedProofs,
+      clearedProofs,
+      tamperedChains,
+      meanRevisions: proofTotal > 0 ? Number((revisionTotal / proofTotal).toFixed(1)) : 0
+    },
+    topViolatedClauses,
+    projects
+  };
+}
+
+function toTemplateSummary(template: StoredLockBoxTemplate): LockBoxTemplate {
+  return {
+    id: template.id,
+    name: template.name,
+    zoneCount: template.zones.length,
+    createdBy: template.createdBy,
+    createdAt: template.createdAt
   };
 }
 
@@ -444,7 +663,7 @@ const RESOLVERS: Record<string, Resolver> = {
       const requestedBase = payload.baselineAttachmentId ? String(payload.baselineAttachmentId) : null;
       if (requestedBase && requestedBase === latest) {
         if (record.freezeZones.some((z) => z.violated)) {
-          throw new Error('Cannot set baseline to the active proof while a Freeze-Magnet is violated. Resolve or reset Lock Boxes first.');
+          throw new Error('Cannot set baseline to the active proof while a Lock Box is violated. Resolve or reset Lock Boxes first.');
         }
         if (issue.attachments.length > 1 && record.freezeZones.length > 0 && payload.confirmBaselineReset !== true) {
           throw new Error('Cannot set baseline to the newest proof while Lock Boxes exist. Pass confirmBaselineReset: true to reset Lock Boxes.');
@@ -737,7 +956,8 @@ const RESOLVERS: Record<string, Resolver> = {
     const record = structuredClone(issue.record);
     record.copyLayers['att-v3'] = structuredClone(DEMO_COPY_LAYERS['novacard_banner_v3_fixed.png']);
     record.activeAttachmentId = 'att-v3';
-    record.uploadedByAccountId = CURRENT_ACCOUNT_ID;
+    // The agency uploads the fix (see the audit actor below), so the judge can still approve under strict SoD.
+    record.uploadedByAccountId = AGENCY_ACCOUNT_ID;
     record.pendingVerification = false;
     record.pins = record.pins.map((p) => (p.authorType === 'rovo' ? { ...p, resolved: true } : p));
     record.auditLog = await appendHashedAuditEntry(record.auditLog, {
@@ -834,6 +1054,81 @@ const RESOLVERS: Record<string, Resolver> = {
   async seedConfluenceBrandGuide() {
     const guide = parseBrandGuide();
     return { ok: true, alreadyExists: true, page: guide.pages[0], source: guide.source };
+  },
+
+  async getComplianceRadar() {
+    return buildComplianceRadar(await dbPromise);
+  },
+
+  async getGuidelineImpact(payload) {
+    await requireIssue(payload);
+    return buildGuidelineImpact(await dbPromise);
+  },
+
+  async listLockBoxTemplates() {
+    const db = await dbPromise;
+    return { ok: true, templates: db.lockBoxTemplates.map(toTemplateSummary) };
+  },
+
+  /** Reads the Lock Boxes from the stored record, never from the payload. */
+  async saveLockBoxTemplate(payload) {
+    const db = await dbPromise;
+    const issue = await requireIssue(payload);
+    const name = typeof payload.name === 'string' ? payload.name.trim().slice(0, 80) : '';
+    if (!name) throw new Error('A template name is required.');
+    if (issue.record.freezeZones.length === 0) {
+      throw new Error(`${issue.issueKey} has no Lock Boxes to save as a template.`);
+    }
+    const zones: TemplateZone[] = [];
+    for (const z of issue.record.freezeZones) {
+      zones.push({ label: z.label, owner: z.owner, xPct: z.xPct, yPct: z.yPct, wPct: z.wPct, hPct: z.hPct, tolerancePct: z.tolerancePct });
+    }
+    const template: StoredLockBoxTemplate = {
+      id: `tpl-${crypto.randomUUID()}`,
+      name,
+      zones,
+      createdBy: CURRENT_USER_NAME,
+      createdAt: new Date().toISOString()
+    };
+    db.lockBoxTemplates.push(template);
+    return { ok: true, template: toTemplateSummary(template) };
+  },
+
+  /** Adds the template's Lock Boxes on page 1. A label that already exists on the proof is skipped. */
+  async applyLockBoxTemplate(payload) {
+    const db = await dbPromise;
+    const issue = await requireIssue(payload);
+    const templateId = String(payload.templateId ?? '');
+    const template = db.lockBoxTemplates.find((t) => t.id === templateId);
+    if (!template) throw new Error(`Lock Box template ${templateId || '(none)'} does not exist.`);
+    const record = structuredClone(issue.record);
+    const baselineId = record.baselineAttachmentId;
+    if (!baselineId) throw new Error('Upload a baseline proof before you apply a Lock Box template.');
+
+    const existingLabels = new Set(record.freezeZones.map((z) => z.label));
+    let added = 0;
+    for (const templateZone of template.zones) {
+      if (existingLabels.has(templateZone.label)) continue;
+      const zone: FreezeZone = {
+        ...templateZone,
+        id: `fz-tpl-${crypto.randomUUID()}`,
+        driftPct: 0,
+        violated: false,
+        baselineAttachmentId: baselineId,
+        page: 1
+      };
+      assertFreezeZoneInBounds(zone);
+      record.freezeZones.push(zone);
+      added += 1;
+    }
+    // New Lock Boxes are unverified until the canvas diffs them against the latest version.
+    if (added > 0 && issue.attachments.length > 1) record.pendingVerification = true;
+    record.auditLog = await appendHashedAuditEntry(record.auditLog, {
+      actor: CURRENT_USER_NAME,
+      action: 'LOCK_BOX_TEMPLATE_APPLIED',
+      detail: `Applied Lock Box template "${template.name}": ${added} new Lock Box(es).`
+    });
+    return { ok: true, added, record: structuredClone(await saveRecord(issue, record)) };
   }
 };
 
@@ -853,6 +1148,13 @@ function mcpStoreFor(db: PlaygroundDb): McpStore {
     },
     assertSeparationOfDuties(record, approverAccountId) {
       assertSeparationOfDuties(db, record, approverAccountId);
+    },
+    async listOpenProofs(projectKey) {
+      return listOpenProofsIn(db, projectKey);
+    },
+    async getGuidelineImpact(issueKey) {
+      if (issueKey !== db.issue.issueKey) throw new Error(`Issue ${issueKey} does not exist in the playground.`);
+      return buildGuidelineImpact(db);
     }
   };
 }
@@ -891,8 +1193,11 @@ export function playgroundResetDemo(): Promise<void> {
 
 export const view = {
   async getContext() {
+    // Open the playground with ?view=radar to see the Compliance Radar dashboard gadget.
+    const showRadar = new URLSearchParams(window.location.search).get('view') === 'radar';
     return {
       accountId: CURRENT_ACCOUNT_ID,
+      moduleKey: showRadar ? 'prooflock-compliance-radar' : 'prooflock-light-table',
       extension: { type: 'jira:issuePanel', issue: { key: PLAYGROUND_ISSUE_KEY }, project: { key: PROJECT_KEY } },
       theme: { colorMode: document.documentElement.dataset.prooflockTheme === 'light' ? 'light' : 'dark' }
     };
