@@ -1,6 +1,7 @@
 import {
+  appendToolInvocationAudit,
   assertIssuePermission,
-  getSodPolicy,
+  assertSeparationOfDuties,
   loadProofRecord,
   saveProofRecord,
   auditAndPinBrandViolations
@@ -8,6 +9,23 @@ import {
 import { ISSUE_KEY_RX, appendHashedAuditEntry } from './proofHelpers';
 
 const MISSING_KEY = { ok: false, error: 'Missing or invalid issueKey. Provide a Jira issue key such as MKT-1.' };
+const ROVO_ACTOR = 'ProofLock Rovo Auditor';
+const TOOL_KEYS = {
+  checkFreezeZones: 'check-freeze-zones',
+  auditBrandGuidelines: 'audit-brand-guidelines',
+  approveProofCertificate: 'approve-proof-cert'
+};
+
+// The agent acts as the calling user. Forge can pass that account in the payload or in the invocation context.
+export function extractCallerAccountId(payload, context) {
+  const raw =
+    payload?.context?.accountId ||
+    payload?.accountId ||
+    context?.principal?.accountId ||
+    context?.accountId ||
+    null;
+  return typeof raw === 'string' && raw ? raw : null;
+}
 
 // Rovo can pass the key as a top-level input, nested under inputs, or via the Jira context.
 export function extractIssueKey(payload) {
@@ -22,16 +40,31 @@ export function extractIssueKey(payload) {
 }
 
 // Wraps an action so the Rovo agent always gets a JSON object, never an unhandled throw.
+// Every call with a valid issueKey is written to the hash-chained audit trail, including refused calls.
 function safeAction(name, fn) {
-  return async (payload) => {
+  return async (payload, context) => {
     const issueKey = extractIssueKey(payload);
     if (!issueKey) return MISSING_KEY;
+    let result;
     try {
-      return await fn(issueKey, payload);
+      result = await fn(issueKey, payload, context);
     } catch (err) {
       console.error(`Rovo action ${name} failed for ${issueKey}:`, err);
-      return { ok: false, issueKey, error: `Could not complete ${name} for ${issueKey}: ${err?.message || err}` };
+      result = { ok: false, issueKey, error: `Could not complete ${name} for ${issueKey}: ${err?.message || err}` };
     }
+    try {
+      await appendToolInvocationAudit(issueKey, {
+        tool: TOOL_KEYS[name],
+        source: 'rovo-mcp',
+        actor: ROVO_ACTOR,
+        onBehalfOf: extractCallerAccountId(payload, context),
+        outcome: result.ok ? 'ok' : 'refused'
+      });
+    } catch (err) {
+      // The tool result is still valid; a lost audit entry must not hide it from the agent.
+      console.error(`Rovo audit log write failed for ${name} on ${issueKey}:`, err);
+    }
+    return result;
   };
 }
 
@@ -88,7 +121,7 @@ export const auditBrandGuidelines = safeAction('auditBrandGuidelines', async (is
   };
 });
 
-export const approveProofCertificate = safeAction('approveProofCertificate', async (issueKey, payload) => {
+export const approveProofCertificate = safeAction('approveProofCertificate', async (issueKey, payload, context) => {
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
   const record = await loadProofRecord(issueKey);
   if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
@@ -108,28 +141,17 @@ export const approveProofCertificate = safeAction('approveProofCertificate', asy
     };
   }
 
-  const approverAccountId = payload?.context?.accountId || payload?.accountId || null;
-  const projectKey = issueKey.split('-')[0];
-  const { strict: strictSod } = await getSodPolicy(projectKey);
-  if (
-    strictSod &&
-    approverAccountId &&
-    record.uploadedByAccountId &&
-    approverAccountId === record.uploadedByAccountId
-  ) {
-    return {
-      ok: false,
-      issueKey,
-      publishAllowed: false,
-      error: 'Separation of duties: the account that uploaded this proof cannot self-approve it.'
-    };
+  try {
+    await assertSeparationOfDuties(issueKey, record, extractCallerAccountId(payload, context));
+  } catch (err) {
+    return { ok: false, issueKey, publishAllowed: false, error: err.message };
   }
 
   record.approvedAt = new Date().toISOString();
-  record.approvedBy = 'ProofLock Rovo Auditor';
+  record.approvedBy = ROVO_ACTOR;
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
     at: record.approvedAt,
-    actor: 'ProofLock Rovo Auditor',
+    actor: ROVO_ACTOR,
     action: 'APPROVED_CERTIFICATE',
     detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins. Publish gate unlocked.`
   });

@@ -620,245 +620,47 @@ export function validateRawIngestFile({ body, isBase64Encoded, mimeType, filenam
   };
 }
 
-// Hostname rules for outbound webhook targets mirroring manifest.yml external.fetch.backend.
-const TEAMS_HOST_RX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:webhook\.office\.com|logic\.azure\.com)$/;
-
-export function validateWebhookUrl(url) {
-  const fail = (error) => ({ ok: false, error });
-  if (typeof url !== 'string' || url.trim().length === 0) {
-    return fail('Webhook URL is required.');
+// Deterministic paraphrase rules for financial and advertising claims.
+// They catch reworded banned claims that exact-term rules miss, with zero external calls.
+// ponytail: hand-written phrase list; extend the list when reviewers report a missed paraphrase.
+export const SEMANTIC_RULES_SOURCE = 'Semantic Paraphrase Rules';
+export const PARAPHRASED_CLAIM_RULES = [
+  {
+    id: 'semantic-no-interest-forever',
+    name: 'Paraphrased Permanent No-Interest Claim',
+    pattern: /\bnever\s+(?:pay|be\s+charged)\s+(?:any\s+)?interest\b|\bno\s+interest,?\s+ever\b|\binterest[- ]free\s+(?:forever|for\s+life)\b|\b(?:zero|no)\s+interest\s+(?:forever|for\s+life|permanently)\b|(?<![\d.])0%\s*(?:apr|interest)?\s*(?:for\s+life|permanently|for\s+all\s+time)\b|\blifetime\s+0%/i,
+    suggestion: 'State the real introductory period and the variable APR that applies after it.'
+  },
+  {
+    id: 'semantic-no-risk',
+    name: 'Paraphrased Risk-Free Claim',
+    pattern: /\b(?:100\s*%|100\s+percent|one\s+hundred\s+percent)\s+(?:safe|secure|risk[- ]?free)\b|\bno\s+risk\s+(?:at\s+all|whatsoever)\b|\bwithout\s+any\s+risk\b|\bcan(?:no|')t\s+lose\b|\bnothing\s+to\s+lose\b|\bzero\s+(?:chance|possibility)\s+of\s+(?:loss|losing)\b/i,
+    suggestion: 'Remove absolute safety claims and describe the risks and terms factually.'
+  },
+  {
+    id: 'semantic-assured-approval',
+    name: 'Paraphrased Guaranteed Approval Claim',
+    pattern: /\b(?:everyone|anyone|all\s+applicants)\s+(?:is|are|gets?|will\s+be)\s+approved\b|\bapproval\s+(?:is\s+)?(?:assured|certain|promised)\b|\bno\s+credit\s+check\b|\bwe\s+promise\s+(?:you(?:'ll|\s+will)\s+)?(?:be\s+|get\s+)?approv/i,
+    suggestion: 'Approval depends on a credit review. Use "Subject to credit approval."'
+  },
+  {
+    id: 'semantic-free-forever',
+    name: 'Paraphrased Free-Forever Claim',
+    pattern: /\bnever\s+pay\s+(?:a|any)\s+(?:fee|dime|cent)\b|\bno\s+fees?,?\s+ever\b|\bfree\s+for\s+life\b|\bfree\s+money\b/i,
+    suggestion: 'List the fees that apply and the period of any fee waiver.'
   }
-  const raw = url.trim();
-  if (raw.length > 2048) return fail('Webhook URL is too long.');
+];
 
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return fail('Webhook URL is not a valid URL.');
-  }
-  if (parsed.protocol !== 'https:') return fail('Webhook URL must use https://.');
-  if (parsed.username || parsed.password) return fail('Webhook URL must not contain credentials.');
-  if (parsed.port) return fail('Webhook URL must not use a custom port.');
-
-  const host = parsed.hostname.toLowerCase();
-  if (host === 'hooks.slack.com') {
-    if (!/^\/services\/[^/]+/.test(parsed.pathname)) {
-      return fail('Slack webhook URL must look like https://hooks.slack.com/services/...');
+// Returns the first paraphrased-claim rule that matches the text, or null.
+export function findParaphrasedClaim(text) {
+  const normalized = String(text || '').replace(/[‘’]/g, "'").replace(/\s+/g, ' ');
+  for (const rule of PARAPHRASED_CLAIM_RULES) {
+    const match = normalized.match(rule.pattern);
+    if (match) {
+      return { ruleId: rule.id, ruleName: rule.name, matchedText: match[0], suggestion: rule.suggestion };
     }
-    return { ok: true, provider: 'slack', url: parsed.href };
   }
-  if (TEAMS_HOST_RX.test(host)) {
-    if (parsed.pathname.length <= 1) return fail('Teams webhook URL is missing its path.');
-    return { ok: true, provider: 'teams', url: parsed.href };
-  }
-  if (host === 'chat.googleapis.com') {
-    if (!/^\/v1\/spaces\/[^/]+\/messages$/.test(parsed.pathname)) {
-      return fail('Google Chat webhook URL must look like https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=...');
-    }
-    if (!parsed.searchParams.get('key') || !parsed.searchParams.get('token')) {
-      return fail('Google Chat webhook URL is missing its key or token query parameter.');
-    }
-    return { ok: true, provider: 'gchat', url: parsed.href };
-  }
-  return fail(
-    'Only Slack (https://hooks.slack.com/services/...), Microsoft Teams (*.webhook.office.com or *.logic.azure.com), and Google Chat (https://chat.googleapis.com/v1/spaces/...) webhook URLs are allowed.'
-  );
-}
-
-export function maskWebhookUrl(url) {
-  let parsed;
-  try {
-    parsed = new URL(String(url || '').trim());
-  } catch {
-    return '';
-  }
-  if (parsed.hostname.toLowerCase() === 'chat.googleapis.com') {
-    const path = parsed.pathname.replace(/^(\/v1\/spaces\/)([^/]+)/, (_, pre, space) =>
-      `${pre}${space.length > 3 ? `${space.slice(0, 3)}...` : space}`
-    );
-    const params = [...parsed.searchParams.keys()].map((k) => `${encodeURIComponent(k)}=****`);
-    return `${parsed.protocol}//${parsed.host}${path}${params.length ? `?${params.join('&')}` : ''}`;
-  }
-  const segments = parsed.pathname.split('/').filter(Boolean);
-  const masked = segments.map((seg, i) => {
-    if (i === segments.length - 1 && segments.length > 1) return '****';
-    if (i === 0) return seg;
-    return seg.length > 3 ? `${seg.slice(0, 3)}...` : seg;
-  });
-  const query = parsed.search ? '?****' : '';
-  return `${parsed.protocol}//${parsed.host}/${masked.join('/')}${query}`;
-}
-
-export function gateViolationSignature(record) {
-  const zones = (record?.freezeZones || [])
-    .filter((z) => z && z.violated)
-    .map((z) => `zone:${z.id || z.label}`);
-  const pins = (record?.pins || [])
-    .filter((p) => p && !p.resolved && p.severity === 'blocker')
-    .map((p) => `pin:${p.id}`);
-  return [...zones, ...pins].sort().join('|');
-}
-
-const escapeMarkup = (text) =>
-  String(text ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-function normalizeAlertContext({ issueKey, summary, gate, violatedZones, siteUrl, isTest = false } = {}) {
-  const key = String(issueKey || 'Unknown issue');
-  const zones = (Array.isArray(violatedZones) ? violatedZones : []).slice(0, 20).map((z) => ({
-    label: String(z?.label || 'Lock Box'),
-    driftPct: Number(z?.driftPct || 0)
-  }));
-  const allowed = Boolean(gate?.allowed);
-  const statusText = allowed ? 'Cleared' : 'Blocked';
-  const gateSummary = String(gate?.summary || (allowed ? 'Cleared.' : 'Blocked.'));
-  const blockerPins = Number(gate?.blockerPinCount || 0);
-  const title = `${isTest ? '[Test] ' : ''}PROOFLOCK ${statusText}: ${key}`;
-  const issueUrl =
-    typeof siteUrl === 'string' && /^https:\/\//i.test(siteUrl)
-      ? `${siteUrl.replace(/\/+$/, '')}/browse/${encodeURIComponent(key)}`
-      : null;
-  const zoneLines = zones.map((z) => `${z.label} (${z.driftPct.toFixed(1)}% drift)`);
-  return { key, summary, zones, allowed, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines };
-}
-
-export function buildSlackPayload(input = {}) {
-  const { key, summary, zones, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines } =
-    normalizeAlertContext(input);
-  const issueRef = issueUrl ? `<${issueUrl}|${escapeMarkup(key)}>` : escapeMarkup(key);
-  const blocks = [
-    { type: 'header', text: { type: 'plain_text', text: title.slice(0, 150), emoji: false } },
-    {
-      type: 'section',
-      fields: [
-        { type: 'mrkdwn', text: `*Issue*\n${issueRef}` },
-        { type: 'mrkdwn', text: `*Gate*\n${statusText}` },
-        { type: 'mrkdwn', text: `*Lock Box violations*\n${zones.length}` },
-        { type: 'mrkdwn', text: `*Open blocker pins*\n${blockerPins}` }
-      ]
-    }
-  ];
-  if (summary) {
-    blocks.push({
-      type: 'section',
-      text: { type: 'mrkdwn', text: `*Summary*\n${escapeMarkup(summary).slice(0, 500)}` }
-    });
-  }
-  if (zoneLines.length > 0) {
-    blocks.push({
-      type: 'section',
-      text: {
-        type: 'mrkdwn',
-        text: `*Violated Lock Boxes*\n${zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('\n')}`.slice(0, 3000)
-      }
-    });
-  }
-  blocks.push({
-    type: 'context',
-    elements: [{ type: 'mrkdwn', text: escapeMarkup(gateSummary).slice(0, 3000) }]
-  });
-  return { text: `${title} - ${gateSummary}`.slice(0, 3000), blocks };
-}
-
-export function buildTeamsPayload(input = {}) {
-  const { key, summary, zones, allowed, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines } =
-    normalizeAlertContext(input);
-  const body = [
-    {
-      type: 'TextBlock',
-      text: title,
-      weight: 'Bolder',
-      size: 'Medium',
-      color: allowed ? 'Good' : 'Attention',
-      wrap: true
-    },
-    {
-      type: 'FactSet',
-      facts: [
-        { title: 'Issue', value: key },
-        ...(summary ? [{ title: 'Summary', value: String(summary).slice(0, 500) }] : []),
-        { title: 'Gate', value: statusText },
-        { title: 'Lock Box violations', value: String(zones.length) },
-        { title: 'Open blocker pins', value: String(blockerPins) }
-      ]
-    }
-  ];
-  if (zoneLines.length > 0) {
-    body.push({ type: 'TextBlock', text: 'Violated Lock Boxes', weight: 'Bolder', wrap: true });
-    body.push({ type: 'TextBlock', text: zoneLines.map((l) => `- ${l}`).join('\n'), wrap: true });
-  }
-  body.push({ type: 'TextBlock', text: gateSummary, isSubtle: true, wrap: true });
-  return {
-    type: 'message',
-    attachments: [
-      {
-        contentType: 'application/vnd.microsoft.card.adaptive',
-        contentUrl: null,
-        content: {
-          $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
-          type: 'AdaptiveCard',
-          version: '1.4',
-          body,
-          ...(issueUrl ? { actions: [{ type: 'Action.OpenUrl', title: 'Open in Jira', url: issueUrl }] } : {})
-        }
-      }
-    ]
-  };
-}
-
-export function buildGchatPayload(input = {}) {
-  const { key, summary, zones, statusText, gateSummary, blockerPins, title, issueUrl, zoneLines } =
-    normalizeAlertContext(input);
-  const fact = (topLabel, text) => ({ decoratedText: { topLabel, text: escapeMarkup(text) } });
-  const sections = [
-    {
-      widgets: [
-        fact('Issue', key),
-        ...(summary ? [fact('Summary', String(summary).slice(0, 500))] : []),
-        fact('Gate', statusText),
-        fact('Lock Box violations', String(zones.length)),
-        fact('Open blocker pins', String(blockerPins))
-      ]
-    }
-  ];
-  if (zoneLines.length > 0) {
-    sections.push({
-      header: 'Violated Lock Boxes',
-      widgets: [{ textParagraph: { text: zoneLines.map((l) => `- ${escapeMarkup(l)}`).join('<br>') } }]
-    });
-  }
-  const footer = [{ textParagraph: { text: escapeMarkup(gateSummary).slice(0, 3000) } }];
-  if (issueUrl) {
-    footer.push({
-      buttonList: { buttons: [{ text: 'Open in Jira', onClick: { openLink: { url: issueUrl } } }] }
-    });
-  }
-  sections.push({ widgets: footer });
-  return {
-    text: `${title} - ${gateSummary}`.slice(0, 3000),
-    cardsV2: [
-      {
-        cardId: 'prooflock-gate-alert',
-        card: {
-          header: { title: title.slice(0, 200), subtitle: statusText },
-          sections
-        }
-      }
-    ]
-  };
-}
-
-export function buildAlertPayload(input = {}) {
-  switch (input.provider) {
-    case 'slack':
-      return buildSlackPayload(input);
-    case 'teams':
-      return buildTeamsPayload(input);
-    case 'gchat':
-      return buildGchatPayload(input);
-    default:
-      throw new Error(`Unsupported webhook provider: ${input.provider}`);
-  }
+  return null;
 }
 
 export function hashAuditEntry(prevHash, entry) {

@@ -4,7 +4,9 @@ import crypto from 'node:crypto';
 import {
   ISSUE_KEY_RX,
   PROJECT_KEY_RX,
+  SEMANTIC_RULES_SOURCE,
   appendHashedAuditEntry,
+  findParaphrasedClaim,
   findUndersizedDisclaimers,
   normalizeProjectKey,
   sanitizeFilename
@@ -32,6 +34,48 @@ export async function saveSodPolicy(projectKey, { strict } = {}) {
   const policy = { strict: Boolean(strict) };
   await kvs.set(SOD_POLICY_KEY(key), policy);
   return policy;
+}
+
+async function fetchCallerAccountId() {
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/myself`);
+    if (!res.ok) return null;
+    const accountId = (await res.json())?.accountId;
+    return typeof accountId === 'string' && accountId ? accountId : null;
+  } catch (err) {
+    console.warn('fetchCallerAccountId failed:', err?.message || err);
+    return null;
+  }
+}
+
+// One Separation of Duties check for every approval path (manual certificate and Rovo/MCP agent).
+// An agent acts as the calling user, so the caller's account is the approver.
+// Under strict SoD an unknown approver fails closed.
+export async function assertSeparationOfDuties(issueKey, record, approverAccountId) {
+  const { strict } = await getSodPolicy(String(issueKey).split('-')[0]);
+  if (!strict || !record?.uploadedByAccountId) return;
+  const approver = approverAccountId || (await fetchCallerAccountId());
+  if (!approver) {
+    throw new Error('Separation of duties: the approving account could not be verified, so approval is refused.');
+  }
+  if (approver === record.uploadedByAccountId) {
+    throw new Error('Separation of duties: the account that uploaded this proof cannot self-approve it.');
+  }
+}
+
+// Appends a tool-call entry to the hash-chained audit log of an existing proof record.
+// Writes KVS only (the gate does not change), so read-only callers can be audited too.
+// Issues without a proof record are skipped: creating one would put an unrelated issue under the gate.
+export async function appendToolInvocationAudit(issueKey, { tool, source, actor, onBehalfOf, outcome }) {
+  const existing = await kvs.get(PROOF_KEY(issueKey));
+  if (!existing) return false;
+  existing.auditLog = appendHashedAuditEntry(existing.auditLog, {
+    actor: onBehalfOf ? `${actor} (on behalf of ${onBehalfOf})` : actor,
+    action: 'MCP_TOOL_INVOKED',
+    detail: `source=${source} tool=${tool} outcome=${outcome}`
+  });
+  await kvs.set(PROOF_KEY(issueKey), existing);
+  return true;
 }
 
 export async function getIngestToken(issueKey) {
@@ -187,11 +231,14 @@ export function defaultProofRecord(issueKey) {
     approvedSha256: null,
     uploadedByAccountId: null,
     pendingVerification: false,
+    tamperFrozen: false,
+    tamperDrill: null,
     gate: {
       allowed: true,
       violationCount: 0,
       blockerPinCount: 0,
       pendingVerification: false,
+      tamperFrozen: false,
       summary: 'No Lock Boxes configured yet.'
     }
   };
@@ -203,10 +250,14 @@ export function computeGate(record) {
     (p) => !p.resolved && p.severity === 'blocker'
   );
   const pending = Boolean(record.pendingVerification);
+  const tamperFrozen = record.tamperFrozen === true;
   const allowed =
-    violatedZones.length === 0 && openBlockers.length === 0 && !pending;
+    !tamperFrozen && violatedZones.length === 0 && openBlockers.length === 0 && !pending;
 
   const reasons = [];
+  if (tamperFrozen) {
+    reasons.push('Audit chain tamper detected, Publish Gate frozen until the verified SHA-256 chain is restored');
+  }
   if (pending) {
     reasons.push('New attachment pending Lock Box verification');
   }
@@ -225,6 +276,7 @@ export function computeGate(record) {
     violationCount: violatedZones.length,
     blockerPinCount: openBlockers.length,
     pendingVerification: pending,
+    tamperFrozen,
     summary: allowed
       ? (record.freezeZones || []).length > 0
         ? `Cleared: all ${record.freezeZones.length} Legal Freeze-Magnet(s) verified and 0 blocker pins open.`
@@ -250,6 +302,7 @@ export async function syncIssueProperty(issueKey, gate, useApp = false) {
     violationCount: gate.violationCount,
     blockerPinCount: gate.blockerPinCount,
     pendingVerification: gate.pendingVerification,
+    tamperFrozen: Boolean(gate.tamperFrozen),
     summary: gate.summary,
     updatedAt: new Date().toISOString()
   };
@@ -488,6 +541,25 @@ export async function auditAndPinBrandViolations(issueKey) {
         });
       }
     }
+  }
+
+  // Semantic layer runs second, only on blocks the deterministic rules did not flag, so one claim is never pinned twice.
+  const flaggedBlockTexts = new Set(findings.map((f) => f.fullBlockText).filter(Boolean));
+  for (const block of copyLayer.blocks) {
+    if (flaggedBlockTexts.has(block.text)) continue;
+    const claim = findParaphrasedClaim(block.text);
+    if (!claim) continue;
+    findings.push({
+      ruleId: claim.ruleId,
+      ruleName: claim.ruleName,
+      severity: 'blocker',
+      source: SEMANTIC_RULES_SOURCE,
+      matchedText: claim.matchedText,
+      fullBlockText: block.text,
+      suggestion: claim.suggestion,
+      xPct: block.xPct,
+      yPct: block.yPct
+    });
   }
 
   findings.push(...findUndersizedDisclaimers(copyLayer.blocks));

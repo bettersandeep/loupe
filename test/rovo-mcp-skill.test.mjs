@@ -391,12 +391,89 @@ test('manifest.yml declares Confluence macro (prooflock-proof-card) and function
   assert.match(macroBlock, /function:\s*resolver/);
   assert.match(macroBlock, /title:\s*PROOFLOCK Proof Card/);
 
-  // Keep webtrigger and 4 chat webhook hosts intact.
+  // Inbound webtrigger stays; it is not egress.
   const webtriggerBlock = getYamlBlock(manifest, '  webtrigger:');
   assert.match(webtriggerBlock, /key:\s*prooflock-ingest-hook/);
-  assert.equal(manifest.includes('https://hooks.slack.com'), true);
-  assert.equal(manifest.includes('https://*.webhook.office.com'), true);
-  assert.equal(manifest.includes('https://*.logic.azure.com'), true);
-  assert.equal(manifest.includes('https://chat.googleapis.com'), true);
   assert.equal(manifest.includes('@forge/llm'), false);
+});
+
+test('manifest.yml is zero-egress: ZERO permissions.external entries (no fetch backend or client hosts)', () => {
+  const manifest = fs.readFileSync(MANIFEST_PATH, 'utf8');
+  const permissionsBlock = getYamlBlock(manifest, 'permissions:');
+  assert.equal(/^\s+external:/m.test(permissionsBlock), false, 'permissions.external must not exist');
+  assert.equal(/^\s+fetch:/m.test(permissionsBlock), false, 'permissions.external.fetch must not exist');
+  assert.equal(/^\s+-\s+address:/m.test(manifest), false, 'manifest must declare zero egress addresses');
+  for (const host of ['hooks.slack.com', 'webhook.office.com', 'logic.azure.com', 'chat.googleapis.com']) {
+    assert.equal(manifest.includes(host), false, `manifest must not allow egress to ${host}`);
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(Object.hasOwn(pkg.dependencies || {}, '@forge/llm'), false);
+});
+
+test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source and actor, and SoD fails closed for an unknown approver', async (t) => {
+  const rovo = await importRovoWithMocks(t);
+  const { verifyAuditChain } = await import('../src/proofHelpers.js');
+  const kvsMap = new Map();
+  let perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: true };
+  globalThis.__rovoMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) {
+        return jsonRes(200, {
+          permissions: {
+            BROWSE_PROJECTS: { havePermission: perms.BROWSE_PROJECTS },
+            EDIT_ISSUES: { havePermission: perms.EDIT_ISSUES }
+          }
+        });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__rovoMock; });
+
+  kvsMap.set('proof:MCP-1', {
+    issueKey: 'MCP-1',
+    activeAttachmentId: 'att-1',
+    uploadedByAccountId: 'acct-uploader',
+    freezeZones: [{ id: 'fz-1', label: 'FDIC Disclaimer', violated: false, driftPct: 0, tolerancePct: 1.5 }],
+    pins: []
+  });
+  kvsMap.set('copy:MCP-1:att-1', { blocks: [{ text: 'Member FDIC. Variable APR applies.', xPct: 50, yPct: 90 }] });
+
+  const toolEntries = () => kvsMap.get('proof:MCP-1').auditLog.filter((e) => e.action === 'MCP_TOOL_INVOKED');
+
+  await rovo.checkFreezeZones({ issueKey: 'MCP-1', context: { accountId: 'acct-a' } });
+  assert.equal(toolEntries().length, 1);
+  assert.equal(toolEntries()[0].actor, 'ProofLock Rovo Auditor (on behalf of acct-a)');
+  assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=check-freeze-zones outcome=ok');
+
+  await rovo.auditBrandGuidelines({ issueKey: 'MCP-1' }, { principal: { accountId: 'acct-b' } });
+  assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=audit-brand-guidelines outcome=ok');
+  assert.equal(toolEntries()[0].actor, 'ProofLock Rovo Auditor (on behalf of acct-b)');
+
+  // Refused calls are logged too.
+  perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: false };
+  const denied = await rovo.approveProofCertificate({ issueKey: 'MCP-1', context: { accountId: 'acct-a' } });
+  assert.equal(denied.ok, false);
+  assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=approve-proof-cert outcome=refused');
+
+  // Strict SoD: the agent acting for the uploader is refused, and an unknown approver fails closed.
+  perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: true };
+  kvsMap.set('sod_policy:MCP', { strict: true });
+  const selfApproval = await rovo.approveProofCertificate({ issueKey: 'MCP-1' }, { principal: { accountId: 'acct-uploader' } });
+  assert.equal(selfApproval.ok, false);
+  assert.match(selfApproval.error, /Separation of duties: the account that uploaded this proof cannot self-approve it/);
+  const unknownApprover = await rovo.approveProofCertificate({ issueKey: 'MCP-1' });
+  assert.equal(unknownApprover.ok, false);
+  assert.match(unknownApprover.error, /Separation of duties: the approving account could not be verified/);
+  const reviewer = await rovo.approveProofCertificate({ issueKey: 'MCP-1', context: { accountId: 'acct-reviewer' } });
+  assert.equal(reviewer.ok, true);
+
+  assert.equal(toolEntries().length, 6, 'one audit entry per tool call');
+  assert.equal(verifyAuditChain(kvsMap.get('proof:MCP-1').auditLog).valid, true, 'tool-call entries keep the hash chain valid');
+
+  // Issues without a proof record are not put under the gate by a read-only call.
+  await rovo.checkFreezeZones({ issueKey: 'MCP-404' });
+  assert.equal(kvsMap.has('proof:MCP-404'), false);
 });
