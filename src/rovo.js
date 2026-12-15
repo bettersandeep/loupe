@@ -1,20 +1,36 @@
+import api, { route } from '@forge/api';
 import {
   appendToolInvocationAudit,
   assertIssuePermission,
+  assertProjectPermission,
   assertSeparationOfDuties,
   fetchLiveActiveProofSha256,
+  getGuidelineImpact,
+  loadProjectProofRecords,
   loadProofRecord,
   saveProofRecord,
+  stampApproval,
   auditAndPinBrandViolations
 } from './storage';
-import { ISSUE_KEY_RX, appendHashedAuditEntry, verifyAuditChain } from './proofHelpers';
+import {
+  ISSUE_KEY_RX,
+  PROJECT_KEY_RX,
+  buildApprovalCommentAdf,
+  collectFingerprintInputs,
+  computeProofFingerprint,
+  verifyRecordAuditChain
+} from './proofHelpers';
 
 const MISSING_KEY = { ok: false, error: 'Missing or invalid issueKey. Provide a Jira issue key such as MKT-1.' };
+const MISSING_PROJECT_KEY = { ok: false, error: 'Missing or invalid projectKey. Provide a Jira project key such as MKT.' };
 const ROVO_ACTOR = 'ProofLock Rovo Auditor';
 const TOOL_KEYS = {
   checkFreezeZones: 'check-freeze-zones',
   auditBrandGuidelines: 'audit-brand-guidelines',
-  approveProofCertificate: 'approve-proof-cert'
+  approveProofCertificate: 'approve-proof-cert',
+  listOpenProofs: 'list-open-proofs',
+  getGuidelineImpact: 'get-guideline-impact',
+  verifyAuditChain: 'verify-audit-chain'
 };
 
 // The agent acts as the calling user. Only the Forge invocation context is trusted for that account.
@@ -36,7 +52,23 @@ export function extractIssueKey(payload) {
   return ISSUE_KEY_RX.test(key) ? key : null;
 }
 
-// Wraps an action so the Rovo agent always gets a JSON object, never an unhandled throw.
+// A project key from the input, the Jira context, or the prefix of an issue key.
+export function extractProjectKey(payload) {
+  const raw =
+    payload?.projectKey ||
+    payload?.inputs?.projectKey ||
+    payload?.context?.jira?.projectKey ||
+    payload?.context?.extension?.project?.key ||
+    '';
+  const key = String(raw).trim().toUpperCase();
+  if (key) {
+    return PROJECT_KEY_RX.test(key) ? key : null;
+  }
+  const issueKey = extractIssueKey(payload);
+  return issueKey ? issueKey.split('-')[0] : null;
+}
+
+// Wraps an issue action so the Rovo agent always gets a JSON object, never an unhandled throw.
 // The Jira permission check runs first: a caller without access gets no audit entry, so it cannot write into the chain.
 // Every call from a permitted caller is written to the hash-chained audit trail, including refused calls.
 function safeAction(name, permission, fn) {
@@ -68,6 +100,25 @@ function safeAction(name, permission, fn) {
       console.error(`Rovo audit log write failed for ${name} on ${issueKey}:`, err);
     }
     return result;
+  };
+}
+
+// Wraps a read-only project action. Project tools have no single issue audit chain to write to.
+function safeProjectAction(name, fn) {
+  return async (payload, context) => {
+    const projectKey = extractProjectKey(payload);
+    if (!projectKey) return MISSING_PROJECT_KEY;
+    try {
+      await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
+    } catch (err) {
+      return { ok: false, projectKey, error: `Could not complete ${name} for ${projectKey}: ${err?.message || err}` };
+    }
+    try {
+      return await fn(projectKey, payload, context);
+    } catch (err) {
+      console.error(`Rovo action ${name} failed for ${projectKey}:`, err);
+      return { ok: false, projectKey, error: `Could not complete ${name} for ${projectKey}: ${err?.message || err}` };
+    }
   };
 }
 
@@ -122,6 +173,34 @@ export const auditBrandGuidelines = safeAction('auditBrandGuidelines', 'EDIT_ISS
   };
 });
 
+// Writes the approval as a formatted comment on the issue. A failed comment does not undo the approval.
+async function postApprovalComment(issueKey, record) {
+  const body = buildApprovalCommentAdf({
+    issueKey,
+    approvedBy: record.approvedBy,
+    approvedAt: record.approvedAt,
+    sha256: record.approvedSha256,
+    fingerprint: record.approvedFingerprint,
+    lockBoxCount: (record.freezeZones || []).length,
+    auditChainHead: record.auditLog?.[0]?.entryHash
+  });
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}/comment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ body })
+    });
+    if (!res.ok) {
+      console.warn(`Approval comment on ${issueKey} failed (${res.status}).`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(`Approval comment on ${issueKey} failed:`, err?.message || err);
+    return false;
+  }
+}
+
 export const approveProofCertificate = safeAction('approveProofCertificate', 'EDIT_ISSUES', async (issueKey, payload, context) => {
   const record = await loadProofRecord(issueKey);
   if (!record.activeAttachmentId && (record.freezeZones || []).length === 0) {
@@ -133,7 +212,7 @@ export const approveProofCertificate = safeAction('approveProofCertificate', 'ED
     };
   }
   // record.gate already includes the audit chain check. The explicit check keeps the refusal message precise.
-  const chain = verifyAuditChain(record.auditLog);
+  const chain = verifyRecordAuditChain(record);
   if (!chain.valid) {
     return {
       ok: false,
@@ -171,24 +250,100 @@ export const approveProofCertificate = safeAction('approveProofCertificate', 'ED
     };
   }
 
-  record.approvedAt = new Date().toISOString();
-  record.approvedBy = ROVO_ACTOR;
-  record.approvedByAccountId = approverAccountId;
-  record.approvedSha256 = liveSha256;
-  record.auditLog = appendHashedAuditEntry(record.auditLog, {
-    at: record.approvedAt,
+  const certificate = await stampApproval(issueKey, record, {
+    approvedBy: ROVO_ACTOR,
+    approvedByAccountId: approverAccountId,
+    liveSha256,
     actor: approverAccountId ? `${ROVO_ACTOR} (on behalf of ${approverAccountId})` : ROVO_ACTOR,
     action: 'APPROVED_CERTIFICATE',
     detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins${liveSha256 ? ` (SHA-256: ${liveSha256})` : ''}. Publish gate unlocked.`
   });
 
   await saveProofRecord(issueKey, record, { useApp: false });
+  const commentPosted = await postApprovalComment(issueKey, record);
 
   return {
     ok: true,
     issueKey,
     publishAllowed: true,
     approvedAt: record.approvedAt,
+    proofFingerprint: record.approvedFingerprint,
+    commentPosted,
+    certificate,
     summary: `Approved! ${record.gate.summary}`
+  };
+});
+
+export const listOpenProofs = safeProjectAction('listOpenProofs', async (projectKey) => {
+  const records = await loadProjectProofRecords(projectKey);
+  const openProofs = [];
+  let blockedCount = 0;
+  for (const record of records) {
+    if (record.approvedAt) continue;
+    if (!record.gate.allowed) blockedCount += 1;
+    openProofs.push({
+      issueKey: record.issueKey,
+      status: record.gate.allowed ? 'ALLOWED' : 'BLOCKED',
+      summary: record.gate.summary,
+      violationCount: record.gate.violationCount,
+      blockerPinCount: record.gate.blockerPinCount,
+      pendingVerification: record.gate.pendingVerification,
+      tamperFrozen: record.gate.tamperFrozen
+    });
+  }
+  return {
+    ok: true,
+    projectKey,
+    totalProofs: records.length,
+    approvedCount: records.length - openProofs.length,
+    openCount: openProofs.length,
+    blockedCount,
+    openProofs
+  };
+});
+
+export const getGuidelineImpactTool = safeProjectAction('getGuidelineImpact', async (projectKey) => {
+  return { ok: true, ...(await getGuidelineImpact(projectKey)) };
+});
+
+export const verifyAuditChainTool = safeAction('verifyAuditChain', 'BROWSE_PROJECTS', async (issueKey) => {
+  const record = await loadProofRecord(issueKey);
+  const chain = verifyRecordAuditChain(record);
+  const tampered = !chain.valid || record.tamperFrozen === true;
+
+  // The current fingerprint uses the approval's audit head when there is an approval, so the two compare directly.
+  let currentFingerprint = null;
+  let fingerprintStatus;
+  let reason = null;
+  try {
+    const liveSha256 = await fetchLiveActiveProofSha256(issueKey, record);
+    currentFingerprint = computeProofFingerprint({
+      activeAttachmentSha256: liveSha256,
+      ...collectFingerprintInputs(record),
+      auditHeadHash: record.approvedAuditHead || record.auditLog?.[0]?.entryHash || 'GENESIS'
+    });
+    if (!record.approvedFingerprint) {
+      fingerprintStatus = 'NOT_APPROVED';
+    } else if (currentFingerprint === record.approvedFingerprint) {
+      fingerprintStatus = 'MATCH';
+    } else {
+      fingerprintStatus = 'MISMATCH';
+    }
+  } catch (err) {
+    fingerprintStatus = 'UNVERIFIABLE';
+    reason = err?.message || String(err);
+  }
+
+  return {
+    ok: true,
+    issueKey,
+    tamperStatus: tampered ? 'TAMPERED' : 'INTACT',
+    auditChain: chain,
+    auditChainHead: record.auditLog?.[0]?.entryHash || null,
+    tamperFrozen: record.tamperFrozen === true,
+    approvedFingerprint: record.approvedFingerprint || null,
+    currentFingerprint,
+    fingerprintStatus,
+    reason
   };
 });

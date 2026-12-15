@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        run: |
+          npm install
+          npm --prefix static/light-table install
+
+      - name: Type-check and build the Custom UI
+        run: |
+          (cd static/light-table && npx tsc --noEmit)
+          npm --prefix static/light-table run build
+
+      - name: Assert zero egress in manifest.yml
+        run: |
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            const manifest = fs.readFileSync('manifest.yml', 'utf8');
+            const problems = [];
+            if (/^\s+external:/m.test(manifest)) problems.push('permissions.external is declared');
+            if (/^\s+-\s+address:/m.test(manifest)) problems.push('an egress address is declared');
+            if (/rovo:agentConnector/.test(manifest)) problems.push('rovo:agentConnector is declared');
+            if (problems.length > 0) { console.error(problems.join('\n')); process.exit(1); }
+            console.log('manifest.yml is zero-egress');
+          "
+
+      - name: Run tests
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: npm test

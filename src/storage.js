@@ -6,12 +6,19 @@ import {
   PROJECT_KEY_RX,
   SEMANTIC_RULES_SOURCE,
   appendHashedAuditEntry,
+  buildCertificateBundle,
+  buildCertificatePayload,
+  collectFingerprintInputs,
+  computeProofFingerprint,
+  findAuditGenesisHash,
   findParaphrasedClaim,
   findUndersizedDisclaimers,
   isProofAttachment,
   normalizeProjectKey,
   sanitizeFilename,
-  verifyAuditChain
+  signCertificatePayload,
+  validateFreezeZones,
+  verifyRecordAuditChain
 } from './proofHelpers';
 
 export const proofKey = (issueKey) => `proof:${issueKey}`;
@@ -21,24 +28,32 @@ const PROJECT_INDEX_KEY = (projectKey) => `project_index:${projectKey}`;
 const INGEST_TOKEN_KEY = (issueKey) => `ingest_token:${issueKey}`;
 const INGEST_CONFIG_KEY = (issueKey) => `ingest_config:${issueKey}`;
 const SOD_POLICY_KEY = (projectKey) => `sod_policy:${projectKey}`;
+const LOCK_BOX_TEMPLATES_KEY = (projectKey) => `lockbox_templates:${projectKey}`;
+const CERTIFICATE_SIGNING_KEY = 'certificate_signing_key';
+const MAX_LOCK_BOX_TEMPLATES = 50;
+// ponytail: radar, portfolio, and guideline impact read at most this many indexed proofs per project.
+// Page through the project index if a project ever holds more proofs.
+const MAX_PROJECT_PROOFS = 200;
 
+// Strict by default (fail closed). Only a project admin who saves strict: false turns it off.
 export async function getSodPolicy(projectKey) {
   const key = normalizeProjectKey(projectKey);
-  if (!key) return { strict: false };
+  if (!key) return { strict: true };
   const stored = await kvs.get(SOD_POLICY_KEY(key));
-  return { strict: Boolean(stored?.strict) };
+  return { strict: stored?.strict !== false };
 }
 
 // The policy record keeps its own SHA-256 hash-chained audit log, because the policy is project-wide.
-// A save that does not change the setting writes nothing.
+// A save that does not change the effective setting writes nothing.
 export async function saveSodPolicy(projectKey, { strict } = {}, { actor = 'Jira User' } = {}) {
   const key = normalizeProjectKey(projectKey);
   if (!key) {
     throw new Error('A valid projectKey is required.');
   }
   const stored = (await kvs.get(SOD_POLICY_KEY(key))) || {};
+  const currentStrict = stored.strict !== false;
   const nextStrict = Boolean(strict);
-  if (Boolean(stored.strict) === nextStrict) {
+  if (currentStrict === nextStrict) {
     return { strict: nextStrict, changed: false };
   }
   const auditLog = appendHashedAuditEntry(stored.auditLog, {
@@ -86,7 +101,7 @@ export async function assertSeparationOfDuties(issueKey, record, approverAccount
 export async function appendToolInvocationAudit(issueKey, { tool, source, actor, onBehalfOf, outcome }) {
   const existing = await kvs.get(PROOF_KEY(issueKey));
   if (!existing) return false;
-  if (!verifyAuditChain(existing.auditLog).valid) {
+  if (!verifyRecordAuditChain(existing).valid) {
     console.warn(`Audit chain on ${issueKey} is broken; MCP_TOOL_INVOKED entry refused.`);
     return false;
   }
@@ -168,6 +183,63 @@ export async function fetchLiveActiveProofSha256(issueKey, record, { useApp = fa
   }
   if (!activeId) return null;
   return fetchAttachmentSha256(activeId, { useApp });
+}
+
+// One Ed25519 key pair per installation. The private key stays in Forge secret storage.
+// The public key goes into every certificate, so anyone can verify a certificate offline.
+// ponytail: two first-ever approvals at the same moment can each create a key; both certificates still verify
+// because each one carries its own public key.
+export async function getCertificateSigningKey() {
+  const stored = await kvs.getSecret(CERTIFICATE_SIGNING_KEY);
+  if (stored?.privateKeyPem && stored?.publicKeyPem) {
+    return stored;
+  }
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  const key = {
+    privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' })
+  };
+  await kvs.setSecret(CERTIFICATE_SIGNING_KEY, key);
+  return key;
+}
+
+// Phase one of the two-phase approval, shared by the manual and the Rovo/MCP approval paths.
+// It binds the approval to the live proof bytes, the Lock Boxes, the open blocker pins, and the audit head,
+// appends the approval audit entry, and signs an offline-verifiable certificate.
+// The caller saves the record. Returns the downloadable certificate bundle.
+export async function stampApproval(issueKey, record, { approvedBy, approvedByAccountId, liveSha256, actor, action, detail }) {
+  const auditHeadHash = record.auditLog?.[0]?.entryHash || 'GENESIS';
+  const fingerprint = computeProofFingerprint({
+    activeAttachmentSha256: liveSha256,
+    ...collectFingerprintInputs(record),
+    auditHeadHash
+  });
+
+  record.approvedAt = new Date().toISOString();
+  record.approvedBy = approvedBy;
+  record.approvedByAccountId = approvedByAccountId || null;
+  record.approvedSha256 = liveSha256 || null;
+  record.approvedAuditHead = auditHeadHash;
+  record.approvedFingerprint = fingerprint;
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    at: record.approvedAt,
+    actor,
+    action,
+    detail: `${detail} Proof fingerprint: ${fingerprint}.`
+  });
+
+  const { strict } = await getSodPolicy(String(issueKey).split('-')[0]);
+  const payload = buildCertificatePayload(issueKey, record, { strictSod: strict, issuedAt: record.approvedAt });
+  const key = await getCertificateSigningKey();
+  record.certificate = {
+    payload,
+    signature: {
+      algorithm: 'Ed25519',
+      publicKeyPem: key.publicKeyPem,
+      value: signCertificatePayload(payload, key.privateKeyPem)
+    }
+  };
+  return buildCertificateBundle(record);
 }
 
 export const BUILT_IN_RULES_SOURCE = 'Built-in Brand & Compliance Rules';
@@ -301,6 +373,10 @@ export function defaultProofRecord(issueKey) {
     approvedBy: null,
     approvedByAccountId: null,
     approvedSha256: null,
+    approvedFingerprint: null,
+    approvedAuditHead: null,
+    certificate: null,
+    auditGenesisHash: null,
     uploadedByAccountId: null,
     pendingVerification: false,
     tamperFrozen: false,
@@ -340,7 +416,7 @@ export function computeGate(record, { strictSod = false, currentSha256 = null } 
   );
   const pending = Boolean(record.pendingVerification);
   const tamperFrozen = record.tamperFrozen === true;
-  const chain = verifyAuditChain(record.auditLog);
+  const chain = verifyRecordAuditChain(record);
   const sodGap = strictSod ? findStrictSodGap(record, currentSha256) : null;
   const allowed =
     !tamperFrozen &&
@@ -423,6 +499,10 @@ export async function syncIssueProperty(issueKey, gate, useApp = false) {
 }
 
 export async function saveProofRecord(issueKey, record, { useApp = false, projectKey = null } = {}) {
+  if (!record.auditGenesisHash) {
+    const genesisHash = findAuditGenesisHash(record.auditLog);
+    if (genesisHash) record.auditGenesisHash = genesisHash;
+  }
   record.gate = computeGate(record);
   // Sync Jira issue property before confirming KVS persistence so the workflow gate never desyncs silently.
   await syncIssueProperty(issueKey, record.gate, useApp);
@@ -578,33 +658,15 @@ function rovoPinKey(ruleId, text, xPct, yPct) {
   return `${ruleId || ''}|${text || ''}|${Number(xPct)}|${Number(yPct)}`;
 }
 
-export async function auditAndPinBrandViolations(issueKey) {
-  const record = await loadProofRecord(issueKey);
-  const guideline = await fetchConfluenceBrandGuidelines();
-
-  const activeId = record.activeAttachmentId;
-  const copyLayer = activeId
-    ? await loadCopyLayer(issueKey, activeId, record.copyLayers)
-    : null;
-
+// Checks copy blocks against one set of guideline rules and returns the findings. Writes nothing.
+export function evaluateCopyBlocks(blocks, guideline) {
   const findings = [];
-  if (!copyLayer || !Array.isArray(copyLayer.blocks) || copyLayer.blocks.length === 0) {
-    return {
-      issueKey,
-      guidelineSource: guideline.source,
-      findingCount: 0,
-      findings: [],
-      audited: false,
-      message: 'No creative copy layers found on this proof yet. Upload a proof or seed the Golden Demo.'
-    };
-  }
-
-  const fullText = copyLayer.blocks.map((b) => b.text).join(' \n ');
+  const fullText = blocks.map((b) => b.text).join(' \n ');
 
   for (const rule of guideline.rules) {
     if (rule.pattern) {
       const rx = new RegExp(rule.pattern, 'i');
-      for (const block of copyLayer.blocks) {
+      for (const block of blocks) {
         const match = block.text.match(rx);
         if (match) {
           findings.push({
@@ -661,7 +723,7 @@ export async function auditAndPinBrandViolations(issueKey) {
 
   // Semantic layer runs second, only on blocks the deterministic rules did not flag, so one claim is never pinned twice.
   const flaggedBlockTexts = new Set(findings.map((f) => f.fullBlockText).filter(Boolean));
-  for (const block of copyLayer.blocks) {
+  for (const block of blocks) {
     if (flaggedBlockTexts.has(block.text)) continue;
     const claim = findParaphrasedClaim(block.text);
     if (!claim) continue;
@@ -678,7 +740,31 @@ export async function auditAndPinBrandViolations(issueKey) {
     });
   }
 
-  findings.push(...findUndersizedDisclaimers(copyLayer.blocks));
+  findings.push(...findUndersizedDisclaimers(blocks));
+  return findings;
+}
+
+export async function auditAndPinBrandViolations(issueKey) {
+  const record = await loadProofRecord(issueKey);
+  const guideline = await fetchConfluenceBrandGuidelines();
+
+  const activeId = record.activeAttachmentId;
+  const copyLayer = activeId
+    ? await loadCopyLayer(issueKey, activeId, record.copyLayers)
+    : null;
+
+  if (!copyLayer || !Array.isArray(copyLayer.blocks) || copyLayer.blocks.length === 0) {
+    return {
+      issueKey,
+      guidelineSource: guideline.source,
+      findingCount: 0,
+      findings: [],
+      audited: false,
+      message: 'No creative copy layers found on this proof yet. Upload a proof or seed the Golden Demo.'
+    };
+  }
+
+  const findings = evaluateCopyBlocks(copyLayer.blocks, guideline);
 
   const existingRovoByKey = new Map();
   const keptPins = [];
@@ -741,4 +827,186 @@ export async function auditAndPinBrandViolations(issueKey) {
     findings,
     gate: record.gate
   };
+}
+
+// Loads the proof records that saveProofRecord indexed for a project. Each record carries its issueKey.
+export async function loadProjectProofRecords(projectKey) {
+  const key = normalizeProjectKey(projectKey);
+  if (!key) {
+    throw new Error('A valid projectKey is required.');
+  }
+  const index = (await kvs.get(PROJECT_INDEX_KEY(key))) || {};
+  const issueKeys = Object.keys(index)
+    .filter((issueKey) => ISSUE_KEY_RX.test(issueKey))
+    .slice(0, MAX_PROJECT_PROOFS);
+  const records = await Promise.all(issueKeys.map((issueKey) => loadProofRecord(issueKey)));
+  for (let i = 0; i < records.length; i += 1) {
+    records[i].issueKey = issueKeys[i];
+  }
+  return records;
+}
+
+// Guideline Impact: checks every proof in the project against the current Confluence Brand Guidelines.
+// Read only: no pins are written. Returns each affected issue with the clauses it now violates.
+export async function getGuidelineImpact(projectKey) {
+  const guideline = await fetchConfluenceBrandGuidelines();
+  const records = await loadProjectProofRecords(projectKey);
+  const affected = [];
+  const withoutCopy = [];
+  let checkedCount = 0;
+
+  for (const record of records) {
+    const copyLayer = record.activeAttachmentId
+      ? await loadCopyLayer(record.issueKey, record.activeAttachmentId, record.copyLayers)
+      : null;
+    if (!copyLayer || !Array.isArray(copyLayer.blocks) || copyLayer.blocks.length === 0) {
+      withoutCopy.push(record.issueKey);
+      continue;
+    }
+    checkedCount += 1;
+    const findings = evaluateCopyBlocks(copyLayer.blocks, guideline);
+    if (findings.length === 0) continue;
+
+    const violatedClauses = [];
+    for (const finding of findings) {
+      violatedClauses.push({
+        ruleId: finding.ruleId,
+        ruleName: finding.ruleName,
+        severity: finding.severity,
+        source: finding.source,
+        matchedText: finding.matchedText
+      });
+    }
+    affected.push({
+      issueKey: record.issueKey,
+      approved: Boolean(record.approvedAt),
+      publishAllowed: record.gate.allowed,
+      violatedClauses
+    });
+  }
+
+  return {
+    projectKey: normalizeProjectKey(projectKey),
+    guidelineSource: guideline.source,
+    guidelinePages: guideline.pages || [],
+    checkedCount,
+    affectedCount: affected.length,
+    affected,
+    withoutCopy
+  };
+}
+
+// ponytail: counts the proof versions the app tracked (ingestedAttachmentIds keeps the last 20).
+function countProofRevisions(record) {
+  const tracked = Array.isArray(record.ingestedAttachmentIds) ? record.ingestedAttachmentIds.length : 0;
+  if (tracked > 0) return tracked;
+  return record.activeAttachmentId ? 1 : 0;
+}
+
+// Executive Compliance Radar: portfolio counts across the given projects.
+export async function getComplianceRadar(projectKeys) {
+  const projectBreakdown = [];
+  const clauseCounts = new Map();
+  const totals = { totalProofs: 0, blockedCount: 0, clearedCount: 0, tamperedCount: 0 };
+  let revisionSum = 0;
+
+  for (const projectKey of projectKeys) {
+    const records = await loadProjectProofRecords(projectKey);
+    const row = { projectKey, totalProofs: 0, blockedCount: 0, clearedCount: 0, tamperedCount: 0 };
+    for (const record of records) {
+      row.totalProofs += 1;
+      if (record.gate.allowed) {
+        row.clearedCount += 1;
+      } else {
+        row.blockedCount += 1;
+      }
+      if (record.tamperFrozen === true || !verifyRecordAuditChain(record).valid) {
+        row.tamperedCount += 1;
+      }
+      for (const pin of record.pins || []) {
+        if (!pin.resolved && pin.severity === 'blocker') {
+          const clause = pin.title || 'Compliance Blocker';
+          clauseCounts.set(clause, (clauseCounts.get(clause) || 0) + 1);
+        }
+      }
+      for (const zone of record.freezeZones || []) {
+        if (zone.violated) {
+          const clause = `Lock Box: ${zone.label}`;
+          clauseCounts.set(clause, (clauseCounts.get(clause) || 0) + 1);
+        }
+      }
+      revisionSum += countProofRevisions(record);
+    }
+    if (row.totalProofs === 0) continue;
+    projectBreakdown.push(row);
+    totals.totalProofs += row.totalProofs;
+    totals.blockedCount += row.blockedCount;
+    totals.clearedCount += row.clearedCount;
+    totals.tamperedCount += row.tamperedCount;
+  }
+
+  const topViolatedClauses = [...clauseCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([clause, count]) => ({ clause, count }));
+
+  return {
+    ...totals,
+    topViolatedClauses,
+    meanRevisions: totals.totalProofs > 0 ? Number((revisionSum / totals.totalProofs).toFixed(2)) : 0,
+    projectBreakdown
+  };
+}
+
+export async function listLockBoxTemplates(projectKey) {
+  const key = normalizeProjectKey(projectKey);
+  if (!key) {
+    throw new Error('A valid projectKey is required.');
+  }
+  const stored = await kvs.get(LOCK_BOX_TEMPLATES_KEY(key));
+  return Array.isArray(stored?.templates) ? stored.templates : [];
+}
+
+// Saves a named, reusable set of Lock Boxes for a project. Saving the same name again replaces it.
+// Only geometry, label, owner, and tolerance are kept: drift results belong to one proof, not to the template.
+export async function saveLockBoxTemplate(projectKey, { name, zones }, { actor = 'Jira User' } = {}) {
+  const key = normalizeProjectKey(projectKey);
+  if (!key) {
+    throw new Error('A valid projectKey is required.');
+  }
+  const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+  if (!cleanName) {
+    throw new Error('A Lock Box template name is required.');
+  }
+  const validated = validateFreezeZones(zones);
+  if (validated.length === 0) {
+    throw new Error('A Lock Box template needs at least one Lock Box.');
+  }
+  const templateZones = [];
+  for (const zone of validated) {
+    templateZones.push({
+      id: zone.id,
+      label: zone.label,
+      owner: typeof zone.owner === 'string' ? zone.owner.slice(0, 120) : 'Compliance',
+      page: zone.page,
+      xPct: zone.xPct,
+      yPct: zone.yPct,
+      wPct: zone.wPct,
+      hPct: zone.hPct,
+      tolerancePct: zone.tolerancePct ?? 1.5
+    });
+  }
+
+  const templates = await listLockBoxTemplates(key);
+  const sameName = templates.find((t) => t.name.toLowerCase() === cleanName.toLowerCase());
+  const template = {
+    id: sameName?.id || `tpl-${crypto.randomUUID()}`,
+    name: cleanName,
+    zones: templateZones,
+    updatedBy: actor,
+    updatedAt: new Date().toISOString()
+  };
+  const nextTemplates = [template, ...templates.filter((t) => t.id !== template.id)].slice(0, MAX_LOCK_BOX_TEMPLATES);
+  await kvs.set(LOCK_BOX_TEMPLATES_KEY(key), { templates: nextTemplates });
+  return template;
 }

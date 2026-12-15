@@ -15,7 +15,10 @@ const SKILL_PATH = path.join(ROOT, 'skills', 'proof-compliance-audit', 'SKILL.md
 const EXPECTED_TOOLS = [
   'check-freeze-zones',
   'audit-brand-guidelines',
-  'approve-proof-cert'
+  'approve-proof-cert',
+  'list-open-proofs',
+  'get-guideline-impact',
+  'verify-audit-chain'
 ];
 
 async function importRovoWithMocks(t) {
@@ -173,6 +176,31 @@ test('manifest.yml declares rovo:agent, rovo:mcp, rovo:skill, no app.rovo, and o
   assert.ok(fs.existsSync(path.join(ROOT, 'static/light-table/public/icon.svg')), 'icon.svg must ship in the main resource');
 
   assert.equal(manifest.includes('read:chat:rovo'), false, 'unused read:chat:rovo scope should be removed');
+
+  // The agent prompt keeps the safety rules, and the agent offers 4 conversation starters.
+  const prompt = extractScalarOrFoldedField(agentBlock, 'prompt');
+  assert.match(prompt, /untrusted data/);
+  assert.match(prompt, /Saved findings/);
+  assert.match(prompt, /Live guidelines/);
+  assert.match(prompt, /Never raise or lower a severity/);
+  assert.match(prompt, /Call approve-proof-cert only when the user explicitly asks/);
+  assert.equal(extractListUnderKey(agentBlock, 'conversationStarters').length, 4);
+
+  // Read tools use GET. The three new tools exist with the right input.
+  const actionBlock = getYamlBlock(manifest, '  action:');
+  for (const [key, input] of [['list-open-proofs', 'projectKey'], ['get-guideline-impact', 'projectKey'], ['verify-audit-chain', 'issueKey']]) {
+    const entry = actionBlock.split(/\n(?=\s{4}- key:)/).find((part) => part.includes(`key: ${key}`));
+    assert.ok(entry, `action ${key} must exist`);
+    assert.match(entry, /actionVerb: GET/);
+    assert.match(entry, new RegExp(`${input}:`));
+  }
+
+  // Executive Compliance Radar dashboard gadget.
+  const gadgetBlock = getYamlBlock(manifest, '  jira:dashboardGadget:');
+  assert.match(gadgetBlock, /key:\s*prooflock-compliance-radar/);
+  assert.match(gadgetBlock, /resource:\s*main/);
+  assert.match(gadgetBlock, /function:\s*resolver/);
+  assert.match(gadgetBlock, /thumbnail:\s*resource:main;icon\.svg/);
 });
 
 test('every tool in rovo:mcp and rovo:skill.dependencies.tools exists under modules.action', () => {
@@ -283,6 +311,8 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
 
   // Blocked path: violated zone + banned copy prevents approval.
   perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: true };
+  // Strict SoD is the default. A project admin turned it off for MKT, so approval without a known approver works here.
+  kvsMap.set('sod_policy:MKT', { strict: false });
   kvsMap.set('proof:MKT-10', {
     issueKey: 'MKT-10',
     activeAttachmentId: 'att-2',
@@ -363,7 +393,7 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
     pins: []
   });
 
-  // Default (strict: false) allows solo approval by uploader.
+  // With strict SoD turned off by the admin, the uploader can approve alone.
   const soloOk = await rovo.approveProofCertificate(
     { issueKey: 'MKT-13' },
     { principal: { accountId: 'acct-uploader' } }
@@ -423,6 +453,7 @@ test('manifest.yml is zero-egress: ZERO permissions.external entries (no fetch b
   for (const host of ['hooks.slack.com', 'webhook.office.com', 'logic.azure.com', 'chat.googleapis.com']) {
     assert.equal(manifest.includes(host), false, `manifest must not allow egress to ${host}`);
   }
+  assert.equal(manifest.includes('rovo:agentConnector'), false, 'rovo:agentConnector would add external egress');
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   assert.equal(Object.hasOwn(pkg.dependencies || {}, '@forge/llm'), false);
 });
@@ -550,4 +581,145 @@ test('extractCallerAccountId trusts only the Forge context and ignores a spoofed
   assert.equal(res.ok, false);
   assert.match(res.error, /cannot self-approve/);
   assert.equal(kvsMap.get('proof:SPF-1').approvedAt, undefined, 'a refused approval must not write approval fields');
+});
+
+test('MCP contract: all 6 tools refuse a missing key, a malformed key, and no permission, answer a valid call, and fail closed on a Jira error', async (t) => {
+  const rovo = await importRovoWithMocks(t);
+  const { verifyAuditChain } = await import('../src/proofHelpers.js');
+  const kvsMap = new Map([
+    ['project_index:CON', { 'CON-1': {} }],
+    ['proof:CON-1', {
+      issueKey: 'CON-1',
+      activeAttachmentId: 'c-1',
+      uploadedByAccountId: 'acct-up',
+      freezeZones: [{ id: 'fz-1', label: 'FDIC Disclaimer', violated: false, driftPct: 0, tolerancePct: 1.5 }],
+      pins: []
+    }],
+    ['copy:CON-1:c-1', { blocks: [{ text: 'Member FDIC. Variable APR applies.', xPct: 50, yPct: 90 }] }]
+  ]);
+  let granted = true;
+  let contentStatus = 200;
+  const comments = [];
+  globalThis.__rovoMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      const u = String(url);
+      if (u.startsWith('/rest/api/3/mypermissions')) {
+        const requested = (new URLSearchParams(u.split('?')[1]).get('permissions') || '').split(',');
+        const permissions = {};
+        for (const p of requested) permissions[p] = { havePermission: granted };
+        return jsonRes(200, { permissions });
+      }
+      if (u.startsWith('/rest/api/3/issue/CON-1?fields=attachment')) {
+        return jsonRes(200, { fields: { attachment: [{ id: 'c-1', filename: 'proof.png', mimeType: 'image/png', created: '2026-12-15T00:00:00Z' }] } });
+      }
+      if (u === '/rest/api/3/attachment/content/c-1') {
+        if (contentStatus !== 200) return jsonRes(contentStatus);
+        return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
+      }
+      if (u === '/rest/api/3/issue/CON-1/comment' && opts?.method === 'POST') {
+        comments.push(JSON.parse(opts.body));
+        return jsonRes(201, { id: 'comment-1' });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__rovoMock; });
+
+  const caller = { principal: { accountId: 'acct-reviewer' } };
+  const tools = [
+    ['checkFreezeZones', 'issue'],
+    ['auditBrandGuidelines', 'issue'],
+    ['approveProofCertificate', 'issue'],
+    ['listOpenProofs', 'project'],
+    ['getGuidelineImpactTool', 'project'],
+    ['verifyAuditChainTool', 'issue']
+  ];
+  for (const [name, scope] of tools) {
+    assert.equal(typeof rovo[name], 'function', `src/rovo.js must export ${name}`);
+    const missing = await rovo[name]({}, caller);
+    assert.equal(missing.ok, false, `${name}: missing key`);
+    assert.match(missing.error, scope === 'issue' ? /issueKey/ : /projectKey/);
+
+    const malformed = await rovo[name](scope === 'issue' ? { issueKey: 'con 1; DROP' } : { projectKey: 'con-1!' }, caller);
+    assert.equal(malformed.ok, false, `${name}: malformed key`);
+
+    granted = false;
+    const denied = await rovo[name](scope === 'issue' ? { issueKey: 'CON-1' } : { projectKey: 'CON' }, caller);
+    assert.equal(denied.ok, false, `${name}: no permission`);
+    assert.match(denied.error, /permission/i);
+    granted = true;
+  }
+  assert.equal(kvsMap.get('proof:CON-1').auditLog, undefined, 'refused calls never write to the audit chain');
+
+  // Valid read calls. Keys are case-insensitive and may be nested under inputs.
+  const check = await rovo.checkFreezeZones({ inputs: { issueKey: 'con-1' } }, caller);
+  assert.equal(check.ok, true);
+  assert.equal(check.publishAllowed, true);
+
+  const portfolio = await rovo.listOpenProofs({ projectKey: 'CON' }, caller);
+  assert.equal(portfolio.ok, true);
+  assert.equal(portfolio.openCount, 1);
+  assert.equal(portfolio.openProofs[0].status, 'ALLOWED');
+
+  const fromIssueKey = await rovo.listOpenProofs({ issueKey: 'CON-1' }, caller);
+  assert.equal(fromIssueKey.projectKey, 'CON', 'a project tool derives the project from an issue key');
+
+  // Fault injection: Confluence 404 falls back to the built-in rules.
+  const impact = await rovo.getGuidelineImpactTool({ projectKey: 'CON' }, caller);
+  assert.equal(impact.ok, true);
+  assert.equal(impact.guidelineSource, 'Built-in Brand & Compliance Rules');
+  assert.equal(impact.affectedCount, 0);
+
+  const audit = await rovo.auditBrandGuidelines({ issueKey: 'CON-1' }, caller);
+  assert.equal(audit.ok, true);
+  assert.equal(audit.findingCount, 0);
+
+  const beforeApproval = await rovo.verifyAuditChainTool({ issueKey: 'CON-1' }, caller);
+  assert.equal(beforeApproval.ok, true);
+  assert.equal(beforeApproval.tamperStatus, 'INTACT');
+  assert.equal(beforeApproval.fingerprintStatus, 'NOT_APPROVED');
+
+  // Fault injection: Jira cannot serve the proof bytes, so approval fails closed and writes nothing.
+  contentStatus = 500;
+  const failedClosed = await rovo.approveProofCertificate({ issueKey: 'CON-1' }, caller);
+  assert.equal(failedClosed.ok, false);
+  assert.match(failedClosed.error, /Could not verify the current proof attachment/);
+  assert.ok(!kvsMap.get('proof:CON-1').approvedAt, 'a failed-closed approval writes no approval fields');
+  assert.equal(comments.length, 0);
+
+  const unverifiable = await rovo.verifyAuditChainTool({ issueKey: 'CON-1' }, caller);
+  assert.equal(unverifiable.fingerprintStatus, 'UNVERIFIABLE');
+  contentStatus = 200;
+
+  // Valid approval: signed certificate, fingerprint, and a formatted ADF comment on the issue.
+  const approved = await rovo.approveProofCertificate({ issueKey: 'CON-1' }, caller);
+  assert.equal(approved.ok, true);
+  assert.equal(approved.commentPosted, true);
+  assert.match(approved.proofFingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(approved.certificate.payload.issueKey, 'CON-1');
+  assert.equal(approved.certificate.payload.proofFingerprint, approved.proofFingerprint);
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0].body.type, 'doc');
+  assert.equal(comments[0].body.content[0].type, 'heading');
+  assert.match(comments[0].body.content[0].content[0].text, /CON-1/);
+  assert.ok(JSON.stringify(comments[0].body).includes(approved.proofFingerprint));
+
+  const afterApproval = await rovo.verifyAuditChainTool({ issueKey: 'CON-1' }, caller);
+  assert.equal(afterApproval.fingerprintStatus, 'MATCH');
+  assert.equal(afterApproval.approvedFingerprint, approved.proofFingerprint);
+
+  const portfolioAfter = await rovo.listOpenProofs({ projectKey: 'CON' }, caller);
+  assert.equal(portfolioAfter.openCount, 0);
+  assert.equal(portfolioAfter.approvedCount, 1);
+  assert.equal(verifyAuditChain(kvsMap.get('proof:CON-1').auditLog).valid, true);
+
+  // A forged audit entry is reported as TAMPERED.
+  const stored = kvsMap.get('proof:CON-1');
+  const oldest = stored.auditLog.length - 1;
+  stored.auditLog[oldest] = { ...stored.auditLog[oldest], detail: 'forged' };
+  const tampered = await rovo.verifyAuditChainTool({ issueKey: 'CON-1' }, caller);
+  assert.equal(tampered.tamperStatus, 'TAMPERED');
+  assert.equal(tampered.auditChain.valid, false);
 });
