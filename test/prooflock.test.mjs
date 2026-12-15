@@ -29,10 +29,7 @@ import {
   verifyIngestToken,
   findUndersizedDisclaimers,
   MAX_INGEST_BYTES,
-  validateWebhookUrl,
-  maskWebhookUrl,
-  buildAlertPayload,
-  gateViolationSignature,
+  findParaphrasedClaim,
   hashAuditEntry,
   appendHashedAuditEntry,
   verifyAuditChain
@@ -1301,145 +1298,28 @@ test('seedConfluenceBrandGuide falls back cleanly and runBrandAudit enforces EDI
   assert.equal(res.record.gate.allowed, false);
 });
 
-const SLACK_URL = 'https://hooks.slack.com/services/T0001ABCD/B0002EFGH/abcdefSECRET123';
-const TEAMS_URL = 'https://contoso.webhook.office.com/webhookb2/1111-aaaa@2222-bbbb/IncomingWebhook/3333cccc/4444-dddd/SIGSECRET';
-const LOGIC_URL = 'https://prod-01.westus.logic.azure.com:443/workflows/abc123/triggers/manual/paths/invoke?api-version=2016-06-01&sig=SECRETSIG';
-const GCHAT_URL = 'https://chat.googleapis.com/v1/spaces/AAAAbCdEfGh/messages?key=AIzaSECRETKEY&token=SECRETTOKEN%3D';
-
-test('validateWebhookUrl, maskWebhookUrl, buildAlertPayload, and gateViolationSignature cover Slack, Teams, and Google Chat', () => {
-  assert.deepEqual(validateWebhookUrl(`  ${SLACK_URL}  `), { ok: true, provider: 'slack', url: SLACK_URL });
-  assert.equal(validateWebhookUrl(TEAMS_URL).provider, 'teams');
-  assert.equal(validateWebhookUrl(LOGIC_URL).provider, 'teams');
-  assert.deepEqual(validateWebhookUrl(`  ${GCHAT_URL}  `), { ok: true, provider: 'gchat', url: GCHAT_URL });
-
-  for (const bad of [
-    undefined, '', 'http://hooks.slack.com/services/T/B/X',
-    'https://hooks.slack.com.evil.com/services/T/B/X',
-    'https://hooks.slack.com@evil.com/services/T/B/X',
-    'https://chat.googleapis.com/v1/spaces/AAAA/messages',
-    'https://169.254.169.254/latest/meta-data'
-  ]) {
-    assert.equal(validateWebhookUrl(bad).ok, false);
+test('zero-egress backend: outbound chat webhook resolvers are gone and saveProofMutations still enforces EDIT_ISSUES', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  for (const removed of ['getWebhookConfig', 'saveWebhookConfig', 'sendTestWebhook']) {
+    assert.equal(handler[removed], undefined, `${removed} resolver must not exist`);
+  }
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, 'src/notify.js')), false, 'src/notify.js must be deleted');
+  for (const file of fs.readdirSync(path.join(REPO_ROOT, 'src'))) {
+    const source = fs.readFileSync(path.join(REPO_ROOT, 'src', file), 'utf8');
+    assert.doesNotMatch(source, /import\s*\{[^}]*\bfetch\b[^}]*\}\s*from\s*'@forge\/api'/, `${file} must not import outbound fetch`);
   }
 
-  assert.equal(maskWebhookUrl(SLACK_URL), 'https://hooks.slack.com/services/T00.../B00.../****');
-  assert.equal(maskWebhookUrl(GCHAT_URL), 'https://chat.googleapis.com/v1/spaces/AAA.../messages?key=****&token=****');
-
-  const input = {
-    issueKey: 'MKT-12',
-    summary: 'Spring <promo> & banner',
-    gate: { allowed: false, blockerPinCount: 2, summary: 'Blocked: 1 Lock Box violation(s).' },
-    violatedZones: [{ label: 'FDIC <Disclaimer>', driftPct: 4.25 }],
-    siteUrl: 'https://acme.atlassian.net/'
-  };
-
-  const slack = buildAlertPayload({ ...input, provider: 'slack' });
-  assert.match(slack.text, /PROOFLOCK Blocked: MKT-12/);
-  assert.match(JSON.stringify(slack.blocks), /Spring &lt;promo&gt; &amp; banner/);
-
-  const teams = buildAlertPayload({ ...input, provider: 'teams', isTest: true });
-  assert.equal(teams.attachments[0].content.type, 'AdaptiveCard');
-  assert.equal(teams.attachments[0].content.body[0].text, '[Test] PROOFLOCK Blocked: MKT-12');
-
-  const gchat = buildAlertPayload({ ...input, provider: 'gchat', isTest: true });
-  assert.equal(gchat.cardsV2[0].card.header.subtitle, 'Blocked');
-  assert.throws(() => buildAlertPayload({ ...input, provider: 'discord' }), /Unsupported webhook provider/);
-
-  assert.equal(
-    gateViolationSignature({
-      freezeZones: [{ id: 'z2', violated: true }, { id: 'z1', violated: false }],
-      pins: [{ id: 'p1', severity: 'blocker' }, { id: 'p2', severity: 'blocker', resolved: true }]
-    }),
-    'pin:p1|zone:z2'
-  );
-});
-
-test('webhook resolvers enforce permissions, persist lastNotifiedSig only after delivery succeeds (retries on failure), and delete metadata before secret', async (t) => {
-  const { handler } = await importWithForgeMocks(t, 'src/index.js');
-  const kvsMap = new Map([[
-    'proof:MKT-1',
-    {
-      issueKey: 'MKT-1',
-      freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
-      pins: []
-    }
-  ]]);
-  const posts = [];
-  const deleteOrder = [];
-  const origDelete = kvsMap.delete.bind(kvsMap);
-  kvsMap.delete = (k) => {
-    deleteOrder.push(k);
-    return origDelete(k);
-  };
-
-  let canBrowse = false;
-  let canEdit = false;
-  let webhookOk = true;
   globalThis.__forgeMock = {
-    kvs: kvsMap,
+    kvs: new Map(),
     requestJira: async (url) => {
-      if (String(url).startsWith('/rest/api/3/mypermissions')) {
-        return permResponse(url, {
-          BROWSE_PROJECTS: canBrowse,
-          EDIT_ISSUES: canEdit,
-          ADMINISTER_PROJECTS: false
-        });
-      }
-      if (String(url).startsWith('/rest/api/3/issue/MKT-1?fields=summary')) return jsonRes(200, { fields: { summary: 'Spring banner' } });
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: false });
       return jsonRes(204);
     },
     requestConfluence: async () => jsonRes(404),
-    fetch: async (url, init) => {
-      if (!webhookOk) return jsonRes(500, { error: 'slack down' });
-      posts.push({ url, body: JSON.parse(init.body) });
-      return jsonRes(200);
-    }
+    fetch: async () => { throw new Error('outbound fetch is not allowed'); }
   };
   t.after(() => { delete globalThis.__forgeMock; });
-  const ctx = { context: { siteUrl: 'https://acme.atlassian.net' } };
-
-  // Permission checks on getWebhookConfig, saveWebhookConfig, sendTestWebhook, saveProofMutations.
-  await assert.rejects(handler.getWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1' } }), /Browse Projects/);
-  await assert.rejects(handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: SLACK_URL } }), /Edit Issues or Administer Projects/);
-  await assert.rejects(handler.sendTestWebhook({ ...ctx, payload: { issueKey: 'MKT-1' } }), /Edit Issues or Administer Projects/);
-  await assert.rejects(handler.saveProofMutations({ ...ctx, payload: { issueKey: 'MKT-1', pins: [] } }), /EDIT_ISSUES/);
-
-  canBrowse = true;
-  canEdit = true;
-
-  const saved = await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: SLACK_URL } });
-  assert.deepEqual(saved, { projectKey: 'MKT', ok: true, configured: true, enabled: true, provider: 'slack', maskedUrl: 'https://hooks.slack.com/services/T00.../B00.../****' });
-  const read = await handler.getWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1' } });
-  assert.doesNotMatch(JSON.stringify([saved, read]), /SECRET123/);
-
-  // Failed webhook delivery must NOT record lastNotifiedSig, so next save retries and succeeds.
-  const violate = {
-    ...ctx,
-    payload: {
-      issueKey: 'MKT-1',
-      freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, violated: true, driftPct: 4.2 }]
-    }
-  };
-  webhookOk = false;
-  const failedSave = await handler.saveProofMutations(violate);
-  assert.equal(failedSave.ok, true, 'save still succeeds when webhook fails');
-  assert.equal(posts.length, 0);
-  assert.equal(kvsMap.get('webhook_notified:MKT-1'), undefined, 'webhook_notified must NOT be set on failed delivery');
-
-  webhookOk = true;
-  await handler.saveProofMutations(violate);
-  assert.equal(posts.length, 1, 'next save retries alert after transient failure');
-  assert.equal(kvsMap.get('webhook_notified:MKT-1'), 'zone:z1');
-
-  // Same violation again does not duplicate.
-  await handler.saveProofMutations(violate);
-  assert.equal(posts.length, 1);
-
-  // Removing webhook deletes metadata BEFORE deleting secret.
-  deleteOrder.length = 0;
-  const removed = await handler.saveWebhookConfig({ ...ctx, payload: { issueKey: 'MKT-1', url: '' } });
-  assert.equal(removed.configured, false);
-  assert.deepEqual(deleteOrder, ['webhook_meta:MKT', 'secret:webhook_url:MKT']);
+  await assert.rejects(handler.saveProofMutations({ payload: { issueKey: 'MKT-1', pins: [] }, context: {} }), /EDIT_ISSUES/);
 });
 
 test('validatePins accepts all frontend severities (info, change, blocker, warning) and rejects invalid pins; validateFreezeZones validates bounds', () => {
@@ -1562,7 +1442,7 @@ test('auditAndPinBrandViolations auto-resolves stale v2 Rovo blockers when compl
   assert.equal(humanPin.resolved, false, 'human pins must not be auto-resolved');
 });
 
-test('saveProofMutations guards pendingVerification with evaluatedAttachmentId and stores webhook_notified separately without clobbering concurrent writes', async (t) => {
+test('saveProofMutations guards pendingVerification with evaluatedAttachmentId', async (t) => {
   const { handler } = await importWithForgeMocks(t, 'src/index.js');
   const kvsMap = new Map([
     [
@@ -1575,27 +1455,16 @@ test('saveProofMutations guards pendingVerification with evaluatedAttachmentId a
         freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
         pins: []
       }
-    ],
-    ['webhook_meta:MKT', { enabled: true, provider: 'slack', maskedUrl: 'https://hooks.slack.com/services/T00.../B00.../****' }],
-    ['secret:webhook_url:MKT', SLACK_URL]
+    ]
   ]);
 
-  let concurrentWriteDone = false;
   globalThis.__forgeMock = {
     kvs: kvsMap,
     requestJira: async (url) => {
       if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
-      if (String(url).startsWith('/rest/api/3/issue/MKT-70?fields=summary')) return jsonRes(200, { fields: { summary: 'Banner' } });
       return jsonRes(204);
     },
-    requestConfluence: async () => jsonRes(404),
-    fetch: async () => {
-      // Simulate a concurrent ingest updating proof:MKT-70 while webhook HTTP is in flight.
-      const current = kvsMap.get('proof:MKT-70');
-      kvsMap.set('proof:MKT-70', { ...current, activeAttachmentId: 'v4-concurrent' });
-      concurrentWriteDone = true;
-      return jsonRes(200);
-    }
+    requestConfluence: async () => jsonRes(404)
   };
   t.after(() => { delete globalThis.__forgeMock; });
 
@@ -1610,7 +1479,7 @@ test('saveProofMutations guards pendingVerification with evaluatedAttachmentId a
   });
   assert.equal(stale.record.pendingVerification, true, 'stale attachment evaluation must not clear pendingVerification');
 
-  // Matching evaluatedAttachmentId clears pendingVerification; slow webhook must not clobber concurrent KVS update.
+  // Matching evaluatedAttachmentId clears pendingVerification.
   const matched = await handler.saveProofMutations({
     payload: {
       issueKey: 'MKT-70',
@@ -1620,9 +1489,7 @@ test('saveProofMutations guards pendingVerification with evaluatedAttachmentId a
     context: {}
   });
   assert.equal(matched.record.pendingVerification, false, 'matching evaluatedAttachmentId clears pendingVerification');
-  assert.equal(concurrentWriteDone, true);
-  assert.equal(kvsMap.get('proof:MKT-70').activeAttachmentId, 'v4-concurrent', 'webhook dedupe save must never overwrite proof record');
-  assert.equal(kvsMap.get('webhook_notified:MKT-70'), 'zone:z1');
+  assert.equal(matched.record.gate.allowed, false, 'violated zone still blocks the gate');
 });
 
 test('fetchConfluenceBrandGuidelines falls back to exact seeded title query when not in first 50 current pages', async (t) => {
@@ -2689,4 +2556,159 @@ test('Separation of Duties: default strict=false allows solo approval, strict=tr
     context: { accountId: 'acct-2' }
   });
   assert.equal(secondCert.ok, true);
+
+  // A proof attached directly in Jira makes its author the uploader of the current version.
+  await handler.saveProofMutations({
+    payload: { issueKey: 'SOD-1', freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }] },
+    context: { accountId: 'acct-2' }
+  });
+  const { onIssueUpdated } = await importWithForgeMocks(t, 'src/index.js');
+  await onIssueUpdated({
+    issue: { key: 'SOD-1' },
+    atlassianId: 'acct-2',
+    changelog: { items: [{ field: 'Attachment', to: '802', toString: 'proof_v2.png' }] }
+  });
+  assert.equal(kvsMap.get('proof:SOD-1').uploadedByAccountId, 'acct-2');
+});
+
+test('computeGate: tamperFrozen always forces allowed false with a clear reason', async (t) => {
+  const { computeGate } = await importWithForgeMocks(t, 'src/storage.js');
+  const clean = computeGate({ freezeZones: [], pins: [] });
+  assert.equal(clean.allowed, true);
+  assert.equal(clean.tamperFrozen, false);
+
+  const frozen = computeGate({ freezeZones: [], pins: [], tamperFrozen: true });
+  assert.equal(frozen.allowed, false);
+  assert.equal(frozen.tamperFrozen, true);
+  assert.match(frozen.summary, /Audit chain tamper detected/);
+});
+
+test('Live tamper drill: runTamperDrill forges a historical entry, verifyAuditChain catches the exact index, gate freezes, clearTamperDrill restores the verified chain', async (t) => {
+  const { handler, validatePublishGate } = await importWithForgeMocks(t, 'src/index.js');
+  let auditLog = appendHashedAuditEntry([], { actor: 'Maya', action: 'PROOF_UPLOADED', detail: 'Uploaded v1.' });
+  auditLog = appendHashedAuditEntry(auditLog, { actor: 'Leo', action: 'APPROVED_CERTIFICATE', detail: 'Approved v1.' });
+  const kvsMap = new Map([[
+    'proof:DRL-1',
+    { issueKey: 'DRL-1', activeAttachmentId: '901', freezeZones: [], pins: [], auditLog }
+  ]]);
+  let canEdit = false;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: canEdit });
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Drill Lead' });
+      if (String(url).startsWith('/rest/api/3/issue/DRL-1?fields=attachment')) {
+        return jsonRes(200, { fields: { attachment: [{ id: '901', filename: 'a.png', mimeType: 'image/png', created: '2026-01-01T00:00:00Z' }] } });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  await assert.rejects(handler.runTamperDrill({ payload: { issueKey: 'DRL-1' }, context: {} }), /EDIT_ISSUES/);
+  canEdit = true;
+  assert.equal((await validatePublishGate({ issue: { key: 'DRL-1' } })).result, true, 'clean chain passes before the drill');
+
+  const drill = await handler.runTamperDrill({ payload: { issueKey: 'DRL-1' }, context: {} });
+  assert.equal(drill.ok, true);
+  assert.equal(drill.detected, true);
+  assert.equal(drill.tamperedIndex, 1);
+  assert.deepEqual(drill.auditChain, { valid: false, count: 3, brokenIndex: 1 });
+  assert.equal(drill.record.auditLog[0].action, 'TAMPER_DRILL_STARTED');
+  assert.match(drill.record.auditLog[1].detail, /UNAUTHORIZED EDIT/);
+  assert.equal(drill.record.tamperFrozen, true);
+  assert.equal(drill.record.gate.allowed, false);
+  assert.match(drill.record.gate.summary, /tamper/i);
+
+  // Frozen gate blocks the workflow validator, approval, and a second drill.
+  assert.equal((await validatePublishGate({ issue: { key: 'DRL-1' } })).result, false);
+  await assert.rejects(
+    handler.attachCertificate({ payload: { issueKey: 'DRL-1', dataUri: `data:image/png;base64,${PNG_B64}` }, context: { accountId: 'acct-9' } }),
+    /Publish Gate is blocked/
+  );
+  await assert.rejects(handler.runTamperDrill({ payload: { issueKey: 'DRL-1' }, context: {} }), /already active/);
+
+  // Other writes while frozen keep the freeze.
+  await handler.saveProofMutations({ payload: { issueKey: 'DRL-1', pins: [] }, context: {} });
+  assert.equal(kvsMap.get('proof:DRL-1').gate.allowed, false);
+
+  const cleared = await handler.clearTamperDrill({ payload: { issueKey: 'DRL-1' }, context: {} });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.restored, true);
+  assert.equal(cleared.auditChain.valid, true);
+  assert.equal(cleared.record.tamperFrozen, false);
+  assert.equal(cleared.record.tamperDrill, null);
+  assert.equal(cleared.record.gate.allowed, true);
+  assert.equal(cleared.record.auditLog[0].action, 'TAMPER_DRILL_CLEARED');
+  assert.equal(cleared.record.auditLog.find((e) => e.action === 'APPROVED_CERTIFICATE').detail, 'Approved v1.');
+  assert.equal((await validatePublishGate({ issue: { key: 'DRL-1' } })).result, true);
+  await assert.rejects(handler.clearTamperDrill({ payload: { issueKey: 'DRL-1' }, context: {} }), /No tamper drill is active/);
+
+  // A real tamper outside the drill keeps the gate frozen after clear.
+  await handler.runTamperDrill({ payload: { issueKey: 'DRL-1' }, context: {} });
+  const rec = kvsMap.get('proof:DRL-1');
+  const lastIndex = rec.auditLog.length - 1;
+  rec.auditLog[lastIndex] = { ...rec.auditLog[lastIndex], detail: 'Real unauthorized edit.' };
+  kvsMap.set('proof:DRL-1', rec);
+  const stillFrozen = await handler.clearTamperDrill({ payload: { issueKey: 'DRL-1' }, context: {} });
+  assert.equal(stillFrozen.ok, false);
+  assert.equal(stillFrozen.record.tamperFrozen, true);
+  assert.equal(stillFrozen.record.gate.allowed, false);
+
+  // A drill needs history to forge.
+  kvsMap.set('proof:DRL-2', { issueKey: 'DRL-2', auditLog: [] });
+  await assert.rejects(handler.runTamperDrill({ payload: { issueKey: 'DRL-2' }, context: {} }), /no audit history/);
+});
+
+test('Semantic paraphrase layer: findParaphrasedClaim catches reworded banned claims and leaves compliant copy alone', () => {
+  const hits = [
+    ['Never pay interest again with NovaCard', 'semantic-no-interest-forever'],
+    ['No interest, ever.', 'semantic-no-interest-forever'],
+    ['Enjoy 0% APR for life', 'semantic-no-interest-forever'],
+    ['100 percent safe for your savings', 'semantic-no-risk'],
+    ['You can’t lose with this card', 'semantic-no-risk'],
+    ['Everyone is approved, no credit check', 'semantic-assured-approval'],
+    ['Never pay a fee on transfers', 'semantic-free-forever']
+  ];
+  for (const [text, ruleId] of hits) {
+    assert.equal(findParaphrasedClaim(text)?.ruleId, ruleId, `"${text}" must match ${ruleId}`);
+  }
+  for (const text of [
+    '0% Introductory APR for 12 Months on business purchases.',
+    '*Subject to credit approval. 0% intro APR for 12 months, then 19.99% variable APR. Pro tier fee $59/mo billed monthly. Member FDIC.',
+    'Artisan Sourdough Bakery - Fresh Croissants $4.50',
+    '10% for life members only',
+    ''
+  ]) {
+    assert.equal(findParaphrasedClaim(text), null, `"${text}" must not match`);
+  }
+});
+
+test('auditAndPinBrandViolations: deterministic rules run first, semantic rules flag paraphrases on unflagged blocks only, with zero outbound fetch', async (t) => {
+  const { auditAndPinBrandViolations } = await importWithForgeMocks(t, 'src/storage.js');
+  const kvsMap = new Map();
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async () => jsonRes(204),
+    requestConfluence: async () => jsonRes(404),
+    fetch: async () => { throw new Error('outbound fetch is not allowed'); }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  kvsMap.set('proof:SEM-1', { issueKey: 'SEM-1', activeAttachmentId: 'a1' });
+  kvsMap.set('copy:SEM-1:a1', {
+    blocks: [
+      { text: 'Never pay interest again!', xPct: 30, yPct: 30 },
+      { text: 'Guaranteed: no risk at all', xPct: 30, yPct: 50 },
+      { text: 'Open daily on Main Street', xPct: 30, yPct: 70 }
+    ]
+  });
+  const res = await auditAndPinBrandViolations('SEM-1');
+  assert.equal(res.findingCount, 2, 'one semantic finding plus one deterministic finding, no double pin');
+  const semantic = res.findings.find((f) => f.ruleId === 'semantic-no-interest-forever');
+  assert.equal(semantic.source, 'Semantic Paraphrase Rules');
+  assert.equal(semantic.severity, 'blocker');
+  assert.equal(res.findings.find((f) => f.fullBlockText === 'Guaranteed: no risk at all').ruleId, 'rule-no-guaranteed');
+  assert.equal(res.gate.allowed, false);
 });

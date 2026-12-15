@@ -174,13 +174,6 @@ permissions:
     - read:page:confluence
     - write:page:confluence
     - read:space:confluence
-  external:
-    fetch:
-      backend:
-        - address: https://hooks.slack.com
-        - address: https://*.webhook.office.com
-        - address: https://*.logic.azure.com
-        - address: https://chat.googleapis.com
 
 app:
   runtime:

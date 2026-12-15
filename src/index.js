@@ -5,6 +5,7 @@ import { kvs } from '@forge/kvs';
 import {
   assertIssuePermission,
   assertProjectPermission,
+  assertSeparationOfDuties,
   computeGate,
   getIngestToken,
   getSodPolicy,
@@ -41,10 +42,8 @@ import {
   mapLinkedIssuesResponse,
   isGatedTransition,
   buildAdfDescription,
-  gateViolationSignature,
   verifyAuditChain
 } from './proofHelpers';
-import { getWebhookSettings, saveWebhookSettings, dispatchAlert } from './notify';
 
 const MAX_ATTACHMENT_DATA_BYTES = 10 * 1024 * 1024;
 const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024;
@@ -54,7 +53,7 @@ const UPLOAD_ID_RX = /^[a-zA-Z0-9_-]{8,64}$/;
 const MAX_UPLOAD_CHUNKS = 20;
 const MAX_UPLOAD_CHUNK_CHARS = 300_000;
 const UPLOAD_CHUNK_KEY = (issueKey, uploadId, chunkIndex) => `upload_chunk:${issueKey}:${uploadId}:${chunkIndex}`;
-const WEBHOOK_NOTIFIED_KEY = (issueKey) => `webhook_notified:${issueKey}`;
+const TAMPER_DRILL_MARK = ' [UNAUTHORIZED EDIT: approval record forged by tamper drill]';
 
 const resolver = new Resolver();
 
@@ -80,7 +79,7 @@ function requireIssueKey(req) {
   return issueKey;
 }
 
-function resolveWebhookProjectKey(req) {
+function resolveProjectKey(req) {
   const issueKey = String(req.payload?.issueKey || req.context?.extension?.issue?.key || '');
   const projectKey = normalizeProjectKey(
     req.payload?.projectKey || req.context?.extension?.project?.key || issueKey.split('-')[0] || ''
@@ -241,13 +240,13 @@ resolver.define('verifyAuditLedger', async (req) => {
 });
 
 resolver.define('getSodPolicy', async (req) => {
-  const projectKey = resolveWebhookProjectKey(req);
+  const projectKey = resolveProjectKey(req);
   await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
   return { projectKey, ...(await getSodPolicy(projectKey)) };
 });
 
 resolver.define('saveSodPolicy', async (req) => {
-  const projectKey = resolveWebhookProjectKey(req);
+  const projectKey = resolveProjectKey(req);
   await assertProjectPermission(projectKey, ['EDIT_ISSUES', 'ADMINISTER_PROJECTS']);
   return {
     ok: true,
@@ -415,82 +414,104 @@ resolver.define('saveProofMutations', async (req) => {
     record.approvedSha256 = null;
   }
 
-  const projectKey = issueKey.split('-')[0];
-  const sig = gateViolationSignature(record);
-  let shouldAlert = false;
-  if (!sig) {
-    await kvs.delete(WEBHOOK_NOTIFIED_KEY(issueKey)).catch(() => {});
-  } else {
-    const lastNotifiedSig = await kvs.get(WEBHOOK_NOTIFIED_KEY(issueKey));
-    if (sig !== lastNotifiedSig) {
-      try {
-        const settings = await getWebhookSettings(projectKey);
-        shouldAlert = settings.configured && settings.enabled;
-      } catch (err) {
-        console.warn(`Webhook settings lookup failed for ${projectKey}:`, err.message);
-      }
-    }
-  }
-
   const saved = await saveProofRecord(issueKey, record);
-
-  // Best effort AFTER saving: persist dedupe signature under its own KVS key so slow HTTP never clobbers proof:<issueKey>.
-  if (shouldAlert) {
-    try {
-      const summaryRes = await api.asUser().requestJira(route`/rest/api/3/issue/${issueKey}?fields=summary`);
-      const summary = summaryRes.ok ? (await summaryRes.json())?.fields?.summary || '' : '';
-      const result = await dispatchAlert(projectKey, {
-        issueKey,
-        summary,
-        gate: saved.gate,
-        violatedZones: (saved.freezeZones || []).filter((z) => z.violated),
-        siteUrl: req.context?.siteUrl
-      });
-      if (result.ok) {
-        await kvs.set(WEBHOOK_NOTIFIED_KEY(issueKey), sig);
-      } else {
-        console.warn(`Webhook alert for ${issueKey} failed:`, result.error);
-      }
-    } catch (err) {
-      console.warn(`Webhook alert for ${issueKey} failed:`, err.message);
-    }
-  }
   const hydrated = await hydrateCopyLayersForView(issueKey, saved);
   return { ok: true, record: hydrated };
 });
 
-resolver.define('getWebhookConfig', async (req) => {
-  const projectKey = resolveWebhookProjectKey(req);
-  await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
-  return { projectKey, ...(await getWebhookSettings(projectKey)) };
-});
-
-resolver.define('saveWebhookConfig', async (req) => {
-  const projectKey = resolveWebhookProjectKey(req);
-  await assertProjectPermission(projectKey, ['EDIT_ISSUES', 'ADMINISTER_PROJECTS']);
-  const { url, enabled } = req.payload || {};
-  if (url !== undefined && typeof url !== 'string') {
-    return { ok: false, error: 'url must be a string.' };
+// Live tamper drill: forge one historical audit entry in place (its stored hash is left unchanged),
+// prove verifyAuditChain() catches it at the exact index, and freeze the Publish Gate until cleared.
+resolver.define('runTamperDrill', async (req) => {
+  const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
+  if (record.tamperDrill) {
+    throw new Error(`A tamper drill is already active on ${issueKey}. Clear it first.`);
   }
-  return { projectKey, ...(await saveWebhookSettings(projectKey, { url, enabled })) };
+  const chainBefore = verifyAuditChain(record.auditLog);
+  if (!chainBefore.valid) {
+    throw new Error(`The audit chain on ${issueKey} is already broken at entry ${chainBefore.brokenIndex}. A drill cannot run on a broken chain.`);
+  }
+  if ((record.auditLog || []).length === 0) {
+    throw new Error(`${issueKey} has no audit history yet. Upload a proof or seed the demo first.`);
+  }
+
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: currentUserName,
+    action: 'TAMPER_DRILL_STARTED',
+    detail: 'Tamper drill started: one historical audit entry will be edited without re-hashing.'
+  });
+  // Index 0 is the drill marker, so index 1 is the newest historical entry.
+  const tamperedIndex = 1;
+  const target = record.auditLog[tamperedIndex];
+  if (typeof target?.entryHash !== 'string' || !target.entryHash) {
+    throw new Error(`The newest historical audit entry on ${issueKey} has no SHA-256 hash (legacy entry). A drill needs a hashed entry.`);
+  }
+  record.tamperDrill = {
+    entryHash: target.entryHash,
+    originalDetail: target.detail,
+    startedAt: record.auditLog[0].at,
+    startedBy: currentUserName
+  };
+  record.auditLog[tamperedIndex] = { ...target, detail: `${target.detail}${TAMPER_DRILL_MARK}` };
+  record.tamperFrozen = true;
+
+  const chain = verifyAuditChain(record.auditLog);
+  const saved = await saveProofRecord(issueKey, record);
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
+  return {
+    ok: true,
+    issueKey,
+    tamperedIndex,
+    tamperedEntryHash: target.entryHash,
+    detected: !chain.valid && chain.brokenIndex === tamperedIndex,
+    auditChain: chain,
+    record: hydrated
+  };
 });
 
-resolver.define('sendTestWebhook', async (req) => {
-  const projectKey = resolveWebhookProjectKey(req);
-  await assertProjectPermission(projectKey, ['EDIT_ISSUES', 'ADMINISTER_PROJECTS']);
-  const issueKey = normalizeIssueKey(req.payload?.issueKey || req.context?.extension?.issue?.key) || `${projectKey}-0`;
-  return dispatchAlert(projectKey, {
-    issueKey,
-    summary: 'Test alert from PROOFLOCK. Your webhook is connected.',
-    gate: {
-      allowed: false,
-      blockerPinCount: 0,
-      summary: 'Blocked: 1 Lock Box violation(s): FDIC Disclaimer (4.2% drift). This is a test message.'
-    },
-    violatedZones: [{ label: 'FDIC Disclaimer', driftPct: 4.2 }],
-    siteUrl: req.context?.siteUrl,
-    isTest: true
+resolver.define('clearTamperDrill', async (req) => {
+  const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
+  const drill = record.tamperDrill;
+  if (!drill) {
+    throw new Error(`No tamper drill is active on ${issueKey}.`);
+  }
+  let restored = false;
+  record.auditLog = (record.auditLog || []).map((entry) => {
+    if (entry?.entryHash !== drill.entryHash) return entry;
+    restored = true;
+    return { ...entry, detail: drill.originalDetail };
   });
+
+  // Keep the gate frozen while the chain is still broken (a real tamper exists beyond the drill).
+  const chain = verifyAuditChain(record.auditLog);
+  record.tamperDrill = null;
+  record.tamperFrozen = !chain.valid;
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: currentUserName,
+    action: 'TAMPER_DRILL_CLEARED',
+    detail: record.tamperFrozen
+      ? `Tamper drill cleared, but the audit chain is still broken at entry ${chain.brokenIndex}. Publish Gate stays frozen.`
+      : 'Tamper drill cleared: forged entry restored and SHA-256 chain verified. Publish Gate unfrozen.'
+  });
+
+  const saved = await saveProofRecord(issueKey, record);
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
+  return {
+    ok: !saved.tamperFrozen,
+    issueKey,
+    restored,
+    auditChain: verifyAuditChain(saved.auditLog),
+    record: hydrated
+  };
 });
 
 resolver.define('saveCopyLayers', async (req) => {
@@ -976,6 +997,9 @@ resolver.define('seedGoldenDemo', async (req) => {
         : `${confluenceBrandGuide.status === 'created' ? 'Created' : 'Linked'} Confluence Brand Guide "${confluenceBrandGuide.page?.title}".`
   });
   record.auditLog = seededAudit;
+  // The seeded audit log replaces any drilled history, so a stale drill freeze must not carry over.
+  record.tamperDrill = null;
+  record.tamperFrozen = false;
 
   const saved = await saveProofRecord(issueKey, record);
   const [issueInfo, hydrated] = await Promise.all([
@@ -1162,16 +1186,7 @@ resolver.define('attachCertificate', async (req) => {
     throw new Error(`Cannot attach certificate while Publish Gate is blocked: ${record.gate?.summary || 'Gate blocked.'}`);
   }
 
-  const approverAccountId = req.context?.accountId || null;
-  const { strict: strictSod } = await getSodPolicy(issueKey.split('-')[0]);
-  if (
-    strictSod &&
-    approverAccountId &&
-    record.uploadedByAccountId &&
-    approverAccountId === record.uploadedByAccountId
-  ) {
-    throw new Error('Separation of duties: the account that uploaded this proof cannot self-approve it.');
-  }
+  await assertSeparationOfDuties(issueKey, record, req.context?.accountId || null);
 
   const rawDataUri = useChunked
     ? await reassembleUploadChunks(issueKey, uploadId, totalChunks)
@@ -1452,6 +1467,8 @@ export async function onIssueUpdated(event) {
 
   const newestAddedId = [...externalProofs].reverse().find((e) => e.id)?.id || null;
   record.activeAttachmentId = newestAddedId;
+  // A direct Jira attachment is the current version, so its author is the uploader for Separation of Duties.
+  record.uploadedByAccountId = event?.atlassianId || null;
   record.pendingVerification = true;
   record.approvedAt = null;
   record.approvedBy = null;
