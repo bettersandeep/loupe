@@ -11,7 +11,7 @@ It is built on Atlassian Forge and makes zero outbound network calls.
 | Demo video | `<PASTE YOUTUBE URL>` |
 | Marketplace ticket | `<PASTE ECOHELP TICKET ID>` |
 | Runs on Atlassian | 0 external fetch hosts in `manifest.yml` (confirm "Eligible" in the Developer Console) |
-| Automated tests | 107 of 107 pass (`npm test`) |
+| Automated tests | 113 of 113 pass (`npm test`) |
 | Source | https://github.com/bettersandeep/prooflock |
 
 ## 60-second path
@@ -65,7 +65,10 @@ Install PROOFLOCK on Jira and Confluence on the same site first.
    }
    ```
 
-   The result tells **BLOCKED** before the v3 fix and **ALLOWED** after it.
+   The result has `"publishAllowed": false` before the v3 fix and `"publishAllowed": true` after it.
+   The `summary` field gives the reason, for example `Blocked: 1 Lock Box violation(s): ...`.
+   The `freezeZones[].status` field is `VIOLATED`, `PENDING_VERIFICATION`, or `VERIFIED` for each Lock Box.
+   In Rovo Chat, the agent reports this result in words as ALLOWED or BLOCKED.
    Each tool call adds an `MCP_TOOL_INVOKED` entry to the SHA-256 audit chain, also for refused calls.
 
 ## Verify the tests
@@ -78,17 +81,17 @@ npm install
 npm test
 ```
 
-Expected result: `# tests 107` and `# pass 107`.
+Expected result: `# tests 113` and `# pass 113`.
 
 | Suite | Tests |
 | :--- | ---: |
-| `test/prooflock.test.mjs` (backend, gate, audit chain, Separation of Duties, tamper drill, paraphrase layer) | 53 |
+| `test/prooflock.test.mjs` (backend, gate, audit chain, Separation of Duties, tamper drill, paraphrase layer) | 58 |
 | `test/adobe-uxp-plugin.test.mjs` | 20 |
 | `test/figma-plugin.test.mjs` | 14 |
 | `static/light-table/test/engines.test.mjs` (pixel diff, +/-2px alignment) | 12 |
-| `test/rovo-mcp-skill.test.mjs` (Rovo agent, MCP, skill, zero-egress manifest) | 7 |
+| `test/rovo-mcp-skill.test.mjs` (Rovo agent, MCP, skill, zero-egress manifest) | 8 |
 | `test/pdf-multipage.test.mjs` | 1 |
-| **Total** | **107** |
+| **Total** | **113** |
 
 ## Honest boundaries
 

@@ -7,6 +7,9 @@ import {
   assertProjectPermission,
   assertSeparationOfDuties,
   computeGate,
+  fetchAttachmentSha256,
+  fetchLatestProofAttachmentId,
+  fetchLiveActiveProofSha256,
   getIngestToken,
   getSodPolicy,
   proofKey,
@@ -26,6 +29,7 @@ import {
 import {
   ISSUE_KEY_RX,
   appendHashedAuditEntry,
+  clearApprovalFields,
   isPdfAttachment,
   isProofAttachment,
   matchesMagicBytes,
@@ -245,13 +249,19 @@ resolver.define('getSodPolicy', async (req) => {
   return { projectKey, ...(await getSodPolicy(projectKey)) };
 });
 
+// Only a project admin can change who may approve. EDIT_ISSUES alone would let an uploader turn SoD off and self-approve.
 resolver.define('saveSodPolicy', async (req) => {
   const projectKey = resolveProjectKey(req);
-  await assertProjectPermission(projectKey, ['EDIT_ISSUES', 'ADMINISTER_PROJECTS']);
+  await assertProjectPermission(projectKey, 'ADMINISTER_PROJECTS');
+  const currentUserName = await fetchCurrentUserDisplayName();
+  const accountId = req.context?.accountId || null;
+  const actor = accountId ? `${currentUserName} (${accountId})` : currentUserName;
+  const policy = await saveSodPolicy(projectKey, { strict: Boolean(req.payload?.strict) }, { actor });
   return {
     ok: true,
     projectKey,
-    ...(await saveSodPolicy(projectKey, { strict: Boolean(req.payload?.strict) }))
+    strict: policy.strict,
+    strictSod: policy.strict
   };
 });
 
@@ -297,13 +307,10 @@ resolver.define('saveProofMutations', async (req) => {
     fetchCurrentUserDisplayName()
   ]);
 
-  let attachments = [];
-  try {
-    const issueInfo = await fetchIssueSummaryAndAttachments(issueKey);
-    attachments = issueInfo.attachments || [];
-  } catch (err) {
-    console.warn(`saveProofMutations attachment lookup fallback (${issueKey}):`, err.message);
-  }
+  // Fail closed: without the live Jira attachment list, the server cannot tell which proof is the newest,
+  // so it must not accept evaluation results that could clear pendingVerification.
+  const issueInfo = await fetchIssueSummaryAndAttachments(issueKey);
+  const attachments = issueInfo.attachments || [];
 
   const validIds = new Set(attachments.map((a) => a.id));
   const latestAttachmentId =
@@ -357,13 +364,33 @@ resolver.define('saveProofMutations', async (req) => {
   }
 
   if (req.payload.freezeZones !== undefined) {
-    const existingZoneIds = new Set((record.freezeZones || []).map((z) => z.id));
+    const existingZonesById = new Map((record.freezeZones || []).map((z) => [z.id, z]));
     const validatedZones = validateFreezeZones(req.payload.freezeZones).map((z) => {
-      if (!existingZoneIds.has(z.id) && z.owner === 'Reviewer') {
-        return { ...z, owner: currentUserName };
+      const existingZone = existingZonesById.get(z.id);
+      let zone = z;
+      if (!existingZone && zone.owner === 'Reviewer') {
+        zone = { ...zone, owner: currentUserName };
       }
-      return z;
+      // The server decides "violated" from the measured drift, so a client cannot mark a drifted zone as passing.
+      // Without a drift value, the stored result stays.
+      if (typeof zone.driftPct === 'number') {
+        const tolerancePct = typeof zone.tolerancePct === 'number' ? zone.tolerancePct : 1.5;
+        zone = { ...zone, violated: zone.driftPct > tolerancePct };
+      } else {
+        zone = { ...zone, violated: Boolean(existingZone?.violated) };
+      }
+      return zone;
     });
+
+    const keptZoneIds = new Set(validatedZones.map((z) => z.id));
+    const deletedZones = (record.freezeZones || []).filter((z) => !keptZoneIds.has(z.id));
+    if (deletedZones.length > 0) {
+      record.auditLog = appendHashedAuditEntry(record.auditLog, {
+        actor: currentUserName,
+        action: 'FREEZE_ZONE_DELETED',
+        detail: `Deleted ${deletedZones.length} Freeze-Magnet(s): ${deletedZones.map((z) => z.label || z.id).join(', ')}.`
+      });
+    }
     record.freezeZones = validatedZones;
     const zonesEvaluated =
       validatedZones.length === 0 ||
@@ -390,12 +417,24 @@ resolver.define('saveProofMutations', async (req) => {
   }
   if (req.payload.pins !== undefined) {
     const existingPinIds = new Set((record.pins || []).map((p) => p.id));
-    record.pins = validatePins(req.payload.pins).map((p) => {
+    const nextPins = validatePins(req.payload.pins).map((p) => {
       if (!existingPinIds.has(p.id) && (!p.author || p.author === 'Reviewer')) {
         return { ...p, author: currentUserName };
       }
       return p;
     });
+
+    // Rovo pins are compliance findings, so removing one must leave a trace in the audit chain.
+    const keptPinIds = new Set(nextPins.map((p) => p.id));
+    const deletedRovoPins = (record.pins || []).filter((p) => p.authorType === 'rovo' && !keptPinIds.has(p.id));
+    if (deletedRovoPins.length > 0) {
+      record.auditLog = appendHashedAuditEntry(record.auditLog, {
+        actor: currentUserName,
+        action: 'ROVO_PIN_DELETED',
+        detail: `Deleted ${deletedRovoPins.length} Rovo compliance pin(s): ${deletedRovoPins.map((p) => p.title || p.id).join(', ')}.`
+      });
+    }
+    record.pins = nextPins;
   }
   if (req.payload.auditEntry) {
     const rawActor = typeof req.payload.auditEntry.actor === 'string' ? req.payload.auditEntry.actor.trim() : '';
@@ -409,9 +448,7 @@ resolver.define('saveProofMutations', async (req) => {
     });
   }
   if (req.payload.clearApproval) {
-    record.approvedAt = null;
-    record.approvedBy = null;
-    record.approvedSha256 = null;
+    clearApprovalFields(record);
   }
 
   const saved = await saveProofRecord(issueKey, record);
@@ -465,10 +502,12 @@ resolver.define('runTamperDrill', async (req) => {
   return {
     ok: true,
     issueKey,
+    tamperFrozen: saved.tamperFrozen === true,
     tamperedIndex,
     tamperedEntryHash: target.entryHash,
     detected: !chain.valid && chain.brokenIndex === tamperedIndex,
     auditChain: chain,
+    error: null,
     record: hydrated
   };
 });
@@ -491,15 +530,22 @@ resolver.define('clearTamperDrill', async (req) => {
     return { ...entry, detail: drill.originalDetail };
   });
 
-  // Keep the gate frozen while the chain is still broken (a real tamper exists beyond the drill).
+  // Unfreeze only when the drilled entry was found and restored AND the whole chain verifies.
+  // A missing drilled entry or a real tamper elsewhere keeps the gate frozen.
   const chain = verifyAuditChain(record.auditLog);
   record.tamperDrill = null;
-  record.tamperFrozen = !chain.valid;
+  record.tamperFrozen = !(restored && chain.valid);
+  let error = null;
+  if (!restored) {
+    error = 'The drilled audit entry was not found, so the forged edit could not be restored. Publish Gate stays frozen.';
+  } else if (!chain.valid) {
+    error = `The audit chain is still broken at entry ${chain.brokenIndex}. Publish Gate stays frozen.`;
+  }
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
     actor: currentUserName,
     action: 'TAMPER_DRILL_CLEARED',
-    detail: record.tamperFrozen
-      ? `Tamper drill cleared, but the audit chain is still broken at entry ${chain.brokenIndex}. Publish Gate stays frozen.`
+    detail: error
+      ? `Tamper drill cleared, but the chain is not verified. ${error}`
       : 'Tamper drill cleared: forged entry restored and SHA-256 chain verified. Publish Gate unfrozen.'
   });
 
@@ -508,8 +554,10 @@ resolver.define('clearTamperDrill', async (req) => {
   return {
     ok: !saved.tamperFrozen,
     issueKey,
+    tamperFrozen: saved.tamperFrozen === true,
     restored,
     auditChain: verifyAuditChain(saved.auditLog),
+    error,
     record: hydrated
   };
 });
@@ -768,19 +816,33 @@ async function transitionIssue(req) {
   const record = await loadProofRecord(issueKey);
   const targetName = matched.to?.name || matched.name || '';
   const targetCategory = matched.to?.statusCategory?.key || '';
-  if (
-    !record.gate.allowed &&
-    isGatedTransition({
-      transitionName: matched.name || '',
-      toName: targetName,
-      toCategory: targetCategory
-    })
-  ) {
-    return {
-      ok: false,
-      blocked: true,
-      error: record.gate.summary
-    };
+  const gated = isGatedTransition({
+    transitionName: matched.name || '',
+    toName: targetName,
+    toCategory: targetCategory
+  });
+  if (gated) {
+    // record.gate covers zones, pins, pending verification, and the audit chain.
+    if (!record.gate.allowed) {
+      return { ok: false, blocked: true, error: record.gate.summary };
+    }
+    // Fail closed: the verified proof must still be the newest Jira attachment, and strict SoD
+    // needs an independent approval bound to the live SHA-256 of that attachment.
+    let liveSha256;
+    try {
+      liveSha256 = await fetchLiveActiveProofSha256(issueKey, record);
+    } catch (err) {
+      return {
+        ok: false,
+        blocked: true,
+        error: `PROOFLOCK could not verify the current proof attachment: ${err?.message || err}`
+      };
+    }
+    const { strict } = await getSodPolicy(issueKey.split('-')[0]);
+    const publishGate = computeGate(record, { strictSod: strict, currentSha256: liveSha256 });
+    if (!publishGate.allowed) {
+      return { ok: false, blocked: true, error: publishGate.summary };
+    }
   }
 
   const res = await api.asUser().requestJira(
@@ -919,9 +981,7 @@ resolver.define('seedGoldenDemo', async (req) => {
   record.uploadedByAccountId = req.context?.accountId || null;
   record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, [v1Id, v2Id]);
   record.pendingVerification = true;
-  record.approvedAt = null;
-  record.approvedBy = null;
-  record.approvedSha256 = null;
+  clearApprovalFields(record);
 
   record.freezeZones = [
     {
@@ -1141,9 +1201,7 @@ resolver.define('uploadProofFile', async (req) => {
     record.baselineAttachmentId !== newAttId &&
     (record.freezeZones || []).length > 0
   );
-  record.approvedAt = null;
-  record.approvedBy = null;
-  record.approvedSha256 = null;
+  clearApprovalFields(record);
   record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, newAttId);
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
     actor: currentUserName,
@@ -1186,7 +1244,7 @@ resolver.define('attachCertificate', async (req) => {
     throw new Error(`Cannot attach certificate while Publish Gate is blocked: ${record.gate?.summary || 'Gate blocked.'}`);
   }
 
-  await assertSeparationOfDuties(issueKey, record, req.context?.accountId || null);
+  const approverAccountId = await assertSeparationOfDuties(issueKey, record, req.context?.accountId || null);
 
   const rawDataUri = useChunked
     ? await reassembleUploadChunks(issueKey, uploadId, totalChunks)
@@ -1218,6 +1276,8 @@ resolver.define('attachCertificate', async (req) => {
 
   record.approvedAt = new Date().toISOString();
   record.approvedBy = currentUserName;
+  // Strict SoD at publish compares this account with the uploader, so the manual path must store it too.
+  record.approvedByAccountId = approverAccountId;
   record.approvedSha256 = normalizedSha256;
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
     at: record.approvedAt,
@@ -1323,7 +1383,8 @@ resolver.define('getIngestConfig', async (req) => {
   let token = regenerate ? null : await getIngestToken(issueKey);
   if (!token || typeof token !== 'string') {
     token = crypto.randomBytes(24).toString('hex');
-    await setIngestToken(issueKey, token);
+    // The token creator is recorded as the uploader of ingested proofs for Separation of Duties.
+    await setIngestToken(issueKey, token, req.context?.accountId || null);
   }
 
   let url = null;
@@ -1470,9 +1531,7 @@ export async function onIssueUpdated(event) {
   // A direct Jira attachment is the current version, so its author is the uploader for Separation of Duties.
   record.uploadedByAccountId = event?.atlassianId || null;
   record.pendingVerification = true;
-  record.approvedAt = null;
-  record.approvedBy = null;
-  record.approvedSha256 = null;
+  clearApprovalFields(record);
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
     actor: 'Jira Trigger',
     action: 'NEW_ATTACHMENT_DETECTED',

@@ -2535,7 +2535,7 @@ test('Separation of Duties: default strict=false allows solo approval, strict=tr
     payload: { projectKey: 'SOD', strict: true },
     context: { accountId: 'acct-1' }
   });
-  assert.deepEqual(savedPolicy, { ok: true, projectKey: 'SOD', strict: true });
+  assert.deepEqual(savedPolicy, { ok: true, projectKey: 'SOD', strict: true, strictSod: true });
 
   // Self-approval is now rejected for acct-1
   await assert.rejects(
@@ -2556,6 +2556,7 @@ test('Separation of Duties: default strict=false allows solo approval, strict=tr
     context: { accountId: 'acct-2' }
   });
   assert.equal(secondCert.ok, true);
+  assert.equal(secondCert.record.approvedByAccountId, 'acct-2', 'manual approval stores the approver account for strict SoD at publish');
 
   // A proof attached directly in Jira makes its author the uploader of the current version.
   await handler.saveProofMutations({
@@ -2711,4 +2712,157 @@ test('auditAndPinBrandViolations: deterministic rules run first, semantic rules 
   assert.equal(semantic.severity, 'blocker');
   assert.equal(res.findings.find((f) => f.fullBlockText === 'Guaranteed: no risk at all').ruleId, 'rule-no-guaranteed');
   assert.equal(res.gate.allowed, false);
+});
+
+test('verifyAuditChain allows unhashed legacy entries only as the oldest tail and rejects an unhashed entry newer than a hashed one', () => {
+  const legacyTail = [
+    { at: '2025-12-01T00:00:00.000Z', actor: 'Legacy', action: 'OLD_2', detail: 'before hashing' },
+    { at: '2025-11-01T00:00:00.000Z', actor: 'Legacy', action: 'OLD_1', detail: 'before hashing' }
+  ];
+  let log = appendHashedAuditEntry(legacyTail, { at: '2026-01-01T00:00:00.000Z', actor: 'Alice', action: 'UPLOAD', detail: 'v1' });
+  log = appendHashedAuditEntry(log, { at: '2026-01-02T00:00:00.000Z', actor: 'Bob', action: 'VERIFY', detail: '0% drift' });
+  assert.equal(log[1].prevHash, 'GENESIS', 'the first hashed entry on a legacy tail starts a new chain');
+  assert.deepEqual(verifyAuditChain(log), { valid: true, count: 4, brokenIndex: null });
+
+  // An unsigned entry on top of the hashed chain is an unsigned insert.
+  const unsignedNewest = [{ at: '2026-01-03T00:00:00.000Z', actor: 'Mallory', action: 'APPROVED_CERTIFICATE', detail: 'forged' }, ...log];
+  assert.deepEqual(verifyAuditChain(unsignedNewest), { valid: false, count: 5, brokenIndex: 0 });
+
+  // An unsigned entry between two hashed entries breaks the chain.
+  const unsignedMiddle = [log[0], { actor: 'Mallory', action: 'NOTE', detail: 'inserted' }, ...log.slice(1)];
+  assert.equal(verifyAuditChain(unsignedMiddle).valid, false);
+
+  // An entry with only one of the two hash fields is never treated as legacy.
+  const { prevHash, ...halfHashed } = log[0];
+  assert.equal(typeof prevHash, 'string');
+  assert.deepEqual(verifyAuditChain([halfHashed, ...log.slice(1)]), { valid: false, count: 4, brokenIndex: 0 });
+});
+
+test('computeGate fails closed on a broken audit chain and on strict SoD without an approval from a non-uploader account', async (t) => {
+  const { computeGate } = await importWithForgeMocks(t, 'src/storage.js');
+  const auditLog = appendHashedAuditEntry([], { actor: 'Alice', action: 'UPLOAD', detail: 'v1' });
+  const clean = { freezeZones: [], pins: [], auditLog, uploadedByAccountId: 'acct-up' };
+  assert.equal(computeGate(clean).allowed, true);
+
+  const broken = computeGate({ ...clean, auditLog: [{ ...auditLog[0], detail: 'forged' }] });
+  assert.equal(broken.allowed, false);
+  assert.match(broken.summary, /Audit chain broken at entry 0/);
+
+  // Without strict SoD, an unapproved clean record passes. With strict SoD it needs an approval.
+  const noApproval = computeGate(clean, { strictSod: true });
+  assert.equal(noApproval.allowed, false);
+  assert.match(noApproval.summary, /independent approval is required/);
+
+  const approved = { ...clean, approvedAt: '2026-01-02T00:00:00.000Z', approvedBy: 'Reviewer' };
+  for (const approvedByAccountId of [null, undefined, 'acct-up']) {
+    const gate = computeGate({ ...approved, approvedByAccountId }, { strictSod: true });
+    assert.equal(gate.allowed, false, `approvedByAccountId=${approvedByAccountId} must not satisfy strict SoD`);
+    assert.match(gate.summary, /not from a verified account other than the uploader/);
+  }
+
+  const independent = { ...approved, approvedByAccountId: 'acct-reviewer', approvedSha256: 'a'.repeat(64) };
+  assert.equal(computeGate(independent, { strictSod: true, currentSha256: 'a'.repeat(64) }).allowed, true);
+  const staleSha = computeGate(independent, { strictSod: true, currentSha256: 'b'.repeat(64) });
+  assert.equal(staleSha.allowed, false);
+  assert.match(staleSha.summary, /approved SHA-256 does not match/);
+
+  // A broken chain still blocks a fully approved record.
+  assert.equal(
+    computeGate({ ...independent, auditLog: [{ ...auditLog[0], actor: 'Mallory' }] }, { strictSod: true, currentSha256: 'a'.repeat(64) }).allowed,
+    false
+  );
+});
+
+test('validateFreezeZones and saveProofMutations reject a Lock Box that extends past the proof edge', async (t) => {
+  assert.throws(
+    () => validateFreezeZones([{ id: 'z1', label: 'FDIC', xPct: 50, yPct: 10, wPct: 60, hPct: 10 }]),
+    /right edge \(xPct \+ wPct > 100\)/
+  );
+  assert.throws(
+    () => validateFreezeZones([{ id: 'z1', label: 'FDIC', xPct: 10, yPct: 90, wPct: 10, hPct: 20 }]),
+    /bottom edge \(yPct \+ hPct > 100\)/
+  );
+  assert.equal(validateFreezeZones([{ id: 'z1', label: 'Full', xPct: 0, yPct: 0, wPct: 100, hPct: 100 }]).length, 1);
+  assert.equal(validateFreezeZones([{ id: 'z1', label: 'Float', xPct: 10.1, yPct: 10.1, wPct: 89.9, hPct: 89.9 }]).length, 1);
+
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const stored = {
+    issueKey: 'MKT-210',
+    freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
+    pins: []
+  };
+  const kvsMap = new Map([['proof:MKT-210', structuredClone(stored)]]);
+  let putCalls = 0;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (opts?.method === 'PUT') putCalls++;
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  await assert.rejects(
+    handler.saveProofMutations({
+      payload: { issueKey: 'MKT-210', freezeZones: [{ id: 'z1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 97, hPct: 12 }] },
+      context: {}
+    }),
+    /right edge/
+  );
+  assert.deepEqual(kvsMap.get('proof:MKT-210'), stored, 'a rejected Lock Box must not change the stored record');
+  assert.equal(putCalls, 0, 'a rejected Lock Box must not sync the issue property');
+});
+
+test('Confluence brand guide parser decodes HTML entities before it extracts rules', async (t) => {
+  const { decodeHtmlEntities, fetchConfluenceBrandGuidelines } = await importWithForgeMocks(t, 'src/storage.js');
+  assert.equal(decodeHtmlEntities('Brand &amp; Legal'), 'Brand & Legal');
+  assert.equal(decodeHtmlEntities('&quot;0% forever&quot;'), '"0% forever"');
+  assert.equal(decodeHtmlEntities('you can&#39;t lose'), "you can't lose");
+  assert.equal(decodeHtmlEntities('&lt;b&gt;&nbsp;x'), '<b> x');
+  assert.equal(decodeHtmlEntities('&amp;lt;'), '&lt;', '&amp; decodes last, so it never creates a new entity');
+  assert.equal(decodeHtmlEntities(null), '');
+
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async () => jsonRes(204),
+    requestConfluence: async () => jsonRes(200, {
+      results: [{
+        id: 'pg-ent',
+        title: 'Brand Compliance Guide',
+        body: { storage: { value: '<p>BANNED: you can&#39;t miss, cash &amp; carry, &quot;sure thing&quot;</p>' } }
+      }]
+    })
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const guide = await fetchConfluenceBrandGuidelines();
+  const bannedRule = guide.rules.find((r) => r.id === 'rule-confluence-banned');
+  assert.ok(bannedRule, 'must build the banned-terms rule from entity-encoded storage HTML');
+  const rx = new RegExp(bannedRule.pattern, 'i');
+  assert.equal(rx.test("You can't miss this"), true, '&#39; must not cut the term at its semicolon');
+  assert.equal(rx.test('Cash & carry deals'), true);
+  assert.equal(rx.test('A sure thing'), true, 'quotes around a term are removed');
+  assert.equal(rx.test('cash &amp; carry'), false, 'the rule matches decoded text, not raw entities');
+  assert.doesNotMatch(guide.excerpt, /&amp;|&#39;|&quot;/);
+});
+
+test('getIngestConfig records the token creator so ingested proofs are attributed for Separation of Duties', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map();
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { CREATE_ATTACHMENTS: true });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const res = await handler.getIngestConfig({ payload: { issueKey: 'MKT-220' }, context: { accountId: 'acct-agency' } });
+  assert.equal(res.ok, true);
+  assert.equal(kvsMap.get('secret:ingest_token:MKT-220'), res.token);
+  assert.equal(kvsMap.get('ingest_config:MKT-220').createdByAccountId, 'acct-agency');
 });
