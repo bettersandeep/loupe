@@ -15,11 +15,16 @@ Legal and support: [PRIVACY.md](PRIVACY.md), [TERMS.md](TERMS.md), [SUPPORT.md](
 
 - **Light-Table compare:** Split curtain, Onion skin, and pixel Diff for banners and multi-page PDFs.
 - **+/-2px alignment tolerance:** `pixelDiff.ts` searches a shift of up to 2px for each Lock Box, so a 1px re-export shows 0.00% drift and causes no false alarm.
-- **Native Jira Publish Gate:** a `jira:workflowValidator` blocks the transition while a Lock Box fails, a blocker pin is open, or the audit chain is broken.
+- **Native Jira Publish Gate with two-phase validation:** a `jira:workflowValidator` blocks the transition while a Lock Box fails, a blocker pin is open, or the audit chain is broken. At publish it also reads the live attachment SHA-256 and recomputes the proof fingerprint that the approval stored.
 - **Brand audit with paraphrase check:** deterministic rules from a Confluence Brand Guidelines page, then a second layer of deterministic paraphrase rules for reworded claims.
+- **Guideline Impact:** checks every proof in a project against the current Confluence Brand Guidelines and lists each affected work item with its violated clauses.
 - **Live SHA-256 Tamper Drill:** one click edits an old audit entry, the chain check finds the exact entry, and the gate freezes until you restore the chain.
-- **Strict Separation of Duties:** a per-project switch that stops the uploader from approving their own proof, for manual and agent approvals.
-- **MCP tool call audit:** each Rovo or MCP tool call writes an `MCP_TOOL_INVOKED` entry to the audit chain, also for refused calls.
+- **Strict Separation of Duties, on by default:** the uploader cannot approve their own proof, for manual and agent approvals. A project admin can turn it off.
+- **Offline-verifiable certificate:** each approval signs an Ed25519 certificate. `node scripts/verify-certificate.mjs` checks it outside Jira with zero dependencies.
+- **Executive Compliance Radar:** a Jira dashboard gadget with blocked, cleared, and tampered counts, top violated clauses, and mean revisions.
+- **Lock Box templates:** save a set of Lock Boxes once and apply it to any work item in the project.
+- **Campaign context:** reads the parent epic, linked work items, and linked Confluence pages, through Atlassian Teamwork Graph when it answers, and through Jira and Confluence REST when it does not.
+- **6 MCP tools with audit:** each Rovo or MCP tool call on a work item writes an `MCP_TOOL_INVOKED` entry to the audit chain, also for refused calls.
 - **Confluence Approved Proof macro:** `prooflock-proof-card` shows live gate status, Freeze-Magnet results, and the SHA-256 stamp in a Confluence page.
 - **Design tool plugins:** Figma Desktop and Adobe Photoshop UXP plugins push artboards and text layers to a Jira issue.
 - **Chat alerts without egress:** Slack, Microsoft Teams, and Google Chat alerts come from a native Jira Automation recipe, not from the app.
@@ -44,15 +49,18 @@ static/light-table/        Custom UI (React 19 + Mantine 9, Vite)  -> builds to 
 src/                       Forge functions (Node.js 24)
   index.js                 UI resolvers, issue-updated trigger, Publish Gate validator, Tamper Drill
   storage.js               Forge KVS records + "prooflock" issue property (gate result), Separation of Duties
-  rovo.js                  ProofLock Auditor and MCP tools (check / audit / approve) with audit logging
+  rovo.js                  ProofLock Auditor and 6 MCP tools with audit logging
+  twg.js                   Campaign context: Teamwork Graph with Jira and Confluence REST fallback
   ingest.js                Web trigger: token-authenticated inbound uploads (Figma, Photoshop, CLI)
   proofHelpers.js          Pure helpers shared by the above (unit-tested)
         |
         v
-Jira workflow validator    reads the proof record and blocks the transition
+Jira workflow validator    reads the proof record, the live attachment SHA-256, and blocks the transition
+
+scripts/verify-certificate.mjs   Offline certificate check (Ed25519, audit chain, proof SHA-256, fingerprint)
 ```
 
-Modules: `jira:issuePanel`, `jira:issueContext`, `jira:globalPage`, `jira:projectPage`, `jira:workflowValidator`, `macro`, `trigger`, `webtrigger`, `rovo:agent`, `rovo:mcp`, `rovo:skill`, `action` (see `manifest.yml`).
+Modules: `jira:issuePanel`, `jira:issueContext`, `jira:globalPage`, `jira:projectPage`, `jira:workflowValidator`, `jira:dashboardGadget`, `macro`, `trigger`, `webtrigger`, `rovo:agent`, `rovo:mcp`, `rovo:skill`, `action` (see `manifest.yml`).
 Creative tool integrations: `figma-plugin/` (Figma Desktop) and `adobe-uxp-plugin/` (Adobe Photoshop UXP).
 The Light-Table follows the Jira Light or Dark theme automatically.
 
@@ -67,14 +75,15 @@ npm install
 # Type-check and build the Custom UI
 (cd static/light-table && npx tsc --noEmit && npm run build)
 
-# 107 unit + headless Chrome E2E tests across 6 suites (backend, Rovo/MCP, Figma, Photoshop UXP, PDF, pixel diff)
+# 121 unit + headless Chrome E2E tests across 6 suites (backend, Rovo/MCP, Figma, Photoshop UXP, PDF, pixel diff)
 npm test
 
 # Validate the manifest
 forge lint
 ```
 
-Expected test result: 107 of 107 pass.
+Expected test result: 121 of 121 pass.
+CI runs the same tests, the Custom UI build, and a zero-egress check of `manifest.yml` (`.github/workflows/ci.yml`).
 
 Deploy and install:
 
@@ -106,9 +115,12 @@ Photoshop UXP setup: [adobe-uxp-plugin/README.md](adobe-uxp-plugin/README.md).
 5. In the Inspector, click **Run tamper drill**, then **Restore verified chain**.
 6. Try to transition the work item to Done.
    The PROOFLOCK Publish Gate validator blocks it.
-7. Click **Upload v3 fix** and resolve the pins.
-   Drift drops to 0.00%, the gate clears, and the transition goes through.
-8. Optional: ask the **ProofLock Auditor** agent in Rovo Chat "Is this campaign ready to publish?".
+7. Click **Upload v3 fix**.
+   The Light-Table measures the Lock Boxes again and the brand audit runs on the v3 copy.
+   Drift drops to 0.00% and the gate clears.
+8. With a second account, click **Export certificate** (strict Separation of Duties is on by default).
+   The transition now goes through.
+9. Optional: ask the **ProofLock Auditor** agent in Rovo Chat "Is this campaign ready to publish?".
 
 For the validator, add **PROOFLOCK Publish Gate** to the publish transition of your workflow first.
 The full judge guide is in [JUDGES.md](JUDGES.md).

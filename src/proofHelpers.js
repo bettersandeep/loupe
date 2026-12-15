@@ -671,11 +671,15 @@ export function findParaphrasedClaim(text) {
 }
 
 // A new proof version voids any earlier approval, so every upload path clears all approval fields.
+// The signed certificate goes too: it certifies a proof that is no longer the current one.
 export function clearApprovalFields(record) {
   record.approvedAt = null;
   record.approvedBy = null;
   record.approvedByAccountId = null;
   record.approvedSha256 = null;
+  record.approvedFingerprint = null;
+  record.approvedAuditHead = null;
+  record.certificate = null;
   return record;
 }
 
@@ -699,14 +703,41 @@ export function appendHashedAuditEntry(auditLog, { action, actor, detail, at } =
     prevHash
   };
   entry.entryHash = hashAuditEntry(prevHash, entry);
-  return [entry, ...list].slice(0, 50);
+  return [entry, ...list].slice(0, AUDIT_LOG_CAP);
+}
+
+// ponytail: one KVS value holds the whole log; at ~300 bytes per entry, 500 entries stay under the 240 KB KVS value limit.
+// Move old entries to their own KVS keys if records ever need more history.
+export const AUDIT_LOG_CAP = 500;
+
+// Returns the entryHash of the first hashed entry of the chain (the one whose prevHash is GENESIS), or null.
+// The record keeps this value as an anchor, so a later check can tell a complete chain from a cut one.
+export function findAuditGenesisHash(auditLog) {
+  const list = Array.isArray(auditLog) ? auditLog : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const entry = list[i];
+    if (entry?.prevHash === 'GENESIS' && typeof entry.entryHash === 'string' && entry.entryHash.length > 0) {
+      return entry.entryHash;
+    }
+  }
+  return null;
+}
+
+// Verifies the record's audit log together with its stored genesis anchor.
+export function verifyRecordAuditChain(record) {
+  return verifyAuditChain(record?.auditLog, { genesisHash: record?.auditGenesisHash || null });
 }
 
 // The audit log is stored newest first (index 0 is the newest entry).
 // Unhashed legacy entries are allowed only as the oldest tail, from before hashing existed.
 // An unhashed entry that is newer than a hashed entry is an unsigned insert, so the chain fails at that entry.
-export function verifyAuditChain(auditLog) {
+// With a genesisHash anchor, the anchored entry must still be in the log unless the log is full (the cap dropped it).
+// A short log without its anchor had its oldest entries deleted.
+export function verifyAuditChain(auditLog, { genesisHash = null } = {}) {
   if (!Array.isArray(auditLog) || auditLog.length === 0) {
+    if (genesisHash) {
+      return { valid: false, count: 0, brokenIndex: 0 };
+    }
     return { valid: true, count: 0, brokenIndex: null };
   }
   const n = auditLog.length;
@@ -746,5 +777,259 @@ export function verifyAuditChain(auditLog) {
       }
     }
   }
+  if (genesisHash && n < AUDIT_LOG_CAP) {
+    let anchorFound = false;
+    for (const entry of auditLog) {
+      if (entry?.entryHash === genesisHash) {
+        anchorFound = true;
+        break;
+      }
+    }
+    if (!anchorFound) {
+      return { valid: false, count: n, brokenIndex: n - 1 };
+    }
+  }
   return { valid: true, count: n, brokenIndex: null };
+}
+
+function sha256Hex(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+// JSON with sorted object keys and no whitespace, so the same data always gives the same bytes.
+// scripts/verify-certificate.mjs has a copy of this function: keep both the same.
+export function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    const parts = [];
+    for (const item of value) {
+      parts.push(canonicalJson(item));
+    }
+    return `[${parts.join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort();
+    const parts = [];
+    for (const key of keys) {
+      parts.push(`${JSON.stringify(key)}:${canonicalJson(value[key])}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+// The parts of a record that an approval covers, besides the proof bytes and the audit head.
+// Drift results are left out: they are measurements, and a violated Lock Box already blocks the gate.
+export function collectFingerprintInputs(record) {
+  const freezeZones = [];
+  for (const zone of record?.freezeZones || []) {
+    freezeZones.push({
+      id: String(zone.id),
+      label: String(zone.label || ''),
+      page: zone.page ?? 1,
+      xPct: zone.xPct ?? null,
+      yPct: zone.yPct ?? null,
+      wPct: zone.wPct ?? null,
+      hPct: zone.hPct ?? null,
+      tolerancePct: zone.tolerancePct ?? 1.5
+    });
+  }
+  freezeZones.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  const openBlockerPinIds = [];
+  for (const pin of record?.pins || []) {
+    if (!pin.resolved && pin.severity === 'blocker') {
+      openBlockerPinIds.push(String(pin.id));
+    }
+  }
+  openBlockerPinIds.sort();
+  return { freezeZones, openBlockerPinIds };
+}
+
+// Two-phase proof fingerprint: SHA-256 over the proof bytes hash, the Lock Boxes, the open blocker pins,
+// and the audit chain head at approval time. scripts/verify-certificate.mjs recomputes it offline.
+export function computeProofFingerprint({ activeAttachmentSha256, freezeZones, openBlockerPinIds, auditHeadHash }) {
+  return sha256Hex(
+    canonicalJson({
+      version: 1,
+      activeAttachmentSha256: activeAttachmentSha256 || null,
+      freezeZones: freezeZones || [],
+      openBlockerPinIds: openBlockerPinIds || [],
+      auditHeadHash: auditHeadHash || 'GENESIS'
+    })
+  );
+}
+
+// Phase two of the two-phase check. Phase one stored approvedFingerprint at approval.
+// Returns null when the approval still covers the current proof, or the reason it does not.
+export function findFingerprintMismatch(record, liveSha256) {
+  if (!record?.approvedFingerprint || !record?.approvedAuditHead) {
+    return 'the approval has no proof fingerprint. Re-approve the current proof';
+  }
+  let headInChain = record.approvedAuditHead === 'GENESIS';
+  for (const entry of record.auditLog || []) {
+    if (entry?.entryHash === record.approvedAuditHead) {
+      headInChain = true;
+      break;
+    }
+  }
+  if (!headInChain) {
+    return 'the audit entry that the approval is bound to is no longer in the audit log. Re-approve the current proof';
+  }
+  const currentFingerprint = computeProofFingerprint({
+    activeAttachmentSha256: liveSha256,
+    ...collectFingerprintInputs(record),
+    auditHeadHash: record.approvedAuditHead
+  });
+  if (currentFingerprint !== record.approvedFingerprint) {
+    return 'the proof, its Lock Boxes, or its blocker pins changed after approval (fingerprint mismatch). Re-approve the current proof';
+  }
+  return null;
+}
+
+export const CERTIFICATE_FORMAT = 'prooflock-certificate/v1';
+
+// The signed part of the certificate. Everything a verifier needs is inside, except the audit trail,
+// which is checked against the signed auditChainHead.
+export function buildCertificatePayload(issueKey, record, { strictSod, issuedAt }) {
+  const inputs = collectFingerprintInputs(record);
+  const lockBoxResults = [];
+  for (const zone of record.freezeZones || []) {
+    lockBoxResults.push({
+      id: String(zone.id),
+      label: String(zone.label || ''),
+      driftPct: Number(zone.driftPct || 0),
+      tolerancePct: Number(zone.tolerancePct ?? 1.5),
+      violated: Boolean(zone.violated)
+    });
+  }
+  return {
+    format: CERTIFICATE_FORMAT,
+    issueKey,
+    activeAttachmentId: record.activeAttachmentId ? String(record.activeAttachmentId) : null,
+    activeAttachmentSha256: record.approvedSha256 || null,
+    proofFingerprint: record.approvedFingerprint,
+    fingerprintInputs: {
+      freezeZones: inputs.freezeZones,
+      openBlockerPinIds: inputs.openBlockerPinIds,
+      auditHeadHash: record.approvedAuditHead
+    },
+    auditChainHead: record.auditLog?.[0]?.entryHash || null,
+    auditChainCount: (record.auditLog || []).length,
+    lockBoxResults,
+    approvedAt: record.approvedAt,
+    approvedBy: record.approvedBy,
+    approvedByAccountId: record.approvedByAccountId || null,
+    strictSod: Boolean(strictSod),
+    issuedAt,
+    verifierMetadata: {
+      hashAlgorithm: 'SHA-256',
+      signatureAlgorithm: 'Ed25519',
+      canonicalization: 'JSON with sorted object keys and no whitespace',
+      auditEntryHash: 'sha256(prevHash|at|action|actor|detail)',
+      verifyCommand: 'node scripts/verify-certificate.mjs <certificate.json> [proof-file]'
+    }
+  };
+}
+
+export function signCertificatePayload(payload, privateKeyPem) {
+  return crypto.sign(null, Buffer.from(canonicalJson(payload), 'utf8'), privateKeyPem).toString('base64');
+}
+
+export function verifyCertificateSignature(certificate) {
+  try {
+    return crypto.verify(
+      null,
+      Buffer.from(canonicalJson(certificate.payload), 'utf8'),
+      certificate.signature.publicKeyPem,
+      Buffer.from(certificate.signature.value, 'base64')
+    );
+  } catch {
+    return false;
+  }
+}
+
+// The hashed audit entries from the certificate head down to the oldest retained entry.
+// Legacy unhashed entries end the trail: they cannot be verified offline.
+export function certificateAuditTrail(auditLog, headHash) {
+  const list = Array.isArray(auditLog) ? auditLog : [];
+  let startIndex = -1;
+  for (let i = 0; i < list.length; i += 1) {
+    if (list[i]?.entryHash === headHash) {
+      startIndex = i;
+      break;
+    }
+  }
+  if (startIndex === -1) return [];
+  const trail = [];
+  for (let i = startIndex; i < list.length; i += 1) {
+    const entry = list[i];
+    if (typeof entry?.entryHash !== 'string' || typeof entry?.prevHash !== 'string') break;
+    trail.push({
+      at: entry.at,
+      actor: entry.actor,
+      action: entry.action,
+      detail: entry.detail,
+      prevHash: entry.prevHash,
+      entryHash: entry.entryHash
+    });
+  }
+  return trail;
+}
+
+// The downloadable certificate: signed payload, signature, and the audit trail that proves the signed head.
+export function buildCertificateBundle(record) {
+  if (!record?.certificate?.payload || !record?.certificate?.signature) return null;
+  return {
+    ...record.certificate,
+    auditTrail: certificateAuditTrail(record.auditLog, record.certificate.payload.auditChainHead)
+  };
+}
+
+function adfLabelValueItem(label, value) {
+  return {
+    type: 'listItem',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: `${label}: `, marks: [{ type: 'strong' }] },
+          { type: 'text', text: String(value ?? 'none') || 'none', marks: [{ type: 'code' }] }
+        ]
+      }
+    ]
+  };
+}
+
+// The Jira comment that approve-proof-cert writes on the issue.
+export function buildApprovalCommentAdf({ issueKey, approvedBy, approvedAt, sha256, fingerprint, lockBoxCount, auditChainHead }) {
+  return {
+    type: 'doc',
+    version: 1,
+    content: [
+      {
+        type: 'heading',
+        attrs: { level: 3 },
+        content: [{ type: 'text', text: `PROOFLOCK approval certificate for ${issueKey}` }]
+      },
+      {
+        type: 'paragraph',
+        content: [
+          {
+            type: 'text',
+            text: `Publish Gate cleared: ${lockBoxCount} Lock Box(es) verified, 0 violations, and 0 open blocker pins. Verify offline with scripts/verify-certificate.mjs.`
+          }
+        ]
+      },
+      {
+        type: 'bulletList',
+        content: [
+          adfLabelValueItem('Approved by', approvedBy),
+          adfLabelValueItem('Approved at', approvedAt),
+          adfLabelValueItem('Proof SHA-256', sha256),
+          adfLabelValueItem('Proof fingerprint', fingerprint),
+          adfLabelValueItem('Audit chain head', auditChainHead)
+        ]
+      }
+    ]
+  };
 }

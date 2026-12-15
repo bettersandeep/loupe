@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
@@ -32,7 +33,12 @@ import {
   findParaphrasedClaim,
   hashAuditEntry,
   appendHashedAuditEntry,
-  verifyAuditChain
+  verifyAuditChain,
+  findAuditGenesisHash,
+  canonicalJson,
+  computeProofFingerprint,
+  collectFingerprintInputs,
+  findFingerprintMismatch
 } from '../src/proofHelpers.js';
 
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -51,8 +57,13 @@ const jsonRes = (status, body = {}, headers = {}) => ({
     }
   },
   json: async () => body,
-  text: async () => JSON.stringify(body)
+  text: async () => JSON.stringify(body),
+  // Attachment content reads hash these bytes, so every mocked response can stand in for a proof file.
+  arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(body)).buffer
 });
+
+// The live SHA-256 that the backend computes for an attachment served by jsonRes(204).
+const EMPTY_BODY_SHA256 = crypto.createHash('sha256').update('{}').digest('hex');
 
 function permResponse(url, granted = {}) {
   const query = String(url).split('?')[1] || '';
@@ -71,7 +82,11 @@ async function importWithForgeMocks(t, entry) {
     '@forge/api': `
       const client = () => ({
         requestJira: (...a) => globalThis.__forgeMock.requestJira(...a),
-        requestConfluence: (...a) => globalThis.__forgeMock.requestConfluence(...a)
+        requestConfluence: (...a) => globalThis.__forgeMock.requestConfluence(...a),
+        requestGraph: async (...a) => {
+          if (!globalThis.__forgeMock.requestGraph) throw new Error('Teamwork Graph is not mocked');
+          return globalThis.__forgeMock.requestGraph(...a);
+        }
       });
       export const route = (strings, ...vals) => strings.reduce((acc, s, i) => acc + s + (i < vals.length ? vals[i] : ''), '');
       export const webTrigger = { getUrl: async () => 'https://example.test/hook' };
@@ -1170,9 +1185,9 @@ test('attachCertificate enforces EDIT_ISSUES permission and rejects when Publish
     freezeZones: [{ id: 'z1', label: 'FDIC', violated: false, driftPct: 0 }],
     pins: []
   });
-  const ok = await handler.attachCertificate({ payload, context: {} });
+  const ok = await handler.attachCertificate({ payload, context: { accountId: 'acct-reviewer' } });
   assert.equal(ok.ok, true);
-  assert.equal(uploaded, 1);
+  assert.equal(uploaded, 2, 'one certificate PNG and one signed certificate JSON');
   assert.ok(ok.record.approvedAt);
 });
 
@@ -1646,7 +1661,7 @@ test('mutation resolvers return hydrated copyLayers so frontend preserves text l
 
   const rCert = await handler.attachCertificate({
     payload: { issueKey: 'MKT-90', dataUri: `data:image/png;base64,${PNG_B64}` },
-    context: {}
+    context: { accountId: 'acct-reviewer' }
   });
   assert.deepEqual(rCert.record.copyLayers['att-1'], layer, 'attachCertificate must hydrate copyLayers');
 });
@@ -1951,11 +1966,12 @@ test('Fix 3: attachCertificate stores real approvedBy displayName and validated 
   const hash = 'A'.repeat(64);
   const res = await handler.attachCertificate({
     payload: { issueKey: 'MKT-140', dataUri: `data:image/png;base64,${PNG_B64}`, sha256: hash },
-    context: {}
+    context: { accountId: 'acct-reviewer' }
   });
   assert.equal(res.ok, true);
   assert.equal(res.record.approvedBy, 'Jordan Reyes');
-  assert.equal(res.record.approvedSha256, hash.toLowerCase());
+  // The server binds the approval to the live attachment bytes. The viewer hash stays in the audit detail.
+  assert.equal(res.record.approvedSha256, EMPTY_BODY_SHA256);
   assert.equal(res.record.auditLog[0].actor, 'Jordan Reyes');
   assert.match(res.record.auditLog[0].detail, /Jordan Reyes/);
   assert.match(res.record.auditLog[0].detail, new RegExp(hash.toLowerCase()));
@@ -2103,11 +2119,11 @@ test('Chunked upload: stageUploadChunk + chunked uploadProofFile + chunked attac
   const certHash = 'b'.repeat(64);
   const certRes = await handler.attachCertificate({
     payload: { issueKey: 'MKT-150', uploadId: certUploadId, totalChunks: 2, sha256: certHash },
-    context: {}
+    context: { accountId: 'acct-reviewer' }
   });
   assert.equal(certRes.ok, true);
   assert.equal(certRes.record.approvedBy, 'Elena Vance');
-  assert.equal(certRes.record.approvedSha256, certHash);
+  assert.equal(certRes.record.approvedSha256, EMPTY_BODY_SHA256);
   assert.equal(kvsMap.has(`upload_chunk:MKT-150:${certUploadId}:0`), false, 'cert chunk 0 must be deleted');
   assert.equal(kvsMap.has(`upload_chunk:MKT-150:${certUploadId}:1`), false, 'cert chunk 1 must be deleted');
 });
@@ -2313,14 +2329,23 @@ test('SHA-256 hash-chained audit ledger: passes intact chain, supports legacy en
   assert.equal(actorRes.valid, false);
   assert.equal(actorRes.brokenIndex, 2);
 
-  // Truncation at 50 entries remains valid back to oldest retained entry's prevHash
+  // Truncation at 500 entries remains valid back to oldest retained entry's prevHash,
+  // also with the genesis anchor, because a full log is allowed to have dropped its first entry.
   let bigLog = [];
-  for (let i = 0; i < 55; i += 1) {
+  for (let i = 0; i < 505; i += 1) {
     bigLog = appendHashedAuditEntry(bigLog, { actor: 'Bot', action: 'STEP', detail: `step-${i}` });
   }
-  assert.equal(bigLog.length, 50);
-  assert.notEqual(bigLog[49].prevHash, 'GENESIS');
-  assert.deepEqual(verifyAuditChain(bigLog), { valid: true, count: 50, brokenIndex: null });
+  assert.equal(bigLog.length, 500);
+  assert.notEqual(bigLog[499].prevHash, 'GENESIS');
+  assert.deepEqual(verifyAuditChain(bigLog), { valid: true, count: 500, brokenIndex: null });
+  assert.deepEqual(verifyAuditChain(bigLog, { genesisHash: 'f'.repeat(64) }), { valid: true, count: 500, brokenIndex: null });
+
+  // A short log that lost its anchored genesis entry had its oldest entries deleted.
+  const genesisHash = findAuditGenesisHash(log);
+  assert.equal(genesisHash, log[2].entryHash);
+  assert.deepEqual(verifyAuditChain(log, { genesisHash }), { valid: true, count: 3, brokenIndex: null });
+  assert.deepEqual(verifyAuditChain(log.slice(0, 2), { genesisHash }), { valid: false, count: 2, brokenIndex: 1 });
+  assert.deepEqual(verifyAuditChain([], { genesisHash }), { valid: false, count: 0, brokenIndex: 0 });
 
   // verifyAuditLedger resolver + getProofState.auditChain
   const { handler } = await importWithForgeMocks(t, 'src/index.js');
@@ -2455,6 +2480,11 @@ test('validatePublishGate: enforces Forge KVS gate, newer attachment check, audi
     pins: [],
     auditLog: validAudit
   });
+  // Strict SoD is the default and blocks an unapproved record. An admin explicitly turned it off here.
+  const strictBlocked = await validatePublishGate({ issue: { key: 'MKT-204' } });
+  assert.equal(strictBlocked.result, false);
+  assert.match(strictBlocked.errorMessage, /independent approval is required/);
+  kvsMap.set('sod_policy:MKT', { strict: false });
   const passed = await validatePublishGate({ issue: { key: 'MKT-204' } });
   assert.deepEqual(passed, { result: true });
 
@@ -2471,7 +2501,7 @@ test('validatePublishGate: enforces Forge KVS gate, newer attachment check, audi
   assert.match(apiThrow.errorMessage, /could not verify the proof gate/i);
 });
 
-test('Separation of Duties: default strict=false allows solo approval, strict=true blocks self-approval and allows second user', async (t) => {
+test('Separation of Duties: strict by default blocks self-approval and allows a second user; an admin can turn it off for solo approval', async (t) => {
   const { handler } = await importWithForgeMocks(t, 'src/index.js');
   const kvsMap = new Map();
   let attSeq = 800;
@@ -2511,31 +2541,17 @@ test('Separation of Duties: default strict=false allows solo approval, strict=tr
   assert.equal(uploaded.ok, true);
   assert.equal(uploaded.record.uploadedByAccountId, 'acct-1');
 
-  // Default policy is strict: false, and getProofState surfaces selfApprovalWarning
+  // Default policy is strict: true (fail closed), and getProofState surfaces selfApprovalWarning
   const defaultPolicy = await handler.getSodPolicy({ payload: { projectKey: 'SOD' }, context: {} });
-  assert.deepEqual(defaultPolicy, { projectKey: 'SOD', strict: false });
+  assert.deepEqual(defaultPolicy, { projectKey: 'SOD', strict: true });
 
   const stateSameUser = await handler.getProofState({ payload: { issueKey: 'SOD-1' }, context: { accountId: 'acct-1' } });
-  assert.equal(stateSameUser.strictSod, false);
+  assert.equal(stateSameUser.strictSod, true);
   assert.equal(stateSameUser.selfApprovalWarning, true);
 
   const certDataUri = `data:image/png;base64,${PNG_B64}`;
 
-  // Solo judge (strict: false) can self-approve cleanly
-  const soloCert = await handler.attachCertificate({
-    payload: { issueKey: 'SOD-1', dataUri: certDataUri },
-    context: { accountId: 'acct-1' }
-  });
-  assert.equal(soloCert.ok, true);
-
-  // Enable strict SoD via saveSodPolicy
-  const savedPolicy = await handler.saveSodPolicy({
-    payload: { projectKey: 'SOD', strict: true },
-    context: { accountId: 'acct-1' }
-  });
-  assert.deepEqual(savedPolicy, { ok: true, projectKey: 'SOD', strict: true, strictSod: true });
-
-  // Self-approval is now rejected for acct-1
+  // Self-approval is rejected for the uploader under the default policy
   await assert.rejects(
     handler.attachCertificate({
       payload: { issueKey: 'SOD-1', dataUri: certDataUri },
@@ -2555,6 +2571,21 @@ test('Separation of Duties: default strict=false allows solo approval, strict=tr
   });
   assert.equal(secondCert.ok, true);
   assert.equal(secondCert.record.approvedByAccountId, 'acct-2', 'manual approval stores the approver account for strict SoD at publish');
+  assert.equal(secondCert.certificate.payload.strictSod, true);
+
+  // A project admin explicitly turns strict SoD off, so a solo judge can self-approve cleanly
+  const savedPolicy = await handler.saveSodPolicy({
+    payload: { projectKey: 'SOD', strict: false },
+    context: { accountId: 'acct-1' }
+  });
+  assert.deepEqual(savedPolicy, { ok: true, projectKey: 'SOD', strict: false, strictSod: false });
+  assert.equal(kvsMap.get('sod_policy:SOD').auditLog[0].action, 'SOD_POLICY_UPDATED');
+
+  const soloCert = await handler.attachCertificate({
+    payload: { issueKey: 'SOD-1', dataUri: certDataUri },
+    context: { accountId: 'acct-1' }
+  });
+  assert.equal(soloCert.ok, true);
 
   // A proof attached directly in Jira makes its author the uploader of the current version.
   await handler.saveProofMutations({
@@ -2586,10 +2617,11 @@ test('Live tamper drill: runTamperDrill forges a historical entry, verifyAuditCh
   const { handler, validatePublishGate } = await importWithForgeMocks(t, 'src/index.js');
   let auditLog = appendHashedAuditEntry([], { actor: 'Maya', action: 'PROOF_UPLOADED', detail: 'Uploaded v1.' });
   auditLog = appendHashedAuditEntry(auditLog, { actor: 'Leo', action: 'APPROVED_CERTIFICATE', detail: 'Approved v1.' });
-  const kvsMap = new Map([[
-    'proof:DRL-1',
-    { issueKey: 'DRL-1', activeAttachmentId: '901', freezeZones: [], pins: [], auditLog }
-  ]]);
+  // Approval is optional here (an admin turned strict SoD off), so the drill alone decides the gate.
+  const kvsMap = new Map([
+    ['proof:DRL-1', { issueKey: 'DRL-1', activeAttachmentId: '901', freezeZones: [], pins: [], auditLog }],
+    ['sod_policy:DRL', { strict: false }]
+  ]);
   let canEdit = false;
   globalThis.__forgeMock = {
     kvs: kvsMap,
@@ -2863,4 +2895,382 @@ test('getIngestConfig records the token creator so ingested proofs are attribute
   assert.equal(res.ok, true);
   assert.equal(kvsMap.get('secret:ingest_token:MKT-220'), res.token);
   assert.equal(kvsMap.get('ingest_config:MKT-220').createdByAccountId, 'acct-agency');
+});
+
+test('Proof fingerprint: canonical JSON is key-order independent, drift is excluded, and findFingerprintMismatch reports each change', () => {
+  assert.equal(canonicalJson({ b: 1, a: [2, { d: null, c: 'x' }] }), '{"a":[2,{"c":"x","d":null}],"b":1}');
+
+  const zoneA = { id: 'fz-a', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false };
+  const zoneB = { id: 'fz-b', label: 'Price', xPct: 5, yPct: 55, wPct: 20, hPct: 14 };
+  const auditLog = appendHashedAuditEntry([], { actor: 'Alice', action: 'UPLOAD', detail: 'v1' });
+  const record = { freezeZones: [zoneA, zoneB], pins: [], auditLog };
+  const fingerprint = computeProofFingerprint({ activeAttachmentSha256: 'a'.repeat(64), ...collectFingerprintInputs(record), auditHeadHash: auditLog[0].entryHash });
+
+  const reordered = { ...record, freezeZones: [{ ...zoneB }, { ...zoneA, driftPct: 0.4 }] };
+  assert.equal(
+    computeProofFingerprint({ activeAttachmentSha256: 'a'.repeat(64), ...collectFingerprintInputs(reordered), auditHeadHash: auditLog[0].entryHash }),
+    fingerprint,
+    'zone order and a new drift measurement do not change the fingerprint'
+  );
+
+  const approved = { ...record, approvedFingerprint: fingerprint, approvedAuditHead: auditLog[0].entryHash };
+  assert.equal(findFingerprintMismatch(approved, 'a'.repeat(64)), null);
+  assert.match(findFingerprintMismatch(approved, 'b'.repeat(64)), /fingerprint mismatch/);
+  assert.match(findFingerprintMismatch({ ...approved, freezeZones: [{ ...zoneA, xPct: 5 }, zoneB] }, 'a'.repeat(64)), /fingerprint mismatch/);
+  assert.match(
+    findFingerprintMismatch({ ...approved, pins: [{ id: 'p1', severity: 'blocker', resolved: false }] }, 'a'.repeat(64)),
+    /fingerprint mismatch/
+  );
+  assert.match(findFingerprintMismatch({ ...approved, auditLog: [] }, 'a'.repeat(64)), /no longer in the audit log/);
+  assert.match(findFingerprintMismatch(record, 'a'.repeat(64)), /no proof fingerprint/);
+});
+
+test('validatePublishGate two-phase: strict SoD needs an independent approval bound to the live SHA-256 and the proof fingerprint, and the signed certificate verifies offline', async (t) => {
+  const { handler, validatePublishGate } = await importWithForgeMocks(t, 'src/index.js');
+  const validAudit = appendHashedAuditEntry([], { actor: 'Uploader', action: 'PROOF_UPLOADED', detail: 'v1' });
+  const kvsMap = new Map([[
+    'proof:GATE-1',
+    {
+      issueKey: 'GATE-1',
+      baselineAttachmentId: '501',
+      activeAttachmentId: '501',
+      uploadedByAccountId: 'acct-up',
+      freezeZones: [{ id: 'fz-1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
+      pins: [],
+      auditLog: validAudit
+    }
+  ]]);
+  let proofBytes = 'proof-v1-bytes';
+  let contentStatus = 200;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url);
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Rita Reviewer' });
+      if (String(url).startsWith('/rest/api/3/issue/GATE-1?fields=attachment')) {
+        return jsonRes(200, { fields: { attachment: [{ id: '501', filename: 'banner.png', mimeType: 'image/png', created: '2026-01-01T00:00:00Z' }] } });
+      }
+      if (String(url) === '/rest/api/3/attachment/content/501') {
+        if (contentStatus !== 200) return jsonRes(contentStatus);
+        return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(proofBytes).buffer };
+      }
+      if (String(url).endsWith('/attachments') && opts?.method === 'POST') return jsonRes(200, [{ id: 'cert-1' }]);
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Phase one has not happened: strict SoD (the default) blocks publish.
+  const unapproved = await validatePublishGate({ issue: { key: 'GATE-1' } });
+  assert.equal(unapproved.result, false);
+  assert.match(unapproved.errorMessage, /independent approval is required/);
+
+  const approval = await handler.attachCertificate({
+    payload: { issueKey: 'GATE-1', dataUri: `data:image/png;base64,${PNG_B64}` },
+    context: { accountId: 'acct-reviewer' }
+  });
+  const liveSha256 = crypto.createHash('sha256').update(proofBytes).digest('hex');
+  assert.equal(approval.record.approvedSha256, liveSha256);
+  assert.match(approval.record.approvedFingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(approval.certificate.payload.proofFingerprint, approval.record.approvedFingerprint);
+  assert.equal(approval.certificate.signature.algorithm, 'Ed25519');
+  assert.equal(approval.certificate.auditTrail[0].action, 'CERTIFICATE_EXPORTED');
+
+  const stateRes = await handler.getProofState({ payload: { issueKey: 'GATE-1' }, context: {} });
+  assert.equal(stateRes.certificate.payload.proofFingerprint, approval.record.approvedFingerprint);
+
+  // Phase two: the live bytes and the record still match the approval.
+  assert.deepEqual(await validatePublishGate({ issue: { key: 'GATE-1' } }), { result: true });
+
+  // Offline verification outside Jira with the zero-dependency script.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prooflock-cert-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const certificatePath = path.join(tmp, 'certificate.json');
+  const proofPath = path.join(tmp, 'banner.png');
+  fs.writeFileSync(certificatePath, JSON.stringify(approval.certificate));
+  fs.writeFileSync(proofPath, proofBytes);
+  const verifierPath = path.join(REPO_ROOT, 'scripts/verify-certificate.mjs');
+  const verifierOutput = execFileSync(process.execPath, [verifierPath, certificatePath, proofPath], { encoding: 'utf8' });
+  assert.match(verifierOutput, /PASS {2}Ed25519 signature/);
+  assert.match(verifierOutput, /PASS {2}Proof fingerprint/);
+  assert.doesNotMatch(verifierOutput, /FAIL/);
+  fs.writeFileSync(proofPath, 'swapped-bytes');
+  assert.throws(() => execFileSync(process.execPath, [verifierPath, certificatePath, proofPath], { encoding: 'utf8', stdio: 'pipe' }));
+  const forged = { ...approval.certificate, payload: { ...approval.certificate.payload, approvedBy: 'Mallory' } };
+  fs.writeFileSync(certificatePath, JSON.stringify(forged));
+  assert.throws(() => execFileSync(process.execPath, [verifierPath, certificatePath], { encoding: 'utf8', stdio: 'pipe' }));
+
+  // The attachment bytes change in Jira after approval: blocked.
+  proofBytes = 'proof-v1-bytes-swapped';
+  const swapped = await validatePublishGate({ issue: { key: 'GATE-1' } });
+  assert.equal(swapped.result, false);
+  assert.match(swapped.errorMessage, /approved SHA-256 does not match/);
+  proofBytes = 'proof-v1-bytes';
+
+  // A Lock Box moves after approval: the fingerprint no longer matches.
+  kvsMap.get('proof:GATE-1').freezeZones[0].xPct = 5;
+  const moved = await validatePublishGate({ issue: { key: 'GATE-1' } });
+  assert.equal(moved.result, false);
+  assert.match(moved.errorMessage, /fingerprint mismatch/);
+  kvsMap.get('proof:GATE-1').freezeZones[0].xPct = 4;
+  assert.deepEqual(await validatePublishGate({ issue: { key: 'GATE-1' } }), { result: true });
+
+  // Jira cannot serve the attachment: fail closed.
+  contentStatus = 500;
+  const jiraDown = await validatePublishGate({ issue: { key: 'GATE-1' } });
+  assert.equal(jiraDown.result, false);
+  assert.match(jiraDown.errorMessage, /could not verify the proof gate/i);
+});
+
+test('getComplianceRadar counts blocked, cleared, and tampered proofs with top clauses and mean revisions across browsable projects', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([
+    ['project_index:RAD', { 'RAD-1': {}, 'RAD-2': {}, 'RAD-3': {} }],
+    ['proof:RAD-1', { issueKey: 'RAD-1', activeAttachmentId: '3', ingestedAttachmentIds: ['1', '2', '3'], freezeZones: [], pins: [] }],
+    ['proof:RAD-2', {
+      issueKey: 'RAD-2',
+      activeAttachmentId: '4',
+      ingestedAttachmentIds: ['4'],
+      freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', violated: true, driftPct: 4.2 }],
+      pins: [{ id: 'p1', severity: 'blocker', resolved: false, title: 'No Unsubstantiated Guarantees' }]
+    }],
+    ['proof:RAD-3', { issueKey: 'RAD-3', activeAttachmentId: '5', tamperFrozen: true, freezeZones: [], pins: [] }]
+  ]);
+  let canBrowse = true;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { BROWSE_PROJECTS: canBrowse });
+      if (String(url).startsWith('/rest/api/3/project/search')) return jsonRes(200, { values: [{ key: 'RAD' }, { key: 'EMPTY' }] });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const radar = await handler.getComplianceRadar({ payload: {}, context: { extension: { type: 'jira:dashboardGadget' } } });
+  assert.equal(radar.totalProofs, 3);
+  assert.equal(radar.clearedCount, 1);
+  assert.equal(radar.blockedCount, 2);
+  assert.equal(radar.tamperedCount, 1);
+  assert.equal(radar.meanRevisions, 1.67);
+  assert.deepEqual(radar.projectBreakdown, [{ projectKey: 'RAD', totalProofs: 3, blockedCount: 2, clearedCount: 1, tamperedCount: 1 }]);
+  assert.deepEqual(
+    radar.topViolatedClauses.map((c) => c.clause).sort(),
+    ['Lock Box: FDIC Footer', 'No Unsubstantiated Guarantees']
+  );
+
+  canBrowse = false;
+  await assert.rejects(handler.getComplianceRadar({ payload: { projectKey: 'RAD' }, context: {} }), /Browse Projects/);
+});
+
+test('Lock Box templates: save from an issue, replace by name, apply to another issue with pending verification, and reject bad input', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([
+    ['proof:TPL-1', {
+      issueKey: 'TPL-1',
+      freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 3.1, violated: true, owner: 'Legal' }],
+      pins: []
+    }],
+    ['proof:TPL-2', {
+      issueKey: 'TPL-2',
+      baselineAttachmentId: 'a1',
+      activeAttachmentId: 'a2',
+      approvedAt: '2026-01-01T00:00:00.000Z',
+      approvedBy: 'Rita',
+      freezeZones: [],
+      pins: []
+    }]
+  ]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url);
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Lena Legal' });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const saved = await handler.saveLockBoxTemplate({ payload: { issueKey: 'TPL-1', name: 'FDIC footer set' }, context: {} });
+  assert.equal(saved.projectKey, 'TPL');
+  assert.equal(saved.template.zones.length, 1);
+  assert.equal(saved.template.zones[0].driftPct, undefined, 'drift results are not part of a template');
+  assert.equal(saved.template.zones[0].violated, undefined);
+  assert.equal(saved.template.updatedBy, 'Lena Legal');
+
+  const again = await handler.saveLockBoxTemplate({ payload: { issueKey: 'TPL-1', name: 'fdic FOOTER set' }, context: {} });
+  assert.equal(again.template.id, saved.template.id, 'the same name replaces the template');
+  const listed = await handler.listLockBoxTemplates({ payload: { projectKey: 'TPL' }, context: {} });
+  assert.equal(listed.templates.length, 1);
+
+  const applied = await handler.applyLockBoxTemplate({ payload: { issueKey: 'TPL-2', templateId: saved.template.id }, context: {} });
+  assert.equal(applied.appliedCount, 1);
+  assert.equal(applied.record.freezeZones[0].id, `${saved.template.id}:fz-1`);
+  assert.equal(applied.record.pendingVerification, true, 'new Lock Boxes must be measured before the gate clears');
+  assert.equal(applied.record.approvedAt, null, 'applying a template voids the earlier approval');
+  assert.equal(applied.record.gate.allowed, false);
+  assert.equal(applied.record.auditLog[0].action, 'LOCK_BOX_TEMPLATE_APPLIED');
+
+  await assert.rejects(handler.applyLockBoxTemplate({ payload: { issueKey: 'TPL-2', templateId: 'tpl-missing' }, context: {} }), /was not found/);
+  await assert.rejects(handler.saveLockBoxTemplate({ payload: { projectKey: 'TPL', name: '  ', zones: [] }, context: {} }), /name is required/);
+  await assert.rejects(handler.saveLockBoxTemplate({ payload: { projectKey: 'TPL', name: 'Empty', zones: [] }, context: {} }), /at least one Lock Box/);
+});
+
+test('getGuidelineImpact checks every proof read-only, falls back to built-in rules on Confluence 404, and flags proofs that a new Confluence rule breaks', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([
+    ['project_index:GDL', { 'GDL-1': {}, 'GDL-2': {}, 'GDL-3': {} }],
+    ['proof:GDL-1', { issueKey: 'GDL-1', activeAttachmentId: 'g1', freezeZones: [], pins: [] }],
+    ['copy:GDL-1:g1', { blocks: [{ text: 'Instant approval for business owners. Member FDIC.', xPct: 50, yPct: 80 }] }],
+    ['proof:GDL-2', { issueKey: 'GDL-2', activeAttachmentId: 'g2', approvedAt: '2026-01-01T00:00:00.000Z', freezeZones: [], pins: [] }],
+    ['copy:GDL-2:g2', { blocks: [{ text: 'Guaranteed 0% Forever!', xPct: 30, yPct: 40 }] }],
+    ['proof:GDL-3', { issueKey: 'GDL-3', freezeZones: [], pins: [] }]
+  ]);
+  let confluenceUp = false;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url);
+      return jsonRes(204);
+    },
+    requestConfluence: async () => {
+      if (!confluenceUp) return jsonRes(404);
+      return jsonRes(200, { results: [{ id: 'pg-1', title: 'Brand Compliance Guide', body: { storage: { value: '<p>BANNED: instant approval</p>' } } }] });
+    }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const offline = await handler.getGuidelineImpact({ payload: { projectKey: 'GDL' }, context: {} });
+  assert.equal(offline.guidelineSource, 'Built-in Brand & Compliance Rules');
+  assert.equal(offline.checkedCount, 2);
+  assert.deepEqual(offline.withoutCopy, ['GDL-3']);
+  assert.deepEqual(offline.affected.map((a) => a.issueKey), ['GDL-2']);
+  assert.equal(offline.affected[0].approved, true, 'an approved proof that breaks the rules is reported too');
+  assert.equal(offline.affected[0].violatedClauses[0].ruleId, 'rule-no-guaranteed');
+  assert.equal(kvsMap.get('proof:GDL-2').pins.length, 0, 'guideline impact writes no pins');
+
+  confluenceUp = true;
+  const live = await handler.getGuidelineImpact({ payload: { projectKey: 'GDL' }, context: {} });
+  assert.equal(live.guidelineSource, 'Confluence: "Brand Compliance Guide"');
+  assert.deepEqual(live.affected.map((a) => a.issueKey).sort(), ['GDL-1', 'GDL-2']);
+  assert.equal(live.affected.find((a) => a.issueKey === 'GDL-1').violatedClauses[0].ruleId, 'rule-confluence-banned');
+});
+
+test('getCampaignContext returns REST context with a degraded status when Teamwork Graph is missing, refused, empty, or Jira fails, and live when the graph answers', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  let issueStatus = 200;
+  let graphArgs = null;
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url);
+      if (String(url).startsWith('/rest/api/3/issue/TWG-1?fields=summary,parent,issuelinks,project')) {
+        if (issueStatus !== 200) return jsonRes(issueStatus);
+        return jsonRes(200, {
+          id: '10001',
+          fields: {
+            summary: 'Spring launch banner',
+            parent: { key: 'TWG-100', fields: { summary: 'Spring Campaign', issuetype: { name: 'Epic' } } },
+            issuelinks: [{
+              type: { outward: 'blocks', inward: 'is blocked by' },
+              outwardIssue: { key: 'TWG-2', fields: { summary: 'Legal review', status: { name: 'In Progress' } } }
+            }]
+          }
+        });
+      }
+      if (String(url) === '/rest/api/3/issue/TWG-1/remotelink') {
+        return jsonRes(200, [
+          { application: { type: 'com.atlassian.confluence' }, object: { title: 'Brand Guide', url: 'https://example.test/wiki/1' } },
+          { application: { type: 'com.example.other' }, object: { title: 'Elsewhere' } }
+        ]);
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+  const call = (context = { cloudId: 'cloud-1' }) => handler.getCampaignContext({ payload: { issueKey: 'TWG-1' }, context });
+
+  const missing = await call();
+  assert.equal(missing.status, 'degraded');
+  assert.match(missing.reason, /Teamwork Graph/);
+  assert.equal(missing.context.epic.key, 'TWG-100');
+  assert.deepEqual(missing.context.relatedIssues, [{ key: 'TWG-2', summary: 'Legal review', status: 'In Progress', relation: 'blocks' }]);
+  assert.deepEqual(missing.context.confluencePages, [{ title: 'Brand Guide', url: 'https://example.test/wiki/1' }]);
+
+  globalThis.__forgeMock.requestGraph = async () => ({ json: async () => ({ errors: [{ message: 'Forbidden' }] }) });
+  const refused = await call();
+  assert.equal(refused.status, 'degraded');
+  assert.match(refused.reason, /not permitted/);
+
+  globalThis.__forgeMock.requestGraph = async () => ({ json: async () => ({ data: { graphStore: { contentReferencedEntityInverse: { edges: [] } } } }) });
+  assert.match((await call()).reason, /no related entities/);
+
+  globalThis.__forgeMock.requestGraph = async (query, variables) => {
+    graphArgs = variables;
+    return { json: async () => ({ data: { graphStore: { contentReferencedEntityInverse: { edges: [{ id: 'ari:cloud:confluence:cloud-1:page/77' }] } } } }) };
+  };
+  const live = await call();
+  assert.equal(live.status, 'live');
+  assert.equal(live.reason, null);
+  assert.deepEqual(live.context.graphEntities, ['ari:cloud:confluence:cloud-1:page/77']);
+  assert.deepEqual(graphArgs, { issueAri: 'ari:cloud:jira:cloud-1:issue/10001' });
+
+  assert.match((await call({})).reason, /cloudId/);
+
+  issueStatus = 500;
+  const jiraDown = await call();
+  assert.equal(jiraDown.status, 'degraded');
+  assert.match(jiraDown.reason, /Could not read TWG-1 from Jira \(500\)/);
+});
+
+test('uploadFixedV3 computes the real verification state: pending until Lock Boxes are re-measured, approval voided, and Rovo pins superseded only by a real brand audit', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([[
+    'proof:UFX-1',
+    {
+      issueKey: 'UFX-1',
+      baselineAttachmentId: 'v1',
+      activeAttachmentId: 'v2',
+      approvedAt: '2026-01-01T00:00:00.000Z',
+      approvedBy: 'Rita',
+      freezeZones: [{ id: 'fz-1', label: 'FDIC Footer', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 4.2, violated: true }],
+      pins: [
+        { id: 'rovo-1', authorType: 'rovo', attachmentId: 'v2', severity: 'blocker', resolved: false, title: 'No Unsubstantiated Guarantees' },
+        { id: 'human-1', authorType: 'human', severity: 'info', resolved: false, title: 'CTA looks sharper' }
+      ]
+    }
+  ]]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url);
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Agency Lead' });
+      if (String(url).endsWith('/attachments') && opts?.method === 'POST') {
+        return jsonRes(200, [{ id: 'v3', filename: 'novacard_banner_v3_fixed.png', mimeType: 'image/png', created: '2026-01-03T00:00:00Z' }]);
+      }
+      if (String(url).startsWith('/rest/api/3/issue/UFX-1?fields=summary')) {
+        return jsonRes(200, { fields: { summary: 'Fix', status: { name: 'In Review' }, project: { key: 'UFX' }, attachment: [] } });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const res = await handler.uploadFixedV3({ payload: { issueKey: 'UFX-1' }, context: { accountId: 'acct-agency' } });
+  assert.equal(res.ok, true);
+  assert.equal(res.record.activeAttachmentId, 'v3');
+  assert.equal(res.record.pendingVerification, true, 'v3 is unverified until the Light-Table re-measures each Lock Box');
+  assert.equal(res.record.freezeZones[0].violated, true, 'no Lock Box result is cleared without a measurement');
+  assert.equal(res.record.approvedAt, null);
+  assert.equal(res.record.gate.allowed, false);
+  assert.equal(res.brandAudit.findingCount, 0);
+  assert.equal(res.record.pins.find((p) => p.id === 'rovo-1').resolved, true, 'the v2 Rovo pin is superseded by the clean v3 audit');
+  assert.equal(res.record.pins.find((p) => p.id === 'human-1').resolved, false, 'human pins stay open');
+  const actions = res.record.auditLog.map((e) => e.action);
+  assert.deepEqual(actions.slice(0, 2), ['BRAND_AUDIT', 'UPLOADED_V3']);
 });

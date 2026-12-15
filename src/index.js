@@ -23,12 +23,21 @@ import {
   uploadJiraAttachment,
   fetchConfluenceBrandGuidelines,
   auditAndPinBrandViolations,
+  stampApproval,
+  getGuidelineImpact,
+  getComplianceRadar,
+  listLockBoxTemplates,
+  saveLockBoxTemplate,
   BUILT_IN_RULES_SOURCE,
   SEEDED_BRAND_GUIDE_TITLE
 } from './storage';
+import { fetchCampaignContext } from './twg';
 import {
   ISSUE_KEY_RX,
   appendHashedAuditEntry,
+  buildCertificateBundle,
+  findFingerprintMismatch,
+  verifyRecordAuditChain,
   clearApprovalFields,
   isPdfAttachment,
   isProofAttachment,
@@ -45,8 +54,7 @@ import {
   collectLinkedIssueKeys,
   mapLinkedIssuesResponse,
   isGatedTransition,
-  buildAdfDescription,
-  verifyAuditChain
+  buildAdfDescription
 } from './proofHelpers';
 
 const MAX_ATTACHMENT_DATA_BYTES = 10 * 1024 * 1024;
@@ -217,7 +225,7 @@ resolver.define('getProofState', async (req) => {
     getSodPolicy(issueInfo.projectKey)
   ]);
 
-  const auditChain = verifyAuditChain(record.auditLog);
+  const auditChain = verifyRecordAuditChain(record);
   const selfApprovalWarning = Boolean(
     record.uploadedByAccountId &&
     req.context?.accountId &&
@@ -231,6 +239,7 @@ resolver.define('getProofState', async (req) => {
     record: hydratedRecord,
     linkedIssues,
     auditChain,
+    certificate: buildCertificateBundle(record),
     strictSod: sodPolicy.strict,
     selfApprovalWarning
   };
@@ -240,7 +249,7 @@ resolver.define('verifyAuditLedger', async (req) => {
   const issueKey = requireIssueKey(req);
   await assertIssuePermission(issueKey, 'BROWSE_PROJECTS');
   const record = await loadProofRecord(issueKey);
-  return { ok: true, ...verifyAuditChain(record.auditLog) };
+  return { ok: true, ...verifyRecordAuditChain(record) };
 });
 
 resolver.define('getSodPolicy', async (req) => {
@@ -468,7 +477,7 @@ resolver.define('runTamperDrill', async (req) => {
   if (record.tamperDrill) {
     throw new Error(`A tamper drill is already active on ${issueKey}. Clear it first.`);
   }
-  const chainBefore = verifyAuditChain(record.auditLog);
+  const chainBefore = verifyRecordAuditChain(record);
   if (!chainBefore.valid) {
     throw new Error(`The audit chain on ${issueKey} is already broken at entry ${chainBefore.brokenIndex}. A drill cannot run on a broken chain.`);
   }
@@ -496,7 +505,7 @@ resolver.define('runTamperDrill', async (req) => {
   record.auditLog[tamperedIndex] = { ...target, detail: `${target.detail}${TAMPER_DRILL_MARK}` };
   record.tamperFrozen = true;
 
-  const chain = verifyAuditChain(record.auditLog);
+  const chain = verifyRecordAuditChain(record);
   const saved = await saveProofRecord(issueKey, record);
   const hydrated = await hydrateCopyLayersForView(issueKey, saved);
   return {
@@ -532,7 +541,7 @@ resolver.define('clearTamperDrill', async (req) => {
 
   // Unfreeze only when the drilled entry was found and restored AND the whole chain verifies.
   // A missing drilled entry or a real tamper elsewhere keeps the gate frozen.
-  const chain = verifyAuditChain(record.auditLog);
+  const chain = verifyRecordAuditChain(record);
   record.tamperDrill = null;
   record.tamperFrozen = !(restored && chain.valid);
   let error = null;
@@ -556,7 +565,7 @@ resolver.define('clearTamperDrill', async (req) => {
     issueKey,
     tamperFrozen: saved.tamperFrozen === true,
     restored,
-    auditChain: verifyAuditChain(saved.auditLog),
+    auditChain: verifyRecordAuditChain(saved),
     error,
     record: hydrated
   };
@@ -773,6 +782,34 @@ resolver.define('getIssueTransitions', async (req) => {
   return { transitions };
 });
 
+// The one publish check for the Jira workflow validator and the in-app transition.
+// Returns null when publish may go ahead, or the reason it is blocked.
+// Throws when Jira cannot be read, so every caller fails closed.
+async function findPublishBlocker(issueKey, record, { useApp }) {
+  const latestAttachmentId = await fetchLatestProofAttachmentId(issueKey, { useApp });
+  const activeAttachmentId = record.activeAttachmentId ? String(record.activeAttachmentId) : null;
+  if (latestAttachmentId && activeAttachmentId !== latestAttachmentId) {
+    return 'a newer proof attachment has not been verified yet.';
+  }
+  if (!verifyRecordAuditChain(record).valid) {
+    return 'audit chain tamper detected.';
+  }
+
+  const policy = await getSodPolicy(issueKey.split('-')[0]);
+  const liveSha256 = activeAttachmentId ? await fetchAttachmentSha256(activeAttachmentId, { useApp }) : null;
+  const gate = computeGate(record, { strictSod: policy.strict, currentSha256: liveSha256 });
+  if (!gate.allowed) {
+    return gate.summary.replace(/^Blocked:\s*/, '');
+  }
+
+  // Strict SoD without an approval is already blocked by computeGate above.
+  if (!record.approvedAt) return null;
+  // An approval from before proof fingerprints existed only counts where approval is optional.
+  if (!record.approvedFingerprint && !policy.strict) return null;
+  const mismatch = findFingerprintMismatch(record, liveSha256);
+  return mismatch ? `${mismatch}.` : null;
+}
+
 async function transitionIssue(req) {
   const issueKey = requireIssueKey(req);
   const { transitionId } = req.payload || {};
@@ -826,11 +863,9 @@ async function transitionIssue(req) {
     if (!record.gate.allowed) {
       return { ok: false, blocked: true, error: record.gate.summary };
     }
-    // Fail closed: the verified proof must still be the newest Jira attachment, and strict SoD
-    // needs an independent approval bound to the live SHA-256 of that attachment.
-    let liveSha256;
+    let blocker;
     try {
-      liveSha256 = await fetchLiveActiveProofSha256(issueKey, record);
+      blocker = await findPublishBlocker(issueKey, record, { useApp: false });
     } catch (err) {
       return {
         ok: false,
@@ -838,10 +873,8 @@ async function transitionIssue(req) {
         error: `PROOFLOCK could not verify the current proof attachment: ${err?.message || err}`
       };
     }
-    const { strict } = await getSodPolicy(issueKey.split('-')[0]);
-    const publishGate = computeGate(record, { strictSod: strict, currentSha256: liveSha256 });
-    if (!publishGate.allowed) {
-      return { ok: false, blocked: true, error: publishGate.summary };
+    if (blocker) {
+      return { ok: false, blocked: true, error: `Blocked: ${blocker}` };
     }
   }
 
@@ -1058,8 +1091,10 @@ resolver.define('seedGoldenDemo', async (req) => {
   });
   record.auditLog = seededAudit;
   // The seeded audit log replaces any drilled history, so a stale drill freeze must not carry over.
+  // The new log is a new chain, so saveProofRecord anchors its new genesis entry.
   record.tamperDrill = null;
   record.tamperFrozen = false;
+  record.auditGenesisHash = null;
 
   const saved = await saveProofRecord(issueKey, record);
   const [issueInfo, hydrated] = await Promise.all([
@@ -1083,26 +1118,37 @@ resolver.define('uploadFixedV3', async (req) => {
 
   await saveCopyLayer(issueKey, v3Id, DEMO_COPY_LAYERS['novacard_banner_v3_fixed.png'].blocks);
 
-  const record = await loadProofRecord(issueKey);
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
   record.activeAttachmentId = v3Id;
   record.uploadedByAccountId = req.context?.accountId || null;
   record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, v3Id);
-  record.pendingVerification = false;
-  record.pins = (record.pins || []).map((p) =>
-    p.authorType === 'rovo' ? { ...p, resolved: true } : p
+  // The same rule as every other upload: the new version stays unverified until the Light-Table
+  // measures each Lock Box against it, and any earlier approval is void.
+  record.pendingVerification = Boolean(
+    record.baselineAttachmentId &&
+    record.baselineAttachmentId !== v3Id &&
+    (record.freezeZones || []).length > 0
   );
+  clearApprovalFields(record);
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
-    actor: 'Agency Upload',
+    actor: currentUserName,
     action: 'UPLOADED_V3',
-    detail: 'Uploaded novacard_banner_v3_fixed.png with restored FDIC disclaimer & compliant copy.'
+    detail: 'Uploaded novacard_banner_v3_fixed.png as the agency fix. Lock Boxes and brand rules re-check it.'
   });
+  await saveProofRecord(issueKey, record);
 
-  const saved = await saveProofRecord(issueKey, record);
+  // A real brand audit of the v3 copy. Rovo pins on older versions are marked superseded only by this audit,
+  // and any finding on v3 gets a new blocker pin.
+  const brandAudit = await auditAndPinBrandViolations(issueKey);
+
   const [issueInfo, hydrated] = await Promise.all([
     fetchIssueSummaryAndAttachments(issueKey),
-    hydrateCopyLayersForView(issueKey, saved)
+    hydrateCopyLayersForView(issueKey, await loadProofRecord(issueKey))
   ]);
-  return { ok: true, ...issueInfo, record: hydrated };
+  return { ok: true, ...issueInfo, record: hydrated, brandAudit };
 });
 
 async function reassembleUploadChunks(issueKey, uploadId, totalChunks) {
@@ -1244,8 +1290,6 @@ resolver.define('attachCertificate', async (req) => {
     throw new Error(`Cannot attach certificate while Publish Gate is blocked: ${record.gate?.summary || 'Gate blocked.'}`);
   }
 
-  const approverAccountId = await assertSeparationOfDuties(issueKey, record, req.context?.accountId || null);
-
   const rawDataUri = useChunked
     ? await reassembleUploadChunks(issueKey, uploadId, totalChunks)
     : dataUri;
@@ -1271,23 +1315,39 @@ resolver.define('attachCertificate', async (req) => {
     throw new Error('Certificate payload is not a valid PNG image.');
   }
 
-  const filename = `PROOFLOCK_CERTIFICATE_${issueKey}_${Date.now()}.png`;
+  const approverAccountId = await assertSeparationOfDuties(issueKey, record, req.context?.accountId || null);
+
+  // Fail closed: the approval binds to the live bytes of the newest Jira proof attachment, computed here.
+  // The viewer hash from the client is kept in the audit detail only (for a PDF it is the hash of the rendered page).
+  const liveSha256 = await fetchLiveActiveProofSha256(issueKey, record);
+
+  const stamp = Date.now();
+  const filename = `PROOFLOCK_CERTIFICATE_${issueKey}_${stamp}.png`;
   const uploaded = await uploadJiraAttachment(issueKey, filename, 'image/png', certBuf);
 
-  record.approvedAt = new Date().toISOString();
-  record.approvedBy = currentUserName;
-  // Strict SoD at publish compares this account with the uploader, so the manual path must store it too.
-  record.approvedByAccountId = approverAccountId;
-  record.approvedSha256 = normalizedSha256;
-  record.auditLog = appendHashedAuditEntry(record.auditLog, {
-    at: record.approvedAt,
+  const viewerHashNote = normalizedSha256 ? ` Viewer SHA-256: ${normalizedSha256}.` : '';
+  const certificate = await stampApproval(issueKey, record, {
+    approvedBy: currentUserName,
+    // Strict SoD at publish compares this account with the uploader, so the manual path stores it too.
+    approvedByAccountId: approverAccountId,
+    liveSha256,
     actor: currentUserName,
     action: 'CERTIFICATE_EXPORTED',
-    detail: `Attached immutable proof certificate ${filename} to ${issueKey} by ${currentUserName}${normalizedSha256 ? ` (SHA-256: ${normalizedSha256})` : ''}.`
+    detail: `Attached immutable proof certificate ${filename} to ${issueKey} by ${currentUserName} (proof SHA-256: ${liveSha256 || 'none'}).${viewerHashNote}`
   });
+
+  // The signed JSON certificate is what scripts/verify-certificate.mjs checks offline.
+  const certificateJsonName = `PROOFLOCK_CERTIFICATE_${issueKey}_${stamp}.json`;
+  const certificateAttachment = await uploadJiraAttachment(
+    issueKey,
+    certificateJsonName,
+    'application/json',
+    Buffer.from(JSON.stringify(certificate, null, 2), 'utf8')
+  );
+
   const saved = await saveProofRecord(issueKey, record);
   const hydrated = await hydrateCopyLayersForView(issueKey, saved);
-  return { ok: true, attachment: uploaded, record: hydrated };
+  return { ok: true, attachment: uploaded, certificateAttachment, certificate, record: hydrated };
 });
 
 async function findCreatableProjectKey() {
@@ -1506,6 +1566,110 @@ resolver.define('seedConfluenceBrandGuide', async () => {
   }
 });
 
+resolver.define('getCampaignContext', async (req) => {
+  const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'BROWSE_PROJECTS');
+  return fetchCampaignContext(issueKey, { cloudId: req.context?.cloudId || null });
+});
+
+resolver.define('getGuidelineImpact', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
+  return { ok: true, ...(await getGuidelineImpact(projectKey)) };
+});
+
+// The projects the current user can browse, for the dashboard gadget (which has no project context).
+async function listBrowsableProjectKeys() {
+  const res = await api.asUser().requestJira(route`/rest/api/3/project/search?maxResults=50`);
+  if (!res.ok) {
+    throw new Error(`Could not list Jira projects (${res.status}).`);
+  }
+  const keys = [];
+  for (const project of (await res.json()).values || []) {
+    const key = normalizeProjectKey(project?.key);
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
+resolver.define('getComplianceRadar', async (req) => {
+  const rawProjectKey = req.payload?.projectKey || req.context?.extension?.project?.key;
+  let projectKeys;
+  if (rawProjectKey) {
+    const projectKey = normalizeProjectKey(String(rawProjectKey));
+    if (!projectKey) {
+      throw new Error('Invalid projectKey format.');
+    }
+    await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
+    projectKeys = [projectKey];
+  } else {
+    projectKeys = await listBrowsableProjectKeys();
+  }
+  return { ok: true, ...(await getComplianceRadar(projectKeys)) };
+});
+
+resolver.define('listLockBoxTemplates', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
+  return { ok: true, projectKey, templates: await listLockBoxTemplates(projectKey) };
+});
+
+// Saves the given Lock Boxes, or the Lock Boxes of the given issue, as a named project template.
+resolver.define('saveLockBoxTemplate', async (req) => {
+  const projectKey = resolveProjectKey(req);
+  await assertProjectPermission(projectKey, 'EDIT_ISSUES');
+  let zones = req.payload?.zones;
+  if (!Array.isArray(zones)) {
+    const issueKey = requireIssueKey(req);
+    zones = (await loadProofRecord(issueKey)).freezeZones || [];
+  }
+  const actor = await fetchCurrentUserDisplayName();
+  const template = await saveLockBoxTemplate(projectKey, { name: req.payload?.name, zones }, { actor });
+  return { ok: true, projectKey, template };
+});
+
+// Adds the Lock Boxes of a template to an issue. The issue goes back to pending verification,
+// so the Light-Table must measure the new Lock Boxes before the gate can clear.
+resolver.define('applyLockBoxTemplate', async (req) => {
+  const issueKey = requireIssueKey(req);
+  await assertIssuePermission(issueKey, 'EDIT_ISSUES');
+  const templateId = String(req.payload?.templateId || '');
+  const templates = await listLockBoxTemplates(issueKey.split('-')[0]);
+  const template = templates.find((t) => t.id === templateId);
+  if (!template) {
+    throw new Error(`Lock Box template ${templateId || '(none)'} was not found in project ${issueKey.split('-')[0]}.`);
+  }
+
+  const [record, currentUserName] = await Promise.all([
+    loadProofRecord(issueKey),
+    fetchCurrentUserDisplayName()
+  ]);
+  const appliedZones = [];
+  for (const zone of template.zones) {
+    appliedZones.push({
+      ...zone,
+      id: `${template.id}:${zone.id}`.slice(0, 120),
+      baselineAttachmentId: record.baselineAttachmentId || null
+    });
+  }
+  const appliedIds = new Set(appliedZones.map((z) => z.id));
+  const keptZones = (record.freezeZones || []).filter((z) => !appliedIds.has(z.id));
+  record.freezeZones = validateFreezeZones([...keptZones, ...appliedZones]);
+  if (record.activeAttachmentId) {
+    record.pendingVerification = true;
+  }
+  clearApprovalFields(record);
+  record.auditLog = appendHashedAuditEntry(record.auditLog, {
+    actor: currentUserName,
+    action: 'LOCK_BOX_TEMPLATE_APPLIED',
+    detail: `Applied Lock Box template "${template.name}" (${appliedZones.length} Lock Box(es)).`
+  });
+
+  const saved = await saveProofRecord(issueKey, record);
+  const hydrated = await hydrateCopyLayersForView(issueKey, saved);
+  return { ok: true, issueKey, templateId: template.id, appliedCount: appliedZones.length, record: hydrated };
+});
+
 export const handler = resolver.getDefinitions();
 
 export async function onIssueUpdated(event) {
@@ -1550,52 +1714,20 @@ export async function validatePublishGate(event) {
       };
     }
 
+    // The KVS record is the source of truth. The cached gate on it and the Jira issue property are never trusted.
     const record = await kvs.get(proofKey(issueKey));
     if (!record) {
       return { result: true };
     }
 
-    const res = await api.asApp().requestJira(
-      route`/rest/api/3/issue/${issueKey}?fields=attachment`
-    );
-    if (!res.ok) {
+    // Two-phase check: live attachment SHA-256, project SoD policy, and the approval fingerprint.
+    const blocker = await findPublishBlocker(issueKey, record, { useApp: true });
+    if (blocker) {
       return {
         result: false,
-        errorMessage: 'PROOFLOCK could not verify the proof gate right now. Try again.'
+        errorMessage: `PROOFLOCK Blocked: ${blocker}`
       };
     }
-
-    const data = await res.json();
-    const proofAttachments = (data?.fields?.attachment || [])
-      .filter(isProofAttachment)
-      .filter((a) => !String(a.filename || '').startsWith('PROOFLOCK_CERTIFICATE_'))
-      .sort((a, b) => new Date(a.created).getTime() - new Date(b.created).getTime());
-    const latestAttachmentId =
-      proofAttachments.length > 0 ? String(proofAttachments[proofAttachments.length - 1].id) : null;
-
-    if (latestAttachmentId && String(record.activeAttachmentId || '') !== latestAttachmentId) {
-      return {
-        result: false,
-        errorMessage: 'PROOFLOCK Blocked: a newer proof attachment has not been verified yet.'
-      };
-    }
-
-    const chain = verifyAuditChain(record.auditLog);
-    if (!chain.valid) {
-      return {
-        result: false,
-        errorMessage: 'PROOFLOCK Blocked: audit chain tamper detected.'
-      };
-    }
-
-    const gate = computeGate(record);
-    if (!gate.allowed) {
-      return {
-        result: false,
-        errorMessage: `PROOFLOCK Blocked: ${gate.summary}`
-      };
-    }
-
     return { result: true };
   } catch (err) {
     console.error('validatePublishGate failed closed:', err?.message || err);
