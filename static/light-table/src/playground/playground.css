@@ -1,0 +1,231 @@
+/* Playground-only chrome. Uses the same tokens as styles.css, so it follows the light and dark themes. */
+
+body {
+  background: var(--surface);
+}
+
+.pg-rail {
+  position: sticky;
+  top: 0;
+  z-index: 150;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.pg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 3px;
+  background: var(--green-bg);
+  color: var(--green);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.pg-badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
+}
+
+.pg-steps {
+  display: flex;
+  gap: 4px;
+  flex: none;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pg-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px 0 6px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  background: transparent;
+  color: var(--text-subtle);
+  font: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pg-step:hover {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+
+.pg-step:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 1px;
+}
+
+.pg-step.is-selected {
+  border-color: var(--blue);
+  background: var(--blue-bg);
+  color: var(--text-strong);
+}
+
+.pg-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--neutral-bg);
+  color: var(--text-subtle);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.pg-step.is-selected .pg-step-num {
+  background: var(--blue);
+  color: var(--surface);
+}
+
+.pg-step.is-done .pg-step-num {
+  background: var(--green-solid);
+  color: #ffffff;
+}
+
+.pg-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.pg-chain {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.pg-chain.is-broken {
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.pg-chain.is-valid {
+  background: var(--green-bg);
+  color: var(--green);
+}
+
+.pg-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.pg-app {
+  min-height: calc(100vh - 48px);
+}
+
+.pg-drawer-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.pg-drawer-sub {
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.pg-code {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.pg-send-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.pg-status {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.pg-status.is-ok {
+  color: var(--green);
+}
+
+.pg-status.is-error {
+  color: var(--red);
+}
+
+.pg-response {
+  margin: 12px 0 0;
+  padding: 12px;
+  max-height: 52vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pg-response.is-error {
+  color: var(--red);
+}
+
+.pg-footnote {
+  margin: 10px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+@media (max-width: 1180px) {
+  .pg-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 860px) {
+  .pg-rail {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+  }
+
+  .pg-steps {
+    order: 3;
+    width: 100%;
+    overflow-x: auto;
+  }
+}
