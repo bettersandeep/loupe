@@ -10,6 +10,8 @@ export interface CopyBlock {
   text: string;
   xPct: number;
   yPct: number;
+  /** Estimated text height in image pixels (set by the local OCR engine). */
+  fontSize?: number;
 }
 
 export interface CopyLayer {

@@ -1,8 +1,9 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { copyOcrAssets } from './ocrAssetsPlugin';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), copyOcrAssets()],
   base: './',
   build: {
     outDir: 'dist',

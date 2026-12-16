@@ -43,6 +43,7 @@ import type {
   AuditChainStatus,
   AuditEntry,
   CampaignContext,
+  CopyBlock,
   FreezeZone,
   JiraTransition,
   LinkedIssueInfo,
@@ -67,6 +68,8 @@ import {
 // Type-only import: the PDF engine (and its large pdfjs-dist dependency) is loaded lazily
 // with a dynamic import() the first time a PDF attachment is rendered.
 import type { PdfRenderResult } from './pdfEngine';
+// ocrEngine is small. It loads the large tesseract.js package lazily, only when OCR runs.
+import { isRasterAttachment, runLocalRasterOcr } from './ocrEngine';
 import ComplianceRadarGadget from './ComplianceRadarGadget';
 import ConfluenceProofCard from './ConfluenceProofCard';
 import ConnectToolsModal from './ConnectToolsModal';
@@ -1506,9 +1509,58 @@ export default function App() {
   const handleRunBrandAudit = async () => {
     if (!state) return;
     const issueKey = state.issueKey;
-    setBusyMsg('Checking brand rules...');
+
+    // A flat raster image (no Figma, Photoshop, or PDF text layer) has no copy to audit.
+    // Read its text in the browser first, so the backend audit and Rovo/MCP tools can inspect it.
+    const ocrAttachment = state.attachments.find((a) => a.id === activeId);
+    const ocrImageUri = ocrAttachment ? imgCacheRef.current[ocrAttachment.id] : undefined;
+    const needsOcr = Boolean(
+      ocrAttachment &&
+        ocrImageUri &&
+        isRasterAttachment(ocrAttachment) &&
+        !state.record?.copyLayers?.[ocrAttachment.id]?.blocks?.length
+    );
+
     try {
+      let ocrBlocks: CopyBlock[] = [];
+      if (needsOcr && ocrAttachment && ocrImageUri) {
+        setBusyMsg('Running zero-egress WASM OCR... 0%');
+        let lastPct = 0;
+        const ocr = await runLocalRasterOcr(ocrImageUri, {
+          onProgress: (pct) => {
+            if (pct === lastPct) return;
+            lastPct = pct;
+            setBusyMsg(`Running zero-egress WASM OCR... ${pct}%`);
+          }
+        });
+        if (activeIssueKeyRef.current !== issueKey) return;
+        if (ocr.blocks.length === 0) {
+          showToast('Zero-egress OCR found no readable text on this image.', 'info');
+          return;
+        }
+        ocrBlocks = ocr.blocks;
+      }
+
+      setBusyMsg('Checking brand rules...');
       await enqueueIssueAction(issueKey, async () => {
+        if (ocrAttachment && ocrBlocks.length > 0) {
+          const saved = (await invoke('saveCopyLayers', {
+            issueKey,
+            attachmentId: ocrAttachment.id,
+            blocks: ocrBlocks,
+            force: true
+          })) as { ok?: boolean; error?: string; record?: ProofRecord };
+          if (saved?.ok === false) {
+            throw new Error(saved.error || 'Could not save the OCR copy layer.');
+          }
+          if (saved?.record) {
+            if (stateRef.current && stateRef.current.issueKey === issueKey) {
+              stateRef.current = { ...stateRef.current, record: saved.record };
+            }
+            setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev));
+          }
+        }
+
         const res = (await invoke('runBrandAudit', { issueKey })) as {
           record?: ProofRecord;
           result?: {
@@ -2854,7 +2906,9 @@ export default function App() {
               onClick={handleRunBrandAudit}
               disabled={Boolean(busyMsg)}
             >
-              {busyMsg === 'Checking brand rules...' ? 'Checking brand rules...' : 'Brand audit'}
+              {busyMsg === 'Checking brand rules...' || busyMsg?.startsWith('Running zero-egress WASM OCR')
+                ? busyMsg
+                : 'Brand audit'}
             </Button>
           )}
           {hasDemoV2 && !hasDemoV3 && (
@@ -3393,6 +3447,9 @@ export default function App() {
             isMultiPagePdf={totalPdfPages > 1}
             visualPreflight={visualPreflight}
             hasCopyLayer={Boolean(activeId && (record?.copyLayers?.[activeId]?.blocks?.length || 0) > 0)}
+            ocrReady={Boolean(
+              activeAtt && isRasterAttachment(activeAtt) && !record?.copyLayers?.[activeAtt.id]?.blocks?.length
+            )}
             auditingPastedCopy={auditingPastedCopy}
             auditChain={state?.auditChain ?? null}
             verifyingChain={verifyingChain}
