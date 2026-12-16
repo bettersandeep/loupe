@@ -20,6 +20,7 @@ import {
   validateFreezeZones,
   verifyRecordAuditChain
 } from './proofHelpers';
+import { syncIssuePropertyLabel } from './jql';
 
 export const proofKey = (issueKey) => `proof:${issueKey}`;
 const PROOF_KEY = proofKey;
@@ -472,6 +473,22 @@ export async function loadProofRecord(issueKey) {
   return merged;
 }
 
+// The projects the current user can browse (Jira only returns projects with Browse Projects permission).
+// ponytail: first 50 projects only; page through project/search if a site gives one user more.
+export async function listBrowsableProjectKeys() {
+  const res = await api.asUser().requestJira(route`/rest/api/3/project/search?maxResults=50`);
+  if (!res.ok) {
+    throw new Error(`Could not list Jira projects (${res.status}).`);
+  }
+  const keys = [];
+  for (const project of (await res.json()).values || []) {
+    const key = normalizeProjectKey(project?.key);
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
+// The 'prooflock' issue property. statusLabel and statusType feed the issue context sidebar badge.
 export async function syncIssueProperty(issueKey, gate, useApp = false) {
   const client = useApp ? api.asApp() : api.asUser();
   const payload = {
@@ -481,6 +498,7 @@ export async function syncIssueProperty(issueKey, gate, useApp = false) {
     pendingVerification: gate.pendingVerification,
     tamperFrozen: Boolean(gate.tamperFrozen),
     summary: gate.summary,
+    ...syncIssuePropertyLabel(gate),
     updatedAt: new Date().toISOString()
   };
   const res = await client.requestJira(

@@ -22,6 +22,9 @@ Legal and support: [PRIVACY.md](PRIVACY.md), [TERMS.md](TERMS.md), [SUPPORT.md](
 - **Strict Separation of Duties, on by default:** the uploader cannot approve their own proof, for manual and agent approvals. A project admin can turn it off.
 - **Offline-verifiable certificate:** each approval signs an Ed25519 certificate. `node scripts/verify-certificate.mjs` checks it outside Jira with zero dependencies.
 - **Executive Compliance Radar:** a Jira dashboard gadget with blocked, cleared, and tampered counts, top violated clauses, and mean revisions.
+- **Sidebar status badge:** `dynamicProperties` on `jira:issueContext` shows the live gate result (for example **Blocked - 1 Lock Box** or **Cleared**) on the collapsed PROOFLOCK Gate card, before anyone opens it.
+- **JQL functions:** `issue in prooflockBlocked()` lists blocked proofs and `issue in prooflockTampered()` lists proofs with a tamper freeze or a broken SHA-256 audit chain. Both scan only projects the user can browse and drop issues hidden by issue security.
+- **In-browser OCR for flat images:** raster PNG files with no text layer are read by WASM OCR inside the Custom UI, so no image leaves the browser and the app keeps zero egress.
 - **Lock Box templates:** save a set of Lock Boxes once and apply it to any work item in the project.
 - **Campaign context:** reads the parent epic, linked work items, and linked Confluence pages, through Atlassian Teamwork Graph when it answers, and through Jira and Confluence REST when it does not.
 - **6 MCP tools with audit:** each Rovo or MCP tool call on a work item writes an `MCP_TOOL_INVOKED` entry to the audit chain, also for refused calls.
@@ -49,6 +52,7 @@ static/light-table/        Custom UI (React 19 + Mantine 9, Vite)  -> builds to 
 src/                       Forge functions (Node.js 24)
   index.js                 UI resolvers, issue-updated trigger, Publish Gate validator, Tamper Drill
   storage.js               Forge KVS records + "prooflock" issue property (gate result), Separation of Duties
+  jql.js                   prooflockBlocked() / prooflockTampered() JQL functions, sidebar badge (dynamicProperties)
   rovo.js                  ProofLock Auditor and 6 MCP tools with audit logging
   twg.js                   Campaign context: Teamwork Graph with Jira and Confluence REST fallback
   ingest.js                Web trigger: token-authenticated inbound uploads (Figma, Photoshop, CLI)
@@ -60,7 +64,7 @@ Jira workflow validator    reads the proof record, the live attachment SHA-256, 
 scripts/verify-certificate.mjs   Offline certificate check (Ed25519, audit chain, proof SHA-256, fingerprint)
 ```
 
-Modules: `jira:issuePanel`, `jira:issueContext`, `jira:globalPage`, `jira:projectPage`, `jira:workflowValidator`, `jira:dashboardGadget`, `macro`, `trigger`, `webtrigger`, `rovo:agent`, `rovo:mcp`, `rovo:skill`, `action` (see `manifest.yml`).
+Modules: `jira:issuePanel`, `jira:issueContext`, `jira:jqlFunction`, `jira:globalPage`, `jira:projectPage`, `jira:workflowValidator`, `jira:dashboardGadget`, `macro`, `trigger`, `webtrigger`, `rovo:agent`, `rovo:mcp`, `rovo:skill`, `action` (see `manifest.yml`).
 Creative tool integrations: `figma-plugin/` (Figma Desktop) and `adobe-uxp-plugin/` (Adobe Photoshop UXP).
 The Light-Table follows the Jira Light or Dark theme automatically.
 
@@ -75,14 +79,14 @@ npm install
 # Type-check and build the Custom UI
 (cd static/light-table && npx tsc --noEmit && npm run build)
 
-# 128 unit + headless Chrome E2E tests across 6 suites (backend, Rovo/MCP, Figma, Photoshop UXP, PDF, pixel diff)
+# 132 unit + headless Chrome E2E tests across 6 suites (backend, Rovo/MCP, Figma, Photoshop UXP, PDF, pixel diff)
 npm test
 
 # Validate the manifest
 forge lint
 ```
 
-Expected test result: 128 of 128 pass.
+Expected test result: 132 of 132 pass.
 CI runs the same tests, the Custom UI build, and a zero-egress check of `manifest.yml` (`.github/workflows/ci.yml`).
 
 Deploy and install:

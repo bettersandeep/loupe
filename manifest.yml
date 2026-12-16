@@ -16,6 +16,28 @@ modules:
       title: PROOFLOCK Gate
       label: PROOFLOCK Creative Proofing
       icon: resource:main;icon.svg
+      dynamicProperties:
+        function: issueContextPropsFn
+
+  jira:jqlFunction:
+    - key: prooflock-blocked-jql
+      name: prooflockBlocked
+      arguments: []
+      types:
+        - issue
+      operators:
+        - in
+        - not in
+      function: jqlBlockedFn
+    - key: prooflock-tampered-jql
+      name: prooflockTampered
+      arguments: []
+      types:
+        - issue
+      operators:
+        - in
+        - not in
+      function: jqlTamperedFn
 
   jira:globalPage:
     - key: prooflock-global
@@ -247,6 +269,12 @@ modules:
       handler: ingest.handler
     - key: publishGateFn
       handler: index.validatePublishGate
+    - key: jqlBlockedFn
+      handler: jql.prooflockBlockedJql
+    - key: jqlTamperedFn
+      handler: jql.prooflockTamperedJql
+    - key: issueContextPropsFn
+      handler: jql.getIssueContextProperties
 
 resources:
   - key: main

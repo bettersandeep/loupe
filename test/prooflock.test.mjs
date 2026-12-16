@@ -3687,3 +3687,136 @@ test('Wave 4A: getContextInfo moduleKey/moduleType, per-project Compliance Radar
   assert.deepEqual(campDegraded.reviewers, ['Jordan Legal']);
   assert.match(campDegraded.reason, /503/);
 });
+
+test('Wave 5: syncIssuePropertyLabel gives crisp sidebar badge labels and saveProofRecord writes them to the prooflock issue property', async (t) => {
+  const { syncIssuePropertyLabel } = await importWithForgeMocks(t, 'src/jql.js');
+  assert.deepEqual(syncIssuePropertyLabel({ allowed: true }), { statusLabel: 'Cleared', statusType: 'success' });
+  assert.deepEqual(
+    syncIssuePropertyLabel({ allowed: false, violationCount: 1, blockerPinCount: 0 }),
+    { statusLabel: 'Blocked - 1 Lock Box', statusType: 'removed' }
+  );
+  assert.equal(
+    syncIssuePropertyLabel({ allowed: false, violationCount: 2, blockerPinCount: 1, pendingVerification: true }).statusLabel,
+    'Blocked - 2 Lock Boxes, 1 Blocker Pin, Pending Verification'
+  );
+  assert.equal(syncIssuePropertyLabel({ allowed: false }).statusLabel, 'Blocked');
+  assert.deepEqual(
+    syncIssuePropertyLabel({ allowed: false, tamperFrozen: true, violationCount: 1 }),
+    { statusLabel: 'Tampered - Gate Frozen', statusType: 'removed' }
+  );
+
+  const { saveProofRecord } = await importWithForgeMocks(t, 'src/storage.js');
+  const puts = [];
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async (url, opts) => {
+      if (opts?.method === 'PUT') puts.push({ url: String(url), body: JSON.parse(opts.body) });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+  await saveProofRecord('PRP-1', {
+    issueKey: 'PRP-1',
+    freezeZones: [{ id: 'fz-1', label: 'FDIC', violated: true, driftPct: 3 }],
+    pins: [],
+    auditLog: []
+  });
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].url, '/rest/api/3/issue/PRP-1/properties/prooflock');
+  assert.equal(puts[0].body.statusLabel, 'Blocked - 1 Lock Box');
+  assert.equal(puts[0].body.statusType, 'removed');
+  assert.equal(puts[0].body.allowed, false);
+});
+
+test('Wave 5: getIssueContextProperties returns a lozenge badge from the prooflock issue property', async (t) => {
+  const { getIssueContextProperties } = await importWithForgeMocks(t, 'src/jql.js');
+  const properties = new Map([
+    ['/rest/api/3/issue/DYN-1/properties/prooflock', { key: 'prooflock', value: { allowed: false, statusLabel: 'Blocked - 1 Lock Box', statusType: 'removed' } }],
+    ['/rest/api/3/issue/DYN-2/properties/prooflock', { key: 'prooflock', value: { allowed: true } }]
+  ]);
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async (url) => (properties.has(String(url)) ? jsonRes(200, properties.get(String(url))) : jsonRes(404)),
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const blocked = await getIssueContextProperties({ extension: { issue: { key: 'DYN-1' } } });
+  assert.deepEqual(blocked.status, { type: 'lozenge', value: { label: 'Blocked - 1 Lock Box', type: 'removed' } });
+  const legacy = await getIssueContextProperties({ context: { extension: { issue: { key: 'DYN-2' } } } });
+  assert.deepEqual(legacy.status.value, { label: 'Cleared', type: 'success' }, 'a property written before statusLabel existed still gets a badge');
+  const ungated = await getIssueContextProperties({ extension: { issue: { key: 'DYN-3' } } });
+  assert.equal(ungated.status, undefined, 'an issue with no gate property shows no badge');
+});
+
+test('Wave 5: prooflockBlocked() and prooflockTampered() JQL functions return only visible issues in browsable projects', async (t) => {
+  const { prooflockBlockedJql, prooflockTamperedJql } = await importWithForgeMocks(t, 'src/jql.js');
+  const brokenChain = appendHashedAuditEntry(appendHashedAuditEntry([], { actor: 'A', action: 'UPLOAD', detail: 'v1' }), { actor: 'B', action: 'UPLOAD', detail: 'v2' });
+  brokenChain[1] = { ...brokenChain[1], detail: 'forged' };
+  const kvsMap = new Map([
+    ['project_index:JQA', { 'JQA-1': {}, 'JQA-2': {}, 'JQA-3': {}, 'JQA-4': {} }],
+    ['project_index:SECRET', { 'SECRET-1': {} }],
+    ['proof:JQA-1', { issueKey: 'JQA-1', freezeZones: [{ id: 'fz', label: 'FDIC', violated: true, driftPct: 4 }], pins: [] }],
+    ['proof:JQA-2', { issueKey: 'JQA-2', freezeZones: [], pins: [] }],
+    ['proof:JQA-3', { issueKey: 'JQA-3', tamperFrozen: true, freezeZones: [], pins: [] }],
+    ['proof:JQA-4', { issueKey: 'JQA-4', freezeZones: [], pins: [], auditLog: brokenChain }],
+    ['proof:SECRET-1', { issueKey: 'SECRET-1', tamperFrozen: true, freezeZones: [], pins: [] }]
+  ]);
+  const hiddenIssues = new Set();
+  const bulkFetches = [];
+  let projectSearchStatus = 200;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/project/search')) {
+        return jsonRes(projectSearchStatus, { values: [{ key: 'JQA' }] });
+      }
+      if (String(url) === '/rest/api/3/issue/bulkfetch') {
+        const requested = JSON.parse(opts.body).issueIdsOrKeys;
+        bulkFetches.push(requested);
+        return jsonRes(200, { issues: requested.filter((k) => !hiddenIssues.has(k)).map((key) => ({ key })) });
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+  const clause = (operator, args = []) => ({ clause: { field: 'issue', operator, arguments: args } });
+
+  // Happy path: blocked covers Lock Box violations, tamper freezes, and broken chains; SECRET is not browsable.
+  assert.deepEqual(await prooflockBlockedJql(clause('in')), { jql: 'key in (JQA-1, JQA-3, JQA-4)' });
+  assert.deepEqual(await prooflockTamperedJql(clause('in')), { jql: 'key in (JQA-3, JQA-4)' });
+  assert.deepEqual(await prooflockTamperedJql(clause('not in')), { jql: 'key not in (JQA-3, JQA-4)' });
+  assert.ok(bulkFetches.every((keys) => !keys.includes('SECRET-1')), 'a project the user cannot browse is never scanned');
+
+  // Permission filtering: an issue hidden by issue security is dropped.
+  hiddenIssues.add('JQA-3');
+  assert.deepEqual(await prooflockTamperedJql(clause('in')), { jql: 'key in (JQA-4)' });
+
+  // Empty result.
+  hiddenIssues.add('JQA-4');
+  assert.deepEqual(await prooflockTamperedJql(clause('in')), { jql: 'key is EMPTY' });
+  assert.deepEqual(await prooflockTamperedJql(clause('not in')), { jql: 'key is not EMPTY' });
+
+  // Invalid arguments and operators return a clean { error }.
+  assert.match((await prooflockBlockedJql(clause('in', ['MKT']))).error, /takes no arguments/);
+  assert.match((await prooflockBlockedJql(clause('='))).error, /"in" and "not in"/);
+  assert.match((await prooflockBlockedJql({})).error, /no JQL clause/);
+
+  // Jira failure is a clean { error }, never a throw.
+  projectSearchStatus = 500;
+  assert.match((await prooflockBlockedJql(clause('in'))).error, /could not read the PROOFLOCK gate state/);
+});
+
+test('Wave 5: manifest wires dynamicProperties and both JQL functions to src/jql.js and stays zero-egress', () => {
+  const manifest = fs.readFileSync(path.join(REPO_ROOT, 'manifest.yml'), 'utf8');
+  assert.match(manifest, /key: prooflock-context[\s\S]*?dynamicProperties:\s*\n\s*function: issueContextPropsFn/);
+  assert.match(manifest, /jira:jqlFunction:/);
+  assert.match(manifest, /name: prooflockBlocked\n[\s\S]*?function: jqlBlockedFn/);
+  assert.match(manifest, /name: prooflockTampered\n[\s\S]*?function: jqlTamperedFn/);
+  assert.match(manifest, /key: jqlBlockedFn\n\s*handler: jql\.prooflockBlockedJql/);
+  assert.match(manifest, /key: jqlTamperedFn\n\s*handler: jql\.prooflockTamperedJql/);
+  assert.match(manifest, /key: issueContextPropsFn\n\s*handler: jql\.getIssueContextProperties/);
+  assert.doesNotMatch(manifest, /^\s*external:/m, 'manifest must declare zero permissions.external entries');
+});
