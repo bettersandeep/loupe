@@ -79,14 +79,14 @@ npm install
 # Type-check and build the Custom UI
 (cd static/light-table && npx tsc --noEmit && npm run build)
 
-# 132 unit + headless Chrome E2E tests across 6 suites (backend, Rovo/MCP, Figma, Photoshop UXP, PDF, pixel diff)
+# 137 unit + headless Chrome E2E tests across 6 suites (backend, Rovo/MCP, Figma, Photoshop UXP, PDF, pixel diff)
 npm test
 
 # Validate the manifest
 forge lint
 ```
 
-Expected test result: 132 of 132 pass.
+Expected test result: 137 of 137 pass.
 CI runs the same tests, the Custom UI build, and a zero-egress check of `manifest.yml` (`.github/workflows/ci.yml`).
 
 Deploy and install:

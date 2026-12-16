@@ -46,7 +46,12 @@ function listOcrAssets(): OcrAsset[] {
     { fileName: 'eng.traineddata.gz', sourcePath: traineddataPath }
   ];
   for (const name of fs.readdirSync(coreDir).sort()) {
-    const isCoreFile = name.startsWith('tesseract-core') && (name.endsWith('.js') || name.endsWith('.wasm'));
+    // OEM 1 (LSTM only) uses only *-lstm.js and *-lstm.wasm (keeps Forge Custom UI bundle well under 50 MB).
+    const isCoreFile =
+      name.startsWith('tesseract-core') &&
+      name.includes('-lstm.') &&
+      !name.endsWith('.wasm.js') &&
+      (name.endsWith('.js') || name.endsWith('.wasm'));
     if (isCoreFile) {
       assets.push({ fileName: name, sourcePath: path.join(coreDir, name) });
     }

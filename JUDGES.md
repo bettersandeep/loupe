@@ -18,7 +18,7 @@ Older screens call it a Freeze-Magnet: it is the same thing.
 | Demo video | `<PASTE YOUTUBE URL>` |
 | Marketplace ticket | `<PASTE ECOHELP TICKET ID>` |
 | Runs on Atlassian | 0 external fetch hosts in `manifest.yml` (confirm "Eligible" in the Developer Console) |
-| Automated tests | 132 of 132 pass (`npm test`) |
+| Automated tests | 137 of 137 pass (`npm test`) |
 | Source | https://github.com/bettersandeep/prooflock |
 
 ## 60-second path
@@ -136,7 +136,7 @@ npm install
 npm test
 ```
 
-Expected result: `# tests 132` and `# pass 132`.
+Expected result: `# tests 137` and `# pass 137`.
 CI (`.github/workflows/ci.yml`) runs the same tests, the Custom UI build, and a zero-egress check of `manifest.yml`.
 
 | Suite | Tests |
@@ -147,7 +147,7 @@ CI (`.github/workflows/ci.yml`) runs the same tests, the Custom UI build, and a 
 | `static/light-table/test/engines.test.mjs` (pixel diff, +/-2px alignment) | 12 |
 | `test/rovo-mcp-skill.test.mjs` (Rovo agent, 6 MCP tool contracts, skill, zero-egress manifest) | 9 |
 | `test/pdf-multipage.test.mjs` | 1 |
-| **Total** | **132** |
+| **Total** | **137** |
 
 ## Known platform behaviour
 
