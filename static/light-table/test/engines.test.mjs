@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
@@ -84,6 +85,120 @@ async function loadPlaygroundMcpServer() {
   const code = bundle.outputFiles[0].text;
   return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`);
 }
+
+async function loadOcrEngine() {
+  const requireFromLightTable = createRequire(path.join(lightTableDir, 'package.json'));
+  const esbuild = requireFromLightTable('esbuild');
+  const bundle = await esbuild.build({
+    stdin: {
+      contents: `export { normalizeOcrLinesToCopyBlocks, isRasterAttachment, OCR_MIN_CONFIDENCE } from './ocrEngine.ts';`,
+      resolveDir: path.join(lightTableDir, 'src'),
+      loader: 'ts'
+    },
+    bundle: true,
+    format: 'esm',
+    target: 'es2022',
+    write: false,
+    logLevel: 'silent',
+    // tesseract.js is loaded only inside runLocalRasterOcr, which these tests never call.
+    external: ['tesseract.js']
+  });
+  const code = bundle.outputFiles[0].text;
+  return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`);
+}
+
+test('ocrEngine.normalizeOcrLinesToCopyBlocks converts line boxes to % centers and estimates fontSize', async () => {
+  const { normalizeOcrLinesToCopyBlocks } = await loadOcrEngine();
+
+  const blocks = normalizeOcrLinesToCopyBlocks(
+    [
+      { text: '  Get   $59/mo  ', confidence: 91, bbox: { x0: 100, y0: 50, x1: 300, y1: 90 } },
+      { text: 'Member FDIC.', confidence: 78.4, bbox: { x0: 40, y0: 480, x1: 920, y1: 504 } }
+    ],
+    960,
+    540
+  );
+
+  assert.deepEqual(blocks, [
+    // center (200, 70) of 960x540, line height 40 px
+    { text: 'Get $59/mo', xPct: 20.8, yPct: 13, fontSize: 40 },
+    // center (480, 492) of 960x540, line height 24 px
+    { text: 'Member FDIC.', xPct: 50, yPct: 91.1, fontSize: 24 }
+  ]);
+});
+
+test('ocrEngine.normalizeOcrLinesToCopyBlocks drops low-confidence noise and empty lines', async () => {
+  const { normalizeOcrLinesToCopyBlocks, OCR_MIN_CONFIDENCE } = await loadOcrEngine();
+  assert.equal(OCR_MIN_CONFIDENCE, 35);
+
+  const bbox = { x0: 10, y0: 10, x1: 50, y1: 30 };
+  const blocks = normalizeOcrLinesToCopyBlocks(
+    [
+      { text: '~;:|', confidence: 12, bbox },
+      { text: 'Just under', confidence: 34.9, bbox },
+      { text: 'At threshold', confidence: 35, bbox },
+      { text: '   ', confidence: 99, bbox },
+      { text: '', confidence: 99, bbox },
+      { text: 'No confidence', bbox },
+      { text: 'NaN confidence', confidence: Number.NaN, bbox }
+    ],
+    100,
+    100
+  );
+  assert.deepEqual(
+    blocks.map((b) => b.text),
+    ['At threshold']
+  );
+
+  assert.deepEqual(normalizeOcrLinesToCopyBlocks([{ text: 'x', confidence: 99, bbox }], 0, 100), []);
+});
+
+test('ocrEngine.normalizeOcrLinesToCopyBlocks clamps out-of-image bounding boxes to 0..100%', async () => {
+  const { normalizeOcrLinesToCopyBlocks } = await loadOcrEngine();
+
+  const [offLeftTop, offRightBottom] = normalizeOcrLinesToCopyBlocks(
+    [
+      { text: 'Off left/top', confidence: 90, bbox: { x0: -400, y0: -300, x1: -100, y1: -280 } },
+      { text: 'Off right/bottom', confidence: 90, bbox: { x0: 1200, y0: 900, x1: 1500, y1: 960 } }
+    ],
+    1000,
+    500
+  );
+  assert.equal(offLeftTop.xPct, 0);
+  assert.equal(offLeftTop.yPct, 0);
+  assert.equal(offLeftTop.fontSize, 20);
+  assert.equal(offRightBottom.xPct, 100);
+  assert.equal(offRightBottom.yPct, 100);
+  assert.equal(offRightBottom.fontSize, 60);
+});
+
+test('ocrEngine.isRasterAttachment accepts PNG, JPEG, WebP, GIF and rejects PDF', async () => {
+  const { isRasterAttachment } = await loadOcrEngine();
+
+  for (const mimeType of ['image/png', 'image/jpeg', 'image/webp', 'image/gif']) {
+    assert.equal(isRasterAttachment({ id: '1', filename: 'proof', mimeType, versionNumber: 1 }), true, mimeType);
+  }
+  assert.equal(
+    isRasterAttachment({ id: '2', filename: 'proof.pdf', mimeType: 'application/pdf', versionNumber: 1 }),
+    false
+  );
+  assert.equal(
+    isRasterAttachment({ id: '3', filename: 'proof.png', mimeType: 'application/pdf', versionNumber: 1 }),
+    false
+  );
+  assert.equal(
+    isRasterAttachment({ id: '4', filename: 'export.png', mimeType: '', kind: 'pdf', versionNumber: 1 }),
+    false
+  );
+  assert.equal(isRasterAttachment(null), false);
+});
+
+test('ocrEngine.ts contains zero external http/https URLs (zero-egress)', () => {
+  const source = readFileSync(path.join(lightTableDir, 'src/ocrEngine.ts'), 'utf8');
+  assert.doesNotMatch(source, /https?:\/\//i);
+  assert.match(source, /'\.\/ocr\/worker\.min\.js'/);
+  assert.match(source, /cacheMethod: 'none'/);
+});
 
 function callMcpTool(handleMcpJsonRpc, store, name, args) {
   return handleMcpJsonRpc({ jsonrpc: '2.0', id: name, method: 'tools/call', params: { name, arguments: args } }, store);

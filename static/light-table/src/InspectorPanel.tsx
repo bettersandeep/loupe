@@ -51,6 +51,8 @@ interface InspectorPanelProps {
   isMultiPagePdf?: boolean;
   visualPreflight?: VisualPreflightResult | null;
   hasCopyLayer?: boolean;
+  /** true for a flat raster image with no text layer: Brand audit will run local OCR first. */
+  ocrReady?: boolean;
   auditingPastedCopy?: boolean;
   auditChain?: AuditChainStatus | null;
   verifyingChain?: boolean;
@@ -100,6 +102,7 @@ export default function InspectorPanel({
   isMultiPagePdf = false,
   visualPreflight = null,
   hasCopyLayer = false,
+  ocrReady = false,
   auditingPastedCopy = false,
   auditChain = null,
   verifyingChain = false,
@@ -330,7 +333,7 @@ export default function InspectorPanel({
         )}
       </section>
 
-      {(visualPreflight || (!hasCopyLayer && onAuditPastedCopy)) && (
+      {(visualPreflight || ocrReady || (!hasCopyLayer && onAuditPastedCopy)) && (
         <section className="inspector-section">
           <h3 className="section-title">
             <span>
@@ -364,6 +367,16 @@ export default function InspectorPanel({
                   </span>
                 </div>
               </div>
+            </div>
+          )}
+          {ocrReady && (
+            <div style={{ marginTop: 8 }}>
+              <span
+                className="tag-neutral"
+                title="This image has no text layer. Brand audit reads its text in your browser with bundled WASM OCR. No external requests."
+              >
+                Zero-egress WASM OCR ready
+              </span>
             </div>
           )}
           {!hasCopyLayer && onAuditPastedCopy && (

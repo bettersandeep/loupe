@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { copyOcrAssets } from './ocrAssetsPlugin';
 
 // Static, zero-install web playground. Same App.tsx as the Forge build (vite.config.ts),
 // with '@forge/bridge' swapped for an in-browser shim. Output: dist-playground/.
@@ -18,7 +19,7 @@ const servePlaygroundAsIndex: Plugin = {
 };
 
 export default defineConfig({
-  plugins: [react(), servePlaygroundAsIndex],
+  plugins: [react(), servePlaygroundAsIndex, copyOcrAssets()],
   base: './',
   resolve: {
     alias: {
