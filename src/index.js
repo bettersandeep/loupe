@@ -26,6 +26,7 @@ import {
   stampApproval,
   getGuidelineImpact,
   getComplianceRadar,
+  listBrowsableProjectKeys,
   listLockBoxTemplates,
   saveLockBoxTemplate,
   BUILT_IN_RULES_SOURCE,
@@ -1629,20 +1630,6 @@ resolver.define('getGuidelineImpact', async (req) => {
   await assertProjectPermission(projectKey, 'BROWSE_PROJECTS');
   return { ok: true, ...(await getGuidelineImpact(projectKey)) };
 });
-
-// The projects the current user can browse, for the dashboard gadget (which has no project context).
-async function listBrowsableProjectKeys() {
-  const res = await api.asUser().requestJira(route`/rest/api/3/project/search?maxResults=50`);
-  if (!res.ok) {
-    throw new Error(`Could not list Jira projects (${res.status}).`);
-  }
-  const keys = [];
-  for (const project of (await res.json()).values || []) {
-    const key = normalizeProjectKey(project?.key);
-    if (key) keys.push(key);
-  }
-  return keys;
-}
 
 resolver.define('getComplianceRadar', async (req) => {
   const rawProjectKey = req.payload?.projectKey || req.context?.extension?.project?.key;

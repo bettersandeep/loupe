@@ -18,7 +18,7 @@ Older screens call it a Freeze-Magnet: it is the same thing.
 | Demo video | `<PASTE YOUTUBE URL>` |
 | Marketplace ticket | `<PASTE ECOHELP TICKET ID>` |
 | Runs on Atlassian | 0 external fetch hosts in `manifest.yml` (confirm "Eligible" in the Developer Console) |
-| Automated tests | 128 of 128 pass (`npm test`) |
+| Automated tests | 132 of 132 pass (`npm test`) |
 | Source | https://github.com/bettersandeep/prooflock |
 
 ## 60-second path
@@ -88,6 +88,15 @@ Install PROOFLOCK on Jira and Confluence on the same site first.
 
     In Rovo Chat, ask **ProofLock Auditor** "Is this campaign ready to publish?".
     Each issue tool call adds an `MCP_TOOL_INVOKED` entry to the SHA-256 audit chain, also for refused calls.
+11. **Sidebar status badge.**
+    Open any gated work item and look at the collapsed **PROOFLOCK Gate** card in the right sidebar.
+    Before you expand it, a lozenge shows the live gate result, for example **Blocked - 1 Lock Box** in red or **Cleared** in green.
+    The badge comes from `dynamicProperties` on `jira:issueContext`, which reads the `prooflock` issue property.
+12. **JQL functions.**
+    In Jira issue search, run `issue in prooflockBlocked()` to list every blocked proof.
+    Run `issue in prooflockTampered()` to list every proof with a tamper freeze or a broken SHA-256 audit chain.
+    Both functions also accept `not in`.
+    They scan only the projects you can browse, and they drop issues that issue security hides from you.
 
 ## Connect an MCP client
 
@@ -127,18 +136,18 @@ npm install
 npm test
 ```
 
-Expected result: `# tests 128` and `# pass 128`.
+Expected result: `# tests 132` and `# pass 132`.
 CI (`.github/workflows/ci.yml`) runs the same tests, the Custom UI build, and a zero-egress check of `manifest.yml`.
 
 | Suite | Tests |
 | :--- | ---: |
-| `test/prooflock.test.mjs` (backend, two-phase gate, audit chain, Separation of Duties, certificate, radar, Lock Box templates, guideline impact, Teamwork Graph fallback) | 65 |
+| `test/prooflock.test.mjs` (backend, two-phase gate, audit chain, Separation of Duties, certificate, radar, Lock Box templates, guideline impact, Teamwork Graph fallback, JQL functions, sidebar badge) | 69 |
 | `test/adobe-uxp-plugin.test.mjs` | 20 |
 | `test/figma-plugin.test.mjs` | 14 |
 | `static/light-table/test/engines.test.mjs` (pixel diff, +/-2px alignment) | 12 |
 | `test/rovo-mcp-skill.test.mjs` (Rovo agent, 6 MCP tool contracts, skill, zero-egress manifest) | 9 |
 | `test/pdf-multipage.test.mjs` | 1 |
-| **Total** | **128** |
+| **Total** | **132** |
 
 ## Known platform behaviour
 
@@ -151,7 +160,7 @@ CI (`.github/workflows/ci.yml`) runs the same tests, the Custom UI build, and a 
 
 ## Honest boundaries
 
-Raster PNG files with no text layer get no OCR.
-For these files, the brand audit uses pasted copy.
+Raster PNG files with no text layer are read by in-browser WASM OCR.
+The OCR engine runs in the Custom UI, so no image leaves the browser and the app keeps zero egress.
 The paraphrase layer is a fixed list of deterministic rules, not a language model.
 Slack, Microsoft Teams, and Google Chat alerts come from your own Jira Automation rules, not from PROOFLOCK.
