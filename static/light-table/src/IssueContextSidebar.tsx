@@ -55,7 +55,7 @@ export default function IssueContextSidebar({
                 {z.violated ? <TriangleAlert size={13} strokeWidth={2} /> : <Lock size={13} strokeWidth={2} />}
               </span>
               <span className="sidebar-row-label">{z.label}</span>
-              <span className={`drift ${z.violated ? 'danger' : ''}`}>{z.driftPct.toFixed(1)}%</span>
+              <span className={`drift ${z.violated ? 'danger' : ''}`}>{Number(z.driftPct ?? 0).toFixed(1)}%</span>
               {z.linkedIssueKey && (
                 <div className="sidebar-row-link">
                   <LinkedIssueBadge linkedKey={z.linkedIssueKey} linkedIssues={state.linkedIssues} />

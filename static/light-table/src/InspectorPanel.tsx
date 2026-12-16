@@ -89,6 +89,7 @@ interface InspectorPanelProps {
   onSaveLockBoxTemplate?: (name: string) => Promise<boolean>;
   onApplyLockBoxTemplate?: (template: LockBoxTemplate) => void;
   onDownloadProofImage?: () => void;
+  onDownloadVerificationBundle?: () => void;
 }
 
 /** Right-hand Light-Table inspector: Publish Gate, Campaign Context, Visual Preflight, Lock Boxes, Pins, and Audit trail. */
@@ -104,7 +105,7 @@ export default function InspectorPanel({
   verifyingChain = false,
   tamperFrozen = false,
   runningTamperDrill = false,
-  strictSod = false,
+  strictSod = true,
   savingSod = false,
   selectedZoneId,
   selectedPinId,
@@ -136,7 +137,8 @@ export default function InspectorPanel({
   onLoadLockBoxTemplates,
   onSaveLockBoxTemplate,
   onApplyLockBoxTemplate,
-  onDownloadProofImage
+  onDownloadProofImage,
+  onDownloadVerificationBundle
 }: InspectorPanelProps) {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pastedCopy, setPastedCopy] = useState('');
@@ -239,6 +241,17 @@ export default function InspectorPanel({
               >
                 {commandCopied ? 'Copied' : 'Copy command'}
               </Button>
+              {onDownloadVerificationBundle && (
+                <Button
+                  size="compact-xs"
+                  variant="subtle"
+                  color="gray"
+                  leftSection={<Download size={12} strokeWidth={2} />}
+                  onClick={onDownloadVerificationBundle}
+                >
+                  Download proof-cert.json
+                </Button>
+              )}
               {onDownloadProofImage && (
                 <Button
                   size="compact-xs"
@@ -270,7 +283,7 @@ export default function InspectorPanel({
             </Button>
           )}
         </h3>
-        {twgDegraded && <TeamworkGraphDegradedBadge />}
+        {twgDegraded && <TeamworkGraphDegradedBadge reason={campaignContext?.reason} />}
         <div className="card">
           <dl className="context-list">
             <div>
@@ -563,7 +576,7 @@ export default function InspectorPanel({
                   </Tooltip>
                 </div>
                 <div className="meta">
-                  Drift <span className={`num ${z.violated ? 'danger' : ''}`}>{z.driftPct.toFixed(2)}%</span> of{' '}
+                  Drift <span className={`num ${z.violated ? 'danger' : ''}`}>{Number(z.driftPct ?? 0).toFixed(2)}%</span> of{' '}
                   {z.tolerancePct}% allowed · {z.owner}
                 </div>
                 {z.linkedIssueKey && (

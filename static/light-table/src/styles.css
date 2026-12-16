@@ -226,6 +226,16 @@ body,
   color: var(--lozenge-done-text);
 }
 
+.lozenge.tone-danger {
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.lozenge.tone-warning {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
 /* Publish gate badge (the only place green/red appear in chrome) */
 .gate-badge {
   display: inline-flex;

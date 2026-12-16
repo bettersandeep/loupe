@@ -42,6 +42,7 @@ import {
 import type {
   AuditChainStatus,
   AuditEntry,
+  CampaignContext,
   FreezeZone,
   JiraTransition,
   LinkedIssueInfo,
@@ -50,7 +51,8 @@ import type {
   ProofAttachment,
   ProofPin,
   ProofRecord,
-  ProofStateResponse
+  ProofStateResponse,
+  TeamworkGraphStatus
 } from './types';
 import {
   analyzeImageVisualPreflight,
@@ -247,24 +249,24 @@ function getGatedActiveId(res: ProofStateResponse | null): string | null {
 const SELF_APPROVAL_BLOCKED_MSG =
   'Strict separation of duties is on. You uploaded this proof, so another reviewer must export the certificate.';
 
-/** Mirrors the backend rule: under strict SoD, the uploader cannot export (approve) their own proof. */
+/** Mirrors the backend rule: under strict SoD (default true), the uploader cannot export (approve) their own proof. */
 function isSelfApprovalBlocked(res: ProofStateResponse): boolean {
-  const strictSod = Boolean(res.strictSod ?? res.record?.strictSod);
+  const strictSod = (res.strictSod ?? res.record?.strictSod) !== false;
   return strictSod && Boolean(res.selfApprovalWarning);
 }
 
 /**
- * Stages large base64/data-URI payloads in 240k-char chunks via `stageUploadChunk`
- * to stay comfortably under Forge bridge payload limits.
+ * Stages large base64/data-URI payloads in 180k-char chunks via `stageUploadChunk`
+ * to stay safely under Forge KVS 240 KiB value limits and bridge payload limits.
  */
 async function stagePayloadIfLarge(
   issueKey: string,
   payloadStr: string
 ): Promise<{ direct: string } | { uploadId: string; totalChunks: number }> {
-  if (payloadStr.length <= 260_000) {
+  if (payloadStr.length <= 180_000) {
     return { direct: payloadStr };
   }
-  const chunkSize = 240_000;
+  const chunkSize = 180_000;
   const totalChunks = Math.ceil(payloadStr.length / chunkSize);
   const uploadId = `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
@@ -306,7 +308,7 @@ function freezeEvalSig(
 }
 
 interface ContextInfo {
-  moduleType: string;
+  moduleType: string | null;
   moduleKey?: string | null;
   extension?: { type?: string | null } | null;
   issueKey: string | null;
@@ -324,18 +326,32 @@ function isConfluenceMacroContext(ctx: ContextInfo | null | undefined): boolean 
 
 /** Module key of the jira:dashboardGadget in manifest.yml. */
 const COMPLIANCE_RADAR_MODULE_KEY = 'prooflock-compliance-radar';
+const FORGE_CONTEXT_TIMEOUT_MS = 3000;
 
 function isComplianceRadarContext(ctx: ContextInfo | null | undefined): boolean {
-  return Boolean(ctx && ctx.moduleKey === COMPLIANCE_RADAR_MODULE_KEY);
+  return Boolean(
+    ctx &&
+      (ctx.moduleKey === COMPLIANCE_RADAR_MODULE_KEY ||
+        ctx.moduleType === 'jira:dashboardGadget' ||
+        ctx.extension?.type === 'jira:dashboardGadget')
+  );
 }
 
-/** Reads the Forge module key from the host. Returns null when the host does not answer. */
+/** Reads the Forge module key from the host with a 3-second timeout so boot never hangs. */
 async function readForgeModuleKey(): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const context = await forgeView.getContext();
+    const context = await Promise.race([
+      forgeView.getContext(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), FORGE_CONTEXT_TIMEOUT_MS);
+      })
+    ]);
     return typeof context?.moduleKey === 'string' ? context.moduleKey : null;
   } catch {
     return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -382,6 +398,7 @@ export default function App() {
   const activeLoadIdRef = useRef<number>(0);
   const activeQueueLoadIdRef = useRef<number>(0);
   const activeTransitionLoadIdRef = useRef<number>(0);
+  const activeCampaignLoadIdRef = useRef<number>(0);
   const evalSeqRef = useRef<number>(0);
   const mutationQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
   const lastEvalSig = useRef<string>('');
@@ -582,11 +599,14 @@ export default function App() {
             throw new Error(saved.error || 'Could not save proof changes.');
           }
           if (saved?.record) {
+            const nextCert = saved.record.approvedAt ? stateRef.current?.certificate : null;
             if (stateRef.current && stateRef.current.issueKey === issueKey) {
-              stateRef.current = { ...stateRef.current, record: saved.record };
+              stateRef.current = { ...stateRef.current, record: saved.record, certificate: nextCert };
             }
             setState((prev) =>
-              prev && prev.issueKey === issueKey ? { ...prev, record: saved.record! } : prev
+              prev && prev.issueKey === issueKey
+                ? { ...prev, record: saved.record!, certificate: saved.record!.approvedAt ? prev.certificate : null }
+                : prev
             );
             return saved.record;
           }
@@ -616,9 +636,64 @@ export default function App() {
     }
   }, []);
 
+  const loadCampaignContext = useCallback(async (issueKey: string) => {
+    const reqId = ++activeCampaignLoadIdRef.current;
+    try {
+      const res = (await invoke('getCampaignContext', { issueKey })) as CampaignContext & {
+        status?: 'live' | 'degraded';
+        twgStatus?: TeamworkGraphStatus;
+        reason?: string | null;
+      };
+      if (reqId !== activeCampaignLoadIdRef.current || activeIssueKeyRef.current !== issueKey) return;
+      if (!res || typeof res !== 'object') return;
+      const derivedTwgStatus: TeamworkGraphStatus =
+        res.twgStatus === 'ok' || res.twgStatus === 'degraded'
+          ? res.twgStatus
+          : res.status === 'live'
+            ? 'ok'
+            : 'degraded';
+      const normalizedContext: CampaignContext = {
+        epic: res.epic ?? null,
+        reviewers: Array.isArray(res.reviewers) ? res.reviewers : [],
+        brandGuide: res.brandGuide ?? null,
+        twgStatus: derivedTwgStatus,
+        status: res.status,
+        reason: res.reason ?? null
+      };
+      if (stateRef.current && stateRef.current.issueKey === issueKey) {
+        stateRef.current = {
+          ...stateRef.current,
+          campaignContext: normalizedContext,
+          twgStatus: derivedTwgStatus
+        };
+      }
+      setState((prev) =>
+        prev && prev.issueKey === issueKey
+          ? {
+              ...prev,
+              campaignContext: normalizedContext,
+              twgStatus: derivedTwgStatus
+            }
+          : prev
+      );
+    } catch {
+      if (reqId !== activeCampaignLoadIdRef.current || activeIssueKeyRef.current !== issueKey) return;
+      // Preserve an existing campaignContext (such as the web playground shim) if getCampaignContext fails.
+      if (stateRef.current && stateRef.current.issueKey === issueKey && !stateRef.current.campaignContext) {
+        stateRef.current = { ...stateRef.current, twgStatus: 'degraded' };
+        setState((prev) =>
+          prev && prev.issueKey === issueKey && !prev.campaignContext
+            ? { ...prev, twgStatus: 'degraded' }
+            : prev
+        );
+      }
+    }
+  }, []);
+
   const loadIssueState = useCallback(
     async (issueKey: string) => {
       const loadId = ++activeLoadIdRef.current;
+      activeIssueKeyRef.current = issueKey;
       setLoading(true);
       setLoadError(null);
       setGateBlockBanner(null);
@@ -632,6 +707,7 @@ export default function App() {
         stateRef.current = res;
         setState(res);
         void loadTransitions(issueKey);
+        void loadCampaignContext(issueKey);
       } catch (err: unknown) {
         if (loadId !== activeLoadIdRef.current) return;
         const msg = formatError(err);
@@ -643,7 +719,7 @@ export default function App() {
         }
       }
     },
-    [showToast, loadTransitions]
+    [showToast, loadTransitions, loadCampaignContext]
   );
 
   const loadProjectQueue = useCallback(
@@ -684,7 +760,11 @@ export default function App() {
           setLoading(false);
           return;
         }
-        const ctx = (await invoke('getContextInfo')) as ContextInfo;
+        const rawCtx = (await invoke('getContextInfo')) as ContextInfo;
+        const ctx: ContextInfo = {
+          ...rawCtx,
+          moduleKey: rawCtx?.moduleKey ?? moduleKey
+        };
         setContextInfo(ctx);
         if (isConfluenceMacroContext(ctx) || isComplianceRadarContext(ctx)) {
           setLoading(false);
@@ -1340,14 +1420,36 @@ export default function App() {
         return;
       }
       if (res?.issueKey) {
+        const isSameIssue = stateRef.current?.issueKey === res.issueKey;
+        const mergeSeeded = (prev: ProofStateResponse | null): ProofStateResponse => {
+          const base = prev && prev.issueKey === res.issueKey ? prev : null;
+          return {
+            ...(base || {}),
+            ...res,
+            latestAttachmentId:
+              res.latestAttachmentId ?? res.record?.activeAttachmentId ?? base?.latestAttachmentId ?? null,
+            currentUserName: res.currentUserName ?? base?.currentUserName,
+            strictSod: res.strictSod ?? base?.strictSod ?? true,
+            selfApprovalWarning: res.selfApprovalWarning ?? base?.selfApprovalWarning,
+            auditChain: res.auditChain ?? base?.auditChain,
+            certificate: res.certificate ?? null,
+            tamperFrozen: Boolean(res.tamperFrozen ?? res.record?.tamperFrozen),
+            linkedIssues: res.linkedIssues ?? (isSameIssue ? base?.linkedIssues : undefined),
+            campaignContext: res.campaignContext ?? base?.campaignContext ?? null,
+            twgStatus: res.twgStatus ?? base?.twgStatus
+          };
+        };
+        activeIssueKeyRef.current = res.issueKey;
+        const nextState = mergeSeeded(stateRef.current);
         setSelectedIssueKey(res.issueKey);
         setViewingAttachmentId(null);
         lastEvalSig.current = '';
-        stateRef.current = res;
-        setState(res);
+        stateRef.current = nextState;
+        setState(mergeSeeded);
         setLoadError(null);
         setGateBlockBanner(null);
         void loadTransitions(res.issueKey);
+        void loadCampaignContext(res.issueKey);
         showToast(`Seeded the golden demo on ${res.issueKey}.`, 'success');
       }
     } catch (err: unknown) {
@@ -1374,20 +1476,24 @@ export default function App() {
         setViewingAttachmentId(null);
         lastEvalSig.current = '';
         setDiffUri(null);
+        const mergeV3 = (prev: ProofStateResponse): ProofStateResponse => ({
+          ...prev,
+          ...res,
+          latestAttachmentId: res.latestAttachmentId ?? res.record?.activeAttachmentId ?? prev.latestAttachmentId,
+          currentUserName: res.currentUserName ?? prev.currentUserName,
+          strictSod: res.strictSod ?? prev.strictSod ?? true,
+          selfApprovalWarning: res.selfApprovalWarning ?? prev.selfApprovalWarning,
+          auditChain: res.auditChain ?? prev.auditChain,
+          certificate: res.certificate ?? null,
+          tamperFrozen: Boolean(res.tamperFrozen ?? res.record?.tamperFrozen),
+          linkedIssues: res.linkedIssues ?? prev.linkedIssues,
+          campaignContext: res.campaignContext ?? prev.campaignContext,
+          twgStatus: res.twgStatus ?? prev.twgStatus
+        });
         if (stateRef.current && stateRef.current.issueKey === issueKey) {
-          stateRef.current = {
-            ...res,
-            linkedIssues: res.linkedIssues || stateRef.current.linkedIssues
-          };
+          stateRef.current = mergeV3(stateRef.current);
         }
-        setState((prev) =>
-          prev && prev.issueKey === issueKey
-            ? {
-                ...res,
-                linkedIssues: res.linkedIssues || prev.linkedIssues
-              }
-            : prev
-        );
+        setState((prev) => (prev && prev.issueKey === issueKey ? mergeV3(prev) : prev));
         showToast('Uploaded v3 fix. Verifying Lock Boxes…', 'success');
       });
     } catch (err: unknown) {
@@ -1768,13 +1874,26 @@ export default function App() {
               totalChunks: staged.totalChunks,
               sha256: certPreview.sha256
             }
-      )) as { ok?: boolean; error?: string; record?: ProofRecord };
+      )) as { ok?: boolean; error?: string; record?: ProofRecord; certificate?: any };
       if (res?.ok === false) {
         throw new Error(res.error || 'Could not attach certificate.');
       }
-      if (res?.record) {
+      if (res?.record || res?.certificate !== undefined) {
+        if (stateRef.current && stateRef.current.issueKey === targetIssueKey) {
+          stateRef.current = {
+            ...stateRef.current,
+            record: res.record || stateRef.current.record,
+            certificate: res.certificate ?? stateRef.current.certificate
+          };
+        }
         setState((prev) =>
-          prev && prev.issueKey === targetIssueKey ? { ...prev, record: res.record! } : prev
+          prev && prev.issueKey === targetIssueKey
+            ? {
+                ...prev,
+                record: res.record || prev.record,
+                certificate: res.certificate ?? prev.certificate
+              }
+            : prev
         );
       }
       showToast(`Attached the ProofLock certificate to ${targetIssueKey}.`, 'success');
@@ -1807,46 +1926,17 @@ export default function App() {
     downloadDataUri('proof.png', uri);
   };
 
-  /** Saves proof-cert.json: the approved SHA-256, the gate result, the Lock Boxes, and the hash-chained audit log. */
+  /** Saves proof-cert.json: the exact Ed25519-signed { payload, signature, auditTrail } bundle from the backend. */
   const handleDownloadVerificationBundle = () => {
     if (!state) return;
-    const record = state.record;
-    if (!record.approvedSha256) {
-      showToast('Attach the certificate first. The bundle needs the approved SHA-256.', 'info');
+    if (!state.certificate || !state.certificate.payload || !state.certificate.signature) {
+      showToast(
+        'No signed verification certificate is available yet. Attach the certificate to Jira first to generate the Ed25519-signed bundle.',
+        'error'
+      );
       return;
     }
-    const gatedAtt = state.attachments.find((a) => a.id === gatedActiveId);
-    const lockBoxes = [];
-    for (const z of record.freezeZones || []) {
-      lockBoxes.push({
-        id: z.id,
-        label: z.label,
-        owner: z.owner,
-        page: z.page || 1,
-        xPct: z.xPct,
-        yPct: z.yPct,
-        wPct: z.wPct,
-        hPct: z.hPct,
-        tolerancePct: z.tolerancePct,
-        driftPct: z.driftPct,
-        violated: z.violated
-      });
-    }
-    downloadJsonFile('proof-cert.json', {
-      format: 'prooflock-verification-bundle',
-      version: 1,
-      issueKey: state.issueKey,
-      proofFilename: gatedAtt?.filename || 'proof.png',
-      proofAttachmentId: gatedActiveId,
-      sha256: record.approvedSha256,
-      approvedAt: record.approvedAt ?? null,
-      approvedBy: record.approvedBy ?? null,
-      gate: record.gate,
-      lockBoxes,
-      auditChain: state.auditChain ?? null,
-      auditLog: record.auditLog || [],
-      verifyCommand: VERIFY_COMMAND
-    });
+    downloadJsonFile('proof-cert.json', state.certificate);
   };
 
   const handleLoadLockBoxTemplates = async () => {
@@ -1915,10 +2005,15 @@ export default function App() {
         if (res?.record) {
           // New Lock Boxes must be diffed against the latest version before the gate can clear.
           lastEvalSig.current = '';
+          const nextCert = res.record.approvedAt ? stateRef.current?.certificate : null;
           if (stateRef.current && stateRef.current.issueKey === issueKey) {
-            stateRef.current = { ...stateRef.current, record: res.record };
+            stateRef.current = { ...stateRef.current, record: res.record, certificate: nextCert };
           }
-          setState((prev) => (prev && prev.issueKey === issueKey ? { ...prev, record: res.record! } : prev));
+          setState((prev) =>
+            prev && prev.issueKey === issueKey
+              ? { ...prev, record: res.record!, certificate: res.record!.approvedAt ? prev.certificate : null }
+              : prev
+          );
         }
         showToast(`Applied the "${template.name}" Lock Box template.`, 'success');
       });
@@ -2504,7 +2599,7 @@ export default function App() {
       keyTag: `zone:${zone.id}`,
       payload: { freezeZoneId: zone.id },
       summary: `Fix Lock Box violation: ${zone.label}`,
-      description: `PROOFLOCK detected ${zone.driftPct.toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Lock Box "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`,
+      description: `PROOFLOCK detected ${Number(zone.driftPct ?? 0).toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Lock Box "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`,
       successNoun: 'linked fix ticket',
       errorPrefix: 'Create fix ticket failed'
     });
@@ -2797,7 +2892,7 @@ export default function App() {
               </span>
             </Tooltip>
           )}
-          {attachments.length > 0 && record?.approvedSha256 && (
+          {attachments.length > 0 && (record?.approvedSha256 || state?.certificate) && (
             <Tooltip label={`Verify offline with: ${VERIFY_COMMAND}`} withArrow>
               <Button
                 size="xs"
@@ -3129,7 +3224,7 @@ export default function App() {
                           title={
                             canEdit
                               ? 'Drag to move. Drag the corner handle to resize.'
-                              : `${z.label}: ${z.driftPct.toFixed(1)}% drift (max ${z.tolerancePct}%)`
+                              : `${z.label}: ${Number(z.driftPct ?? 0).toFixed(1)}% drift (max ${z.tolerancePct}%)`
                           }
                           onMouseDown={(e) => startBoxEdit(e, z, 'move')}
                           onClick={(e) => {
@@ -3142,7 +3237,7 @@ export default function App() {
                           <div className="freeze-tag">
                             {z.violated ? <TriangleAlert size={11} strokeWidth={2.25} /> : <Lock size={11} strokeWidth={2.25} />}
                             <span className="freeze-tag-label">{z.label}</span>
-                            <span className="freeze-tag-num">{z.driftPct.toFixed(1)}%</span>
+                            <span className="freeze-tag-num">{Number(z.driftPct ?? 0).toFixed(1)}%</span>
                             {z.linkedIssueKey && <span className="freeze-tag-num">{z.linkedIssueKey}</span>}
                           </div>
                           {canEdit && (
@@ -3303,7 +3398,7 @@ export default function App() {
             verifyingChain={verifyingChain}
             tamperFrozen={Boolean(state?.tamperFrozen ?? record?.tamperFrozen)}
             runningTamperDrill={runningTamperDrill}
-            strictSod={Boolean(state?.strictSod ?? record?.strictSod)}
+            strictSod={(state?.strictSod ?? record?.strictSod) !== false}
             savingSod={savingSod}
             selectedZoneId={selectedZoneId}
             selectedPinId={selectedPinId}
@@ -3336,6 +3431,7 @@ export default function App() {
             onSaveLockBoxTemplate={handleSaveLockBoxTemplate}
             onApplyLockBoxTemplate={(template) => void handleApplyLockBoxTemplate(template)}
             onDownloadProofImage={handleDownloadProofImage}
+            onDownloadVerificationBundle={handleDownloadVerificationBundle}
           />
         </div>
       )}

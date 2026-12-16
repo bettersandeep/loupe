@@ -207,7 +207,9 @@ export function validateFreezeZones(zones) {
       ...z,
       id: z.id.trim().slice(0, 120),
       label: z.label.trim().slice(0, 160),
-      page
+      page,
+      driftPct: Number.isFinite(Number(z.driftPct)) ? Number(z.driftPct) : 0,
+      violated: Boolean(z.violated)
     };
     if (z.evaluatedAttachmentId !== undefined) {
       normalized.evaluatedAttachmentId =
@@ -902,6 +904,10 @@ export function buildCertificatePayload(issueKey, record, { strictSod, issuedAt 
       violated: Boolean(zone.violated)
     });
   }
+  const auditChainHead = record.auditLog?.[0]?.entryHash || null;
+  const verifiableAuditTrail = auditChainHead
+    ? certificateAuditTrail(record.auditLog, auditChainHead)
+    : [];
   return {
     format: CERTIFICATE_FORMAT,
     issueKey,
@@ -913,8 +919,8 @@ export function buildCertificatePayload(issueKey, record, { strictSod, issuedAt 
       openBlockerPinIds: inputs.openBlockerPinIds,
       auditHeadHash: record.approvedAuditHead
     },
-    auditChainHead: record.auditLog?.[0]?.entryHash || null,
-    auditChainCount: (record.auditLog || []).length,
+    auditChainHead,
+    auditChainCount: verifiableAuditTrail.length,
     lockBoxResults,
     approvedAt: record.approvedAt,
     approvedBy: record.approvedBy,
@@ -937,10 +943,21 @@ export function signCertificatePayload(payload, privateKeyPem) {
 
 export function verifyCertificateSignature(certificate) {
   try {
+    if (!certificate?.payload || !certificate?.signature) return false;
+    if (certificate.signature.algorithm !== 'Ed25519') return false;
+    if (
+      typeof certificate.signature.publicKeyPem !== 'string' ||
+      typeof certificate.signature.value !== 'string' ||
+      certificate.signature.value.length === 0
+    ) {
+      return false;
+    }
+    const keyObj = crypto.createPublicKey(certificate.signature.publicKeyPem);
+    if (keyObj.asymmetricKeyType !== 'ed25519') return false;
     return crypto.verify(
       null,
       Buffer.from(canonicalJson(certificate.payload), 'utf8'),
-      certificate.signature.publicKeyPem,
+      keyObj,
       Buffer.from(certificate.signature.value, 'base64')
     );
   } catch {

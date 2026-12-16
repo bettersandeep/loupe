@@ -122,9 +122,20 @@ export function formatError(err: unknown): string {
   return String(err);
 }
 
-export function getStatusTone(status?: string, statusCategory?: string): 'done' | 'progress' | 'todo' {
+export function getStatusTone(
+  status?: string,
+  statusCategory?: string
+): 'danger' | 'warning' | 'done' | 'progress' | 'todo' {
   const cat = (statusCategory || '').toLowerCase();
   const s = (status || '').toLowerCase();
+  // Non-compliant, blocked, violated, or tampered statuses must render as danger/warning,
+  // even if the label also mentions "approved" (e.g. "Approved (now non-compliant)").
+  if (/non[- ]?compliant|blocked|violat|tamper|reject|fail|frozen/.test(s)) {
+    return 'danger';
+  }
+  if (/re-?audit|pending|warn|degraded/.test(s)) {
+    return 'warning';
+  }
   if (cat === 'done' || /done|approved|published|closed|resolved|complete/.test(s)) {
     return 'done';
   }
@@ -161,11 +172,14 @@ export function GateBadge({ allowed, children }: { allowed: boolean; children: R
 }
 
 /** Honest notice that campaign data came from the Jira/Confluence REST fallback, not Teamwork Graph. */
-export function TeamworkGraphDegradedBadge() {
+export function TeamworkGraphDegradedBadge({ reason }: { reason?: string | null } = {}) {
   return (
     <span
       className="twg-badge"
-      title="Teamwork Graph did not answer, so ProofLock read the campaign data from the Jira and Confluence REST APIs."
+      title={
+        reason ||
+        'Teamwork Graph did not answer, so ProofLock read the campaign data from the Jira and Confluence REST APIs.'
+      }
     >
       <Info size={11} strokeWidth={2} />
       Teamwork Graph degraded - using Jira/Confluence REST fallback

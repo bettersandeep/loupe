@@ -523,16 +523,44 @@ export async function saveProofRecord(issueKey, record, { useApp = false, projec
   return record;
 }
 
-// Decodes the HTML entities that Confluence storage format uses for plain text.
-// &amp; is decoded last, so "&amp;lt;" becomes the text "&lt;" and not "<".
+const NAMED_HTML_ENTITIES = {
+  nbsp: ' ',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&'
+};
+
+// Decodes named and numeric HTML entities that Confluence storage format uses for plain text.
+// Uses a single pass so "&amp;lt;" becomes "&lt;" and never double-decodes into "<".
 export function decodeHtmlEntities(text) {
-  return String(text || '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, '&');
+  return String(text || '').replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, (match, hex, dec, named) => {
+    if (hex) {
+      const code = Number.parseInt(hex, 16);
+      if (Number.isInteger(code) && code > 0 && code <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return match;
+        }
+      }
+      return match;
+    }
+    if (dec) {
+      const code = Number.parseInt(dec, 10);
+      if (Number.isInteger(code) && code > 0 && code <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return match;
+        }
+      }
+      return match;
+    }
+    const key = named.toLowerCase();
+    return Object.hasOwn(NAMED_HTML_ENTITIES, key) ? NAMED_HTML_ENTITIES[key] : match;
+  });
 }
 
 // The exact seeded page title wins. The keyword search over recent pages is only a fallback,
@@ -597,8 +625,10 @@ export async function fetchConfluenceBrandGuidelines() {
 
     const bannedTerms = [];
     const seenBanned = new Set();
-    collectTerms(/BANNED\s*:\s*([^\n.;]+)/gi, bannedTerms, seenBanned);
-    collectTerms(/^\s*[-*•]\s*\b(?:ban|avoid|do\s+not\s+use)\b\s*:?\s+([^\n.;]+)/gim, bannedTerms, seenBanned);
+    // Stop at newlines, semicolons, or sentence-ending periods (followed by whitespace or end-of-line),
+    // while keeping decimal points inside prices or percentages (e.g. $49.99, .99, 19.99%).
+    collectTerms(/BANNED\s*:\s*((?:[^\n.;]|\.(?!\s|$))+)/gi, bannedTerms, seenBanned);
+    collectTerms(/^\s*[-*•]\s*\b(?:ban|avoid|do\s+not\s+use)\b\s*:?\s+((?:[^\n.;]|\.(?!\s|$))+)/gim, bannedTerms, seenBanned);
     const extraBannedTerms = bannedTerms.filter((t) => !defaultBannedRx.test(t));
     if (extraBannedTerms.length > 0) {
       dynamicRules.push({
@@ -613,7 +643,7 @@ export async function fetchConfluenceBrandGuidelines() {
 
     const mandatoryTerms = [];
     const seenMandatory = new Set();
-    collectTerms(/MANDATORY\s*:\s*([^\n.;]+)/gi, mandatoryTerms, seenMandatory);
+    collectTerms(/MANDATORY\s*:\s*((?:[^\n.;]|\.(?!\s|$))+)/gi, mandatoryTerms, seenMandatory);
     if (mandatoryTerms.length > 0) {
       dynamicRules.push({
         id: 'rule-confluence-mandatory',
@@ -631,7 +661,7 @@ export async function fetchConfluenceBrandGuidelines() {
 
     const retiredPrices = [];
     const seenRetired = new Set();
-    collectTerms(/RETIRED_PRICE\s*:\s*([^\n.;]+)/gi, retiredPrices, seenRetired);
+    collectTerms(/RETIRED_PRICE\s*:\s*((?:[^\n.;]|\.(?!\s|$))+)/gi, retiredPrices, seenRetired);
     if (retiredPrices.length > 0) {
       dynamicRules.push({
         id: 'rule-confluence-retired-price',
@@ -877,16 +907,54 @@ export async function getGuidelineImpact(projectKey) {
         matchedText: finding.matchedText
       });
     }
+    const approved = Boolean(record.approvedAt);
+    const gateAllowed = Boolean(record.gate.allowed);
+    const status = approved
+      ? 'Approved (now non-compliant)'
+      : gateAllowed
+        ? 'Needs re-audit'
+        : 'Gate blocked';
     affected.push({
       issueKey: record.issueKey,
-      summary: record.issueKey,
-      approved: Boolean(record.approvedAt),
-      publishAllowed: record.gate.allowed,
-      gateAllowed: record.gate.allowed,
-      status: record.approvedAt ? 'Approved (now non-compliant)' : 'Blocked',
+      summary: '',
+      approved,
+      publishAllowed: gateAllowed,
+      gateAllowed,
+      status,
       reason: violatedClauses.map((c) => c.ruleName).join('; '),
       violatedClauses
     });
+  }
+
+  // Enrich affected items with real Jira summaries when readable, without failing the impact report.
+  if (affected.length > 0) {
+    try {
+      const safeKeys = affected
+        .map((item) => item.issueKey)
+        .filter((k) => ISSUE_KEY_RX.test(String(k || '')))
+        .slice(0, 100);
+      if (safeKeys.length > 0) {
+        const jql = `key in (${safeKeys.join(',')})`;
+        const res = await api.asUser().requestJira(
+          route`/rest/api/3/search/jql?jql=${jql}&fields=summary&maxResults=100`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const summaryByKey = new Map();
+          for (const iss of data?.issues || []) {
+            if (iss?.key && typeof iss.fields?.summary === 'string' && iss.fields.summary.trim()) {
+              summaryByKey.set(iss.key, iss.fields.summary.trim());
+            }
+          }
+          for (const item of affected) {
+            const jiraSummary = summaryByKey.get(item.issueKey);
+            if (jiraSummary) item.summary = jiraSummary;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('getGuidelineImpact summary enrichment skipped:', err?.message || err);
+    }
   }
 
   return {
@@ -912,7 +980,9 @@ function countProofRevisions(record) {
 
 // Executive Compliance Radar: portfolio counts across the given projects.
 export async function getComplianceRadar(projectKeys) {
+  const generatedAt = new Date().toISOString();
   const projectBreakdown = [];
+  const projects = [];
   const clauseCounts = new Map();
   const totals = { totalProofs: 0, blockedCount: 0, clearedCount: 0, tamperedCount: 0 };
   let revisionSum = 0;
@@ -920,6 +990,9 @@ export async function getComplianceRadar(projectKeys) {
   for (const projectKey of projectKeys) {
     const records = await loadProjectProofRecords(projectKey);
     const row = { projectKey, totalProofs: 0, blockedCount: 0, clearedCount: 0, tamperedCount: 0 };
+    let projectRevisionSum = 0;
+    const projectIssues = [];
+
     for (const record of records) {
       row.totalProofs += 1;
       if (record.gate.allowed) {
@@ -927,7 +1000,9 @@ export async function getComplianceRadar(projectKeys) {
       } else {
         row.blockedCount += 1;
       }
-      if (record.tamperFrozen === true || !verifyRecordAuditChain(record).valid) {
+      const chain = verifyRecordAuditChain(record);
+      const tampered = record.tamperFrozen === true || !chain.valid;
+      if (tampered) {
         row.tamperedCount += 1;
       }
       for (const pin of record.pins || []) {
@@ -942,10 +1017,45 @@ export async function getComplianceRadar(projectKeys) {
           clauseCounts.set(clause, (clauseCounts.get(clause) || 0) + 1);
         }
       }
-      revisionSum += countProofRevisions(record);
+      const revisions = countProofRevisions(record);
+      projectRevisionSum += revisions;
+      revisionSum += revisions;
+      projectIssues.push({
+        issueKey: record.issueKey,
+        gateAllowed: Boolean(record.gate?.allowed),
+        gateSummary: record.gate?.summary || '',
+        tampered,
+        revisions,
+        approvedAt: record.approvedAt || null,
+        approvedBy: record.approvedBy || null,
+        approvedSha256: record.approvedSha256 || null,
+        auditChainHead: record.auditLog?.[0]?.entryHash || null,
+        auditChainValid: chain.valid,
+        auditChainCount: chain.count
+      });
     }
     if (row.totalProofs === 0) continue;
+    const projectMeanRevisions = Number((projectRevisionSum / row.totalProofs).toFixed(2));
     projectBreakdown.push(row);
+    projects.push({
+      ...row,
+      proofCount: row.totalProofs,
+      meanRevisions: projectMeanRevisions,
+      auditPack: {
+        format: 'prooflock-audit-pack',
+        version: 1,
+        projectKey,
+        generatedAt,
+        totals: {
+          totalProofs: row.totalProofs,
+          blockedCount: row.blockedCount,
+          clearedCount: row.clearedCount,
+          tamperedCount: row.tamperedCount,
+          meanRevisions: projectMeanRevisions
+        },
+        issues: projectIssues
+      }
+    });
     totals.totalProofs += row.totalProofs;
     totals.blockedCount += row.blockedCount;
     totals.clearedCount += row.clearedCount;
@@ -958,14 +1068,9 @@ export async function getComplianceRadar(projectKeys) {
     .map(([clause, count]) => ({ clause, count }));
 
   const meanRevisions = totals.totalProofs > 0 ? Number((revisionSum / totals.totalProofs).toFixed(2)) : 0;
-  const projects = projectBreakdown.map((row) => ({
-    ...row,
-    proofCount: row.totalProofs,
-    meanRevisions
-  }));
 
   return {
-    generatedAt: new Date().toISOString(),
+    generatedAt,
     ...totals,
     kpis: {
       blockedProofs: totals.blockedCount,
@@ -986,7 +1091,17 @@ export async function listLockBoxTemplates(projectKey) {
     throw new Error('A valid projectKey is required.');
   }
   const stored = await kvs.get(LOCK_BOX_TEMPLATES_KEY(key));
-  return Array.isArray(stored?.templates) ? stored.templates : [];
+  const list = Array.isArray(stored?.templates) ? stored.templates : [];
+  return list.map((t) => {
+    const zones = Array.isArray(t?.zones) ? t.zones : [];
+    return {
+      ...t,
+      zones,
+      zoneCount: zones.length,
+      createdBy: t?.createdBy || t?.updatedBy || 'Jira User',
+      createdAt: t?.createdAt || t?.updatedAt || null
+    };
+  });
 }
 
 // Saves a named, reusable set of Lock Boxes for a project. Saving the same name again replaces it.
@@ -1021,12 +1136,16 @@ export async function saveLockBoxTemplate(projectKey, { name, zones }, { actor =
 
   const templates = await listLockBoxTemplates(key);
   const sameName = templates.find((t) => t.name.toLowerCase() === cleanName.toLowerCase());
+  const now = new Date().toISOString();
   const template = {
     id: sameName?.id || `tpl-${crypto.randomUUID()}`,
     name: cleanName,
     zones: templateZones,
+    zoneCount: templateZones.length,
+    createdBy: sameName?.createdBy || actor,
+    createdAt: sameName?.createdAt || now,
     updatedBy: actor,
-    updatedAt: new Date().toISOString()
+    updatedAt: now
   };
   const nextTemplates = [template, ...templates.filter((t) => t.id !== template.id)].slice(0, MAX_LOCK_BOX_TEMPLATES);
   await kvs.set(LOCK_BOX_TEMPLATES_KEY(key), { templates: nextTemplates });

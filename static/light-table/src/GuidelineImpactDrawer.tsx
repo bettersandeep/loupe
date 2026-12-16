@@ -80,25 +80,51 @@ export default function GuidelineImpactDrawer({ opened, onClose, issueKey }: Gui
             {affected.length === 0 ? (
               <p className="meta">No open creatives in this project use the current brand guide.</p>
             ) : (
-              affected.map((item) => (
-                <div key={item.issueKey} className={`card ${item.gateAllowed === false ? 'is-danger' : ''}`}>
-                  <div className="card-row">
-                    <span className="issue-key">{item.issueKey}</span>
-                    <span className="card-title grow" title={item.summary}>
-                      {item.summary}
-                    </span>
-                    {typeof item.gateAllowed === 'boolean' && (
-                      <GateBadge allowed={item.gateAllowed}>{item.gateAllowed ? 'Cleared' : 'Blocked'}</GateBadge>
+              affected.map((item) => {
+                const trimmedSummary = (item.summary || '').trim();
+                const hasDistinctSummary = Boolean(
+                  trimmedSummary && trimmedSummary.toUpperCase() !== item.issueKey.trim().toUpperCase()
+                );
+                // Derive the compliance label cleanly from approved vs gateAllowed,
+                // never showing a contradictory "Blocked" tag next to a "Cleared" gate badge.
+                const rawStatus = (item.status || '').trim();
+                const statusLabel = item.approved
+                  ? 'Approved (now non-compliant)'
+                  : item.gateAllowed === true
+                    ? rawStatus && !/^blocked$/i.test(rawStatus)
+                      ? rawStatus
+                      : 'Needs re-audit'
+                    : item.gateAllowed === false
+                      ? rawStatus || 'Gate blocked'
+                      : rawStatus;
+
+                return (
+                  <div
+                    key={item.issueKey}
+                    className={`card ${item.gateAllowed === false || item.approved ? 'is-danger' : ''}`}
+                  >
+                    <div className="card-row">
+                      <span className="issue-key">{item.issueKey}</span>
+                      {hasDistinctSummary ? (
+                        <span className="card-title grow" title={trimmedSummary}>
+                          {trimmedSummary}
+                        </span>
+                      ) : (
+                        <span className="card-title grow" />
+                      )}
+                      {typeof item.gateAllowed === 'boolean' && (
+                        <GateBadge allowed={item.gateAllowed}>{item.gateAllowed ? 'Cleared' : 'Blocked'}</GateBadge>
+                      )}
+                    </div>
+                    {(statusLabel || item.reason) && (
+                      <div className="meta card-tags">
+                        {statusLabel && <Lozenge status={statusLabel} />}
+                        {item.reason && <span>{item.reason}</span>}
+                      </div>
                     )}
                   </div>
-                  {(item.status || item.reason) && (
-                    <div className="meta card-tags">
-                      {item.status && <Lozenge status={item.status} />}
-                      {item.reason && <span>{item.reason}</span>}
-                    </div>
-                  )}
-                </div>
-              ))
+                );
+              })
             )}
           </>
         )}

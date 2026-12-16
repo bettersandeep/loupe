@@ -62,8 +62,8 @@ const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024;
 const ATTACHMENT_ID_RX = /^\d+$/;
 const SHA256_RX = /^[a-f0-9]{64}$/i;
 const UPLOAD_ID_RX = /^[a-zA-Z0-9_-]{8,64}$/;
-const MAX_UPLOAD_CHUNKS = 20;
-const MAX_UPLOAD_CHUNK_CHARS = 300_000;
+const MAX_UPLOAD_CHUNKS = 40;
+const MAX_UPLOAD_CHUNK_CHARS = 180_000;
 const UPLOAD_CHUNK_KEY = (issueKey, uploadId, chunkIndex) => `upload_chunk:${issueKey}:${uploadId}:${chunkIndex}`;
 const TAMPER_DRILL_MARK = ' [UNAUTHORIZED EDIT: approval record forged by tamper drill]';
 
@@ -179,7 +179,8 @@ async function hydrateCopyLayersForView(issueKey, record) {
 resolver.define('getContextInfo', async (req) => {
   const ext = req.context?.extension || {};
   return {
-    moduleType: ext.type || 'unknown',
+    moduleKey: req.context?.moduleKey || ext.moduleKey || null,
+    moduleType: ext.type || req.context?.moduleType || null,
     issueKey: ext.issue?.key || null,
     projectKey: ext.project?.key || null,
     accountId: req.context?.accountId || null
@@ -374,19 +375,22 @@ resolver.define('saveProofMutations', async (req) => {
 
   if (req.payload.freezeZones !== undefined) {
     const existingZonesById = new Map((record.freezeZones || []).map((z) => [z.id, z]));
-    const validatedZones = validateFreezeZones(req.payload.freezeZones).map((z) => {
+    const rawZones = Array.isArray(req.payload.freezeZones) ? req.payload.freezeZones : [];
+    const validatedZones = validateFreezeZones(req.payload.freezeZones).map((z, idx) => {
+      const rawZone = rawZones[idx];
       const existingZone = existingZonesById.get(z.id);
       let zone = z;
       if (!existingZone && zone.owner === 'Reviewer') {
         zone = { ...zone, owner: currentUserName };
       }
       // The server decides "violated" from the measured drift, so a client cannot mark a drifted zone as passing.
-      // Without a drift value, the stored result stays.
-      if (typeof zone.driftPct === 'number') {
+      // If the caller omitted driftPct on an existing zone, preserve the stored driftPct and violated state.
+      if (rawZone && typeof rawZone.driftPct === 'number') {
         const tolerancePct = typeof zone.tolerancePct === 'number' ? zone.tolerancePct : 1.5;
         zone = { ...zone, violated: zone.driftPct > tolerancePct };
-      } else {
-        zone = { ...zone, violated: Boolean(existingZone?.violated) };
+      } else if (existingZone) {
+        const storedDrift = Number.isFinite(Number(existingZone.driftPct)) ? Number(existingZone.driftPct) : 0;
+        zone = { ...zone, driftPct: storedDrift, violated: Boolean(existingZone.violated) };
       }
       return zone;
     });
@@ -977,6 +981,11 @@ resolver.define('seedGoldenDemo', async (req) => {
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
 
   const record = await loadProofRecord(issueKey);
+  if (record.tamperFrozen === true) {
+    throw new Error(
+      `${issueKey} is tamper-frozen and cannot be overwritten by the demo seeder. Resolve the tamper freeze first.`
+    );
+  }
   if (
     !createdNewIssue &&
     ((record.freezeZones || []).length > 0 || (record.pins || []).length > 0) &&
@@ -1097,11 +1106,33 @@ resolver.define('seedGoldenDemo', async (req) => {
   record.auditGenesisHash = null;
 
   const saved = await saveProofRecord(issueKey, record);
-  const [issueInfo, hydrated] = await Promise.all([
+  const [issueInfo, hydrated, currentUserName] = await Promise.all([
     fetchIssueSummaryAndAttachments(issueKey),
-    hydrateCopyLayersForView(issueKey, saved)
+    hydrateCopyLayersForView(issueKey, saved),
+    fetchCurrentUserDisplayName()
   ]);
-  return { ok: true, issueKey, ...issueInfo, record: hydrated, confluenceBrandGuide };
+  const sodPolicy = await getSodPolicy(issueInfo.projectKey);
+  const latestAttachmentId =
+    issueInfo.attachments[issueInfo.attachments.length - 1]?.id || saved.activeAttachmentId || null;
+  const auditChain = verifyRecordAuditChain(saved);
+  const selfApprovalWarning = Boolean(
+    saved.uploadedByAccountId &&
+    req.context?.accountId &&
+    saved.uploadedByAccountId === req.context.accountId
+  );
+  return {
+    ok: true,
+    issueKey,
+    ...issueInfo,
+    latestAttachmentId,
+    currentUserName,
+    record: hydrated,
+    auditChain,
+    certificate: buildCertificateBundle(saved),
+    strictSod: sodPolicy.strict,
+    selfApprovalWarning,
+    confluenceBrandGuide
+  };
 });
 
 resolver.define('uploadFixedV3', async (req) => {
@@ -1144,11 +1175,32 @@ resolver.define('uploadFixedV3', async (req) => {
   // and any finding on v3 gets a new blocker pin.
   const brandAudit = await auditAndPinBrandViolations(issueKey);
 
+  const reloaded = await loadProofRecord(issueKey);
   const [issueInfo, hydrated] = await Promise.all([
     fetchIssueSummaryAndAttachments(issueKey),
-    hydrateCopyLayersForView(issueKey, await loadProofRecord(issueKey))
+    hydrateCopyLayersForView(issueKey, reloaded)
   ]);
-  return { ok: true, ...issueInfo, record: hydrated, brandAudit };
+  const sodPolicy = await getSodPolicy(issueInfo.projectKey);
+  const latestAttachmentId =
+    issueInfo.attachments[issueInfo.attachments.length - 1]?.id || reloaded.activeAttachmentId || null;
+  const auditChain = verifyRecordAuditChain(reloaded);
+  const selfApprovalWarning = Boolean(
+    reloaded.uploadedByAccountId &&
+    req.context?.accountId &&
+    reloaded.uploadedByAccountId === req.context.accountId
+  );
+  return {
+    ok: true,
+    ...issueInfo,
+    latestAttachmentId,
+    currentUserName,
+    record: hydrated,
+    auditChain,
+    certificate: buildCertificateBundle(reloaded),
+    strictSod: sodPolicy.strict,
+    selfApprovalWarning,
+    brandAudit
+  };
 });
 
 async function reassembleUploadChunks(issueKey, uploadId, totalChunks) {
@@ -1621,6 +1673,11 @@ resolver.define('saveLockBoxTemplate', async (req) => {
   let zones = req.payload?.zones;
   if (!Array.isArray(zones)) {
     const issueKey = requireIssueKey(req);
+    const issueProjectKey = normalizeProjectKey(issueKey.split('-')[0]);
+    if (issueProjectKey !== projectKey) {
+      throw new Error(`Issue ${issueKey} does not belong to project ${projectKey}.`);
+    }
+    await assertIssuePermission(issueKey, 'BROWSE_PROJECTS');
     zones = (await loadProofRecord(issueKey)).freezeZones || [];
   }
   const actor = await fetchCurrentUserDisplayName();
@@ -1649,6 +1706,8 @@ resolver.define('applyLockBoxTemplate', async (req) => {
     appliedZones.push({
       ...zone,
       id: `${template.id}:${zone.id}`.slice(0, 120),
+      driftPct: Number.isFinite(Number(zone.driftPct)) ? Number(zone.driftPct) : 0,
+      violated: Boolean(zone.violated),
       baselineAttachmentId: record.baselineAttachmentId || null
     });
   }

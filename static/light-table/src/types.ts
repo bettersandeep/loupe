@@ -129,6 +129,8 @@ export interface ProofStateResponse {
   currentUserName?: string;
   linkedIssues?: Record<string, LinkedIssueInfo>;
   auditChain?: AuditChainStatus;
+  /** Ed25519-signed { payload, signature, auditTrail } bundle returned by buildCertificateBundle. */
+  certificate?: any;
   tamperFrozen?: boolean;
   strictSod?: boolean;
   selfApprovalWarning?: boolean;
@@ -146,11 +148,14 @@ export interface CampaignContext {
   reviewers?: string[];
   brandGuide?: { title: string; status?: string; url?: string } | null;
   twgStatus?: TeamworkGraphStatus;
+  status?: 'live' | 'degraded';
+  reason?: string | null;
 }
 
 export interface GuidelineImpactItem {
   issueKey: string;
-  summary: string;
+  summary?: string;
+  approved?: boolean;
   status?: string;
   gateAllowed?: boolean;
   reason?: string;

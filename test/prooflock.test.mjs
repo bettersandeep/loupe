@@ -80,14 +80,20 @@ async function importWithForgeMocks(t, entry) {
   const esbuild = createRequire(path.join(REPO_ROOT, 'static/light-table/package.json'))('esbuild');
   const mocks = {
     '@forge/api': `
-      const client = () => ({
-        requestJira: (...a) => globalThis.__forgeMock.requestJira(...a),
-        requestConfluence: (...a) => globalThis.__forgeMock.requestConfluence(...a),
-        requestGraph: async (...a) => {
-          if (!globalThis.__forgeMock.requestGraph) throw new Error('Teamwork Graph is not mocked');
-          return globalThis.__forgeMock.requestGraph(...a);
+      const client = () => {
+        const c = {
+          requestJira: (...a) => globalThis.__forgeMock.requestJira(...a),
+          requestConfluence: (...a) => globalThis.__forgeMock.requestConfluence(...a),
+          requestGraph: async (...a) => {
+            if (!globalThis.__forgeMock.requestGraph) throw new Error('Teamwork Graph is not mocked');
+            return globalThis.__forgeMock.requestGraph(...a);
+          }
+        };
+        if (globalThis.__forgeMock?.requestTeamworkGraph) {
+          c.requestTeamworkGraph = (...a) => globalThis.__forgeMock.requestTeamworkGraph(...a);
         }
-      });
+        return c;
+      };
       export const route = (strings, ...vals) => strings.reduce((acc, s, i) => acc + s + (i < vals.length ? vals[i] : ''), '');
       export const webTrigger = { getUrl: async () => 'https://example.test/hook' };
       export const fetch = (...a) => globalThis.__forgeMock.fetch(...a);
@@ -2033,17 +2039,17 @@ test('Chunked upload: stageUploadChunk + chunked uploadProofFile + chunked attac
   );
   await assert.rejects(
     handler.stageUploadChunk({
-      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 21, data: 'AAAA' },
+      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 41, data: 'AAAA' },
       context: {}
     }),
     /totalChunks/
   );
   await assert.rejects(
     handler.stageUploadChunk({
-      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 1, data: 'A'.repeat(300_001) },
+      payload: { issueKey: 'MKT-150', uploadId: 'upload_abc123', chunkIndex: 0, totalChunks: 1, data: 'A'.repeat(180_001) },
       context: {}
     }),
-    /300000/
+    /180000/
   );
 
   // Stage 2 chunks for uploadProofFile.
@@ -3273,4 +3279,411 @@ test('uploadFixedV3 computes the real verification state: pending until Lock Box
   assert.equal(res.record.pins.find((p) => p.id === 'human-1').resolved, false, 'human pins stay open');
   const actions = res.record.auditLog.map((e) => e.action);
   assert.deepEqual(actions.slice(0, 2), ['BRAND_AUDIT', 'UPLOADED_V3']);
+  assert.equal(res.strictSod, true);
+  assert.equal(res.currentUserName, 'Agency Lead');
+  assert.equal(res.latestAttachmentId, 'v3');
+  assert.equal(res.certificate, null);
+  assert.equal(res.auditChain.valid, true);
+});
+
+test('Wave 4A: Lock Box template driftPct/violated initialization, metadata (zoneCount/createdBy/createdAt), and saveLockBoxTemplate cross-project IDOR block', async (t) => {
+  // validateFreezeZones always initializes driftPct: 0 and violated: false when omitted.
+  const defaulted = validateFreezeZones([
+    { id: 'fz-min', label: 'Minimal Zone', xPct: 5, yPct: 10, wPct: 40, hPct: 15 }
+  ]);
+  assert.equal(defaulted[0].driftPct, 0);
+  assert.equal(defaulted[0].violated, false);
+
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([
+    ['proof:PUB-1', {
+      issueKey: 'PUB-1',
+      baselineAttachmentId: 'a1',
+      activeAttachmentId: 'a2',
+      freezeZones: [{ id: 'fz-pub', label: 'Public Disclaimer', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 2.5, violated: true, owner: 'Legal' }],
+      pins: []
+    }],
+    ['proof:PUB-2', {
+      issueKey: 'PUB-2',
+      baselineAttachmentId: 'b1',
+      activeAttachmentId: 'b2',
+      freezeZones: [],
+      pins: []
+    }],
+    ['proof:SECRET-1', {
+      issueKey: 'SECRET-1',
+      freezeZones: [{ id: 'fz-secret', label: 'Confidential Pricing Zone', xPct: 10, yPct: 10, wPct: 30, hPct: 10, driftPct: 0, violated: false, owner: 'Exec' }],
+      pins: []
+    }]
+  ]);
+
+  let browseIssueAllowed = true;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) {
+        if (String(url).includes('issueKey=PUB-1')) {
+          return permResponse(url, { BROWSE_PROJECTS: browseIssueAllowed });
+        }
+        return permResponse(url, { EDIT_ISSUES: true, BROWSE_PROJECTS: true });
+      }
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Template Admin' });
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // Cross-project IDOR: caller with EDIT_ISSUES in PUB tries to extract zones from SECRET-1.
+  await assert.rejects(
+    handler.saveLockBoxTemplate({
+      payload: { projectKey: 'PUB', issueKey: 'SECRET-1', name: 'Stolen Secret Template' },
+      context: {}
+    }),
+    /does not belong to project PUB/
+  );
+  assert.equal(kvsMap.has('lockbox_templates:PUB'), false, 'blocked IDOR must not write any template');
+
+  // Same-project issue without BROWSE_PROJECTS permission on that issue is also refused.
+  browseIssueAllowed = false;
+  await assert.rejects(
+    handler.saveLockBoxTemplate({
+      payload: { projectKey: 'PUB', issueKey: 'PUB-1', name: 'Restricted Issue Template' },
+      context: {}
+    }),
+    /BROWSE_PROJECTS/
+  );
+
+  // Legitimate save returns zoneCount, createdBy, createdAt; applyLockBoxTemplate initializes finite driftPct and boolean violated.
+  browseIssueAllowed = true;
+  const saved = await handler.saveLockBoxTemplate({
+    payload: { projectKey: 'PUB', issueKey: 'PUB-1', name: 'Standard Footer' },
+    context: {}
+  });
+  assert.equal(saved.template.zoneCount, 1);
+  assert.equal(saved.template.createdBy, 'Template Admin');
+  assert.ok(typeof saved.template.createdAt === 'string' && saved.template.createdAt.length > 0);
+
+  const listed = await handler.listLockBoxTemplates({ payload: { projectKey: 'PUB' }, context: {} });
+  assert.equal(listed.templates[0].zoneCount, 1);
+  assert.equal(listed.templates[0].createdBy, 'Template Admin');
+  assert.equal(listed.templates[0].createdAt, saved.template.createdAt);
+
+  const applied = await handler.applyLockBoxTemplate({
+    payload: { issueKey: 'PUB-2', templateId: saved.template.id },
+    context: {}
+  });
+  assert.equal(applied.record.freezeZones.length, 1);
+  assert.equal(applied.record.freezeZones[0].driftPct, 0, 'applied template zone must initialize driftPct to 0 (never undefined)');
+  assert.equal(applied.record.freezeZones[0].violated, false, 'applied template zone must initialize violated to false');
+  assert.equal(typeof applied.record.freezeZones[0].driftPct, 'number');
+  assert.equal(Number.isFinite(applied.record.freezeZones[0].driftPct), true);
+});
+
+test('Wave 4A: seedGoldenDemo refuses to overwrite a tamperFrozen record even when confirmOverwrite is true', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const frozenRecord = {
+    issueKey: 'FRZ-1',
+    activeAttachmentId: 'att-1',
+    tamperFrozen: true,
+    freezeZones: [{ id: 'fz-1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
+    pins: [],
+    auditLog: [{ at: '2026-01-01T00:00:00.000Z', actor: 'Alice', action: 'UPLOAD', detail: 'forged', prevHash: 'GENESIS', entryHash: 'bad' }]
+  };
+  const kvsMap = new Map([['proof:FRZ-1', structuredClone(frozenRecord)]]);
+  let uploads = 0;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url, { EDIT_ISSUES: true });
+      if (String(url).endsWith('/attachments') && opts?.method === 'POST') {
+        uploads += 1;
+        return jsonRes(200, [{ id: 'bad-upload' }]);
+      }
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  await assert.rejects(
+    handler.seedGoldenDemo({
+      payload: { issueKey: 'FRZ-1', confirmOverwrite: true },
+      context: { accountId: 'acct-attacker' }
+    }),
+    /tamper-frozen/i
+  );
+  assert.equal(uploads, 0, 'refused tamper-frozen seed must not upload attachments');
+  assert.equal(kvsMap.get('proof:FRZ-1').tamperFrozen, true, 'tamperFrozen record must remain untouched in KVS');
+});
+
+test('Wave 4A: decodeHtmlEntities decodes &apos; and numeric entities and RETIRED_PRICE preserves decimal prices like $49.99 and .99', async (t) => {
+  const { decodeHtmlEntities, fetchConfluenceBrandGuidelines, evaluateCopyBlocks } = await importWithForgeMocks(t, 'src/storage.js');
+
+  assert.equal(decodeHtmlEntities('don&apos;t miss &#x27;this&#x27; at &#36;49.99'), "don't miss 'this' at $49.99");
+  assert.equal(decodeHtmlEntities('&#x24;19.99/mo &amp; &#36;9.99'), '$19.99/mo & $9.99');
+  assert.equal(decodeHtmlEntities('&amp;#36;'), '&#36;', 'single-pass decode never double-decodes entities');
+
+  globalThis.__forgeMock = {
+    kvs: new Map(),
+    requestJira: async () => jsonRes(204),
+    requestConfluence: async () => jsonRes(200, {
+      results: [{
+        id: 'pg-dec',
+        title: 'Brand Compliance Guide',
+        body: {
+          storage: {
+            value: [
+              '<p><strong>RETIRED_PRICE:</strong> &#36;49.99/mo, .99, $19.99. Current tier is $59.00/mo.</p>',
+              '<p><strong>BANNED:</strong> can&apos;t lose, &#x27;instant win&#x27;. Keep claims factual.</p>'
+            ].join('')
+          }
+        }
+      }]
+    })
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const guide = await fetchConfluenceBrandGuidelines();
+  const retiredRule = guide.rules.find((r) => r.id === 'rule-confluence-retired-price');
+  assert.ok(retiredRule, 'retired price rule must be extracted');
+  const retiredRx = new RegExp(retiredRule.pattern, 'i');
+  assert.equal(retiredRx.test('Upgrade for $49.99/mo today'), true, '$49.99/mo must not truncate at decimal dot');
+  assert.equal(retiredRx.test('Only .99 intro fee'), true, '.99 must not truncate at leading decimal dot');
+  assert.equal(retiredRx.test('Special $19.99 offer'), true, '$19.99 must stay intact');
+  assert.equal(retiredRx.test('Current tier is $59.00/mo'), false, 'must stop at sentence-ending period');
+
+  const bannedRule = guide.rules.find((r) => r.id === 'rule-confluence-banned');
+  assert.ok(bannedRule, 'banned rule must be extracted with &apos; and &#x27; decoded');
+  const bannedRx = new RegExp(bannedRule.pattern, 'i');
+  assert.equal(bannedRx.test("You can't lose"), true);
+  assert.equal(bannedRx.test('Instant win promo'), true);
+  assert.equal(bannedRx.test('Keep claims factual'), false);
+
+  const findings = evaluateCopyBlocks([{ text: 'Get NovaCard for $49.99/mo!', xPct: 50, yPct: 50 }], guide);
+  assert.ok(findings.some((f) => f.ruleId === 'rule-confluence-retired-price' && f.matchedText === '$49.99/mo'));
+});
+
+test('Wave 4A: verify-certificate.mjs enforces key pinning, algorithm/key-type, payload invariants, and fails cleanly on malformed keys', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const validAudit = appendHashedAuditEntry([], { actor: 'Uploader', action: 'PROOF_UPLOADED', detail: 'v1' });
+  const proofBytes = 'certificate-security-test-bytes';
+  const kvsMap = new Map([[
+    'proof:SEC-1',
+    {
+      issueKey: 'SEC-1',
+      baselineAttachmentId: '901',
+      activeAttachmentId: '901',
+      uploadedByAccountId: 'acct-up',
+      freezeZones: [{ id: 'fz-1', label: 'FDIC', xPct: 4, yPct: 84, wPct: 90, hPct: 12, driftPct: 0, violated: false }],
+      pins: [],
+      auditLog: validAudit
+    }
+  ]]);
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url, opts) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url);
+      if (String(url) === '/rest/api/3/myself') return jsonRes(200, { displayName: 'Security Reviewer' });
+      if (String(url).startsWith('/rest/api/3/issue/SEC-1?fields=attachment')) {
+        return jsonRes(200, { fields: { attachment: [{ id: '901', filename: 'banner.png', mimeType: 'image/png', created: '2026-01-01T00:00:00Z' }] } });
+      }
+      if (String(url) === '/rest/api/3/attachment/content/901') {
+        return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(proofBytes).buffer };
+      }
+      if (String(url).endsWith('/attachments') && opts?.method === 'POST') return jsonRes(200, [{ id: 'cert-sec' }]);
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404)
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  const approval = await handler.attachCertificate({
+    payload: { issueKey: 'SEC-1', dataUri: `data:image/png;base64,${PNG_B64}` },
+    context: { accountId: 'acct-reviewer' }
+  });
+  const cert = approval.certificate;
+  const verifierPath = path.join(REPO_ROOT, 'scripts/verify-certificate.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'prooflock-verify-sec-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const certPath = path.join(tmp, 'cert.json');
+  const proofPath = path.join(tmp, 'proof.png');
+  const goodPemPath = path.join(tmp, 'good.pem');
+  const otherPemPath = path.join(tmp, 'other.pem');
+  fs.writeFileSync(certPath, JSON.stringify(cert));
+  fs.writeFileSync(proofPath, proofBytes);
+  fs.writeFileSync(goodPemPath, cert.signature.publicKeyPem);
+  const otherPair = crypto.generateKeyPairSync('ed25519');
+  fs.writeFileSync(otherPemPath, otherPair.publicKey.export({ type: 'spki', format: 'pem' }));
+  const goodSha256 = crypto.createHash('sha256').update(cert.signature.publicKeyPem).digest('hex');
+
+  const runVerifier = (args) => {
+    try {
+      const stdout = execFileSync(process.execPath, [verifierPath, ...args], { encoding: 'utf8', stdio: 'pipe' });
+      return { status: 0, stdout, stderr: '' };
+    } catch (err) {
+      return { status: err.status, stdout: String(err.stdout || ''), stderr: String(err.stderr || '') };
+    }
+  };
+
+  // 1. Unpinned run warns clearly and passes.
+  const unpinned = runVerifier([certPath, proofPath]);
+  assert.equal(unpinned.status, 0);
+  assert.match(unpinned.stdout, /WARNING:/);
+  assert.doesNotMatch(unpinned.stdout, /FAIL/);
+
+  // 2. Pinned --public-key matching PEM passes without unpinned warning; wrong PEM fails with exit 1.
+  const pinnedPemOk = runVerifier(['--public-key', goodPemPath, certPath, proofPath]);
+  assert.equal(pinnedPemOk.status, 0);
+  assert.match(pinnedPemOk.stdout, /PASS {2}Pinned public key matches signer/);
+  assert.doesNotMatch(pinnedPemOk.stdout, /WARNING:/);
+
+  const pinnedPemBad = runVerifier(['--public-key', otherPemPath, certPath, proofPath]);
+  assert.equal(pinnedPemBad.status, 1);
+  assert.match(pinnedPemBad.stdout, /FAIL {2}Pinned public key matches signer/);
+
+  // 3. Pinned --public-key-sha256 matching hex passes; wrong hex fails with exit 1.
+  const pinnedHashOk = runVerifier(['--public-key-sha256', goodSha256, certPath]);
+  assert.equal(pinnedHashOk.status, 0);
+  assert.match(pinnedHashOk.stdout, /PASS {2}Pinned public key SHA-256 matches signer/);
+
+  const pinnedHashBad = runVerifier(['--public-key-sha256', '0'.repeat(64), certPath]);
+  assert.equal(pinnedHashBad.status, 1);
+  assert.match(pinnedHashBad.stdout, /FAIL {2}Pinned public key SHA-256 matches signer/);
+
+  // 4. Malformed public key reports FAIL cleanly with exit 1 instead of crashing with an uncaught exception.
+  const malformedCertPath = path.join(tmp, 'malformed-key.json');
+  fs.writeFileSync(
+    malformedCertPath,
+    JSON.stringify({ ...cert, signature: { ...cert.signature, publicKeyPem: 'NOT-A-VALID-PEM-KEY' } })
+  );
+  const malformedRes = runVerifier([malformedCertPath]);
+  assert.equal(malformedRes.status, 1);
+  assert.match(malformedRes.stdout, /FAIL {2}Ed25519 signature/);
+  assert.equal(malformedRes.stderr, '', 'malformed key must report FAIL cleanly without uncaught stack trace');
+
+  // 5. Payload invariants: violated lockBox, open blocker pin, wrong format, or truncated auditTrail all FAIL even if re-signed.
+  const resign = (mutatedPayload, mutatedTrail = cert.auditTrail) => {
+    const pair = crypto.generateKeyPairSync('ed25519');
+    const sig = crypto.sign(null, Buffer.from(canonicalJson(mutatedPayload), 'utf8'), pair.privateKey).toString('base64');
+    return {
+      payload: mutatedPayload,
+      signature: {
+        algorithm: 'Ed25519',
+        publicKeyPem: pair.publicKey.export({ type: 'spki', format: 'pem' }),
+        value: sig
+      },
+      auditTrail: mutatedTrail
+    };
+  };
+
+  const violatedCertPath = path.join(tmp, 'violated-zone.json');
+  fs.writeFileSync(
+    violatedCertPath,
+    JSON.stringify(resign({ ...cert.payload, lockBoxResults: [{ id: 'fz-1', label: 'FDIC', driftPct: 4.5, tolerancePct: 1.5, violated: true }] }))
+  );
+  const violatedRes = runVerifier([violatedCertPath]);
+  assert.equal(violatedRes.status, 1);
+  assert.match(violatedRes.stdout, /FAIL {2}Lock Boxes all cleared/);
+
+  const blockerCertPath = path.join(tmp, 'open-blocker.json');
+  fs.writeFileSync(
+    blockerCertPath,
+    JSON.stringify(resign({ ...cert.payload, fingerprintInputs: { ...cert.payload.fingerprintInputs, openBlockerPinIds: ['pin-blocker-1'] } }))
+  );
+  const blockerRes = runVerifier([blockerCertPath]);
+  assert.equal(blockerRes.status, 1);
+  assert.match(blockerRes.stdout, /FAIL {2}Open blocker pins/);
+
+  const wrongFormatPath = path.join(tmp, 'wrong-format.json');
+  fs.writeFileSync(wrongFormatPath, JSON.stringify(resign({ ...cert.payload, format: 'prooflock-certificate/v99' })));
+  const formatRes = runVerifier([wrongFormatPath]);
+  assert.equal(formatRes.status, 1);
+  assert.match(formatRes.stdout, /FAIL {2}Certificate format/);
+
+  const truncatedTrailPath = path.join(tmp, 'truncated-trail.json');
+  fs.writeFileSync(truncatedTrailPath, JSON.stringify(resign(cert.payload, cert.auditTrail.slice(0, 1))));
+  const trailRes = runVerifier([truncatedTrailPath]);
+  assert.equal(trailRes.status, 1);
+  assert.match(trailRes.stdout, /FAIL {2}Audit chain/);
+});
+
+test('Wave 4A: getContextInfo moduleKey/moduleType, per-project Compliance Radar meanRevisions + auditPack, Guideline Impact labels, and TWG contract alignment', async (t) => {
+  const { handler } = await importWithForgeMocks(t, 'src/index.js');
+  const kvsMap = new Map([
+    ['project_index:ALPHA', { 'ALPHA-1': {} }],
+    ['project_index:BETA', { 'BETA-1': {}, 'BETA-2': {} }],
+    ['proof:ALPHA-1', { issueKey: 'ALPHA-1', activeAttachmentId: 'a4', ingestedAttachmentIds: ['a1', 'a2', 'a3', 'a4'], freezeZones: [], pins: [] }],
+    ['proof:BETA-1', { issueKey: 'BETA-1', activeAttachmentId: 'b1', ingestedAttachmentIds: ['b1'], freezeZones: [], pins: [] }],
+    ['proof:BETA-2', { issueKey: 'BETA-2', activeAttachmentId: 'b2', ingestedAttachmentIds: ['b2'], freezeZones: [], pins: [] }],
+    ['copy:BETA-1:b1', { blocks: [{ text: 'Guaranteed forever returns', xPct: 50, yPct: 50 }] }]
+  ]);
+
+  let twgMethodCalled = null;
+  globalThis.__forgeMock = {
+    kvs: kvsMap,
+    requestJira: async (url) => {
+      if (String(url).startsWith('/rest/api/3/mypermissions')) return permResponse(url);
+      if (String(url).startsWith('/rest/api/3/project/search')) return jsonRes(200, { values: [{ key: 'ALPHA' }, { key: 'BETA' }] });
+      if (String(url).startsWith('/rest/api/3/search/jql')) {
+        return jsonRes(200, { issues: [{ key: 'BETA-1', fields: { summary: 'Spring Promo Banner' } }] });
+      }
+      if (String(url).startsWith('/rest/api/3/issue/ALPHA-1?fields=summary,parent,issuelinks,project')) {
+        return jsonRes(200, {
+          id: '20001',
+          fields: {
+            summary: 'Hero Banner',
+            assignee: { displayName: 'Jordan Legal' },
+            parent: { key: 'ALPHA-100', fields: { summary: 'Q2 Campaign', status: { name: 'In Progress' } } },
+            issuelinks: []
+          }
+        });
+      }
+      if (String(url) === '/rest/api/3/issue/ALPHA-1/remotelink') return jsonRes(200, []);
+      return jsonRes(204);
+    },
+    requestConfluence: async () => jsonRes(404),
+    requestTeamworkGraph: async () => {
+      twgMethodCalled = 'requestTeamworkGraph';
+      return { ok: false, status: 503, json: async () => { throw new Error('must not parse JSON on !res.ok'); } };
+    }
+  };
+  t.after(() => { delete globalThis.__forgeMock; });
+
+  // 1. getContextInfo returns moduleKey and moduleType for dashboardGadget.
+  const ctxInfo = await handler.getContextInfo({
+    payload: {},
+    context: { moduleKey: 'prooflock-compliance-radar', moduleType: 'jira:dashboardGadget', accountId: 'acct-1' }
+  });
+  assert.equal(ctxInfo.moduleKey, 'prooflock-compliance-radar');
+  assert.equal(ctxInfo.moduleType, 'jira:dashboardGadget');
+
+  // 2. getComplianceRadar computes distinct per-project meanRevisions and attaches auditPack per project.
+  const radar = await handler.getComplianceRadar({ payload: {}, context: {} });
+  const alphaRow = radar.projects.find((p) => p.projectKey === 'ALPHA');
+  const betaRow = radar.projects.find((p) => p.projectKey === 'BETA');
+  assert.equal(alphaRow.meanRevisions, 4, 'ALPHA has 1 proof with 4 revisions');
+  assert.equal(betaRow.meanRevisions, 1, 'BETA has 2 proofs with 1 revision each');
+  assert.equal(radar.meanRevisions, 2, 'global average is (4+1+1)/3 = 2');
+  assert.equal(alphaRow.auditPack.projectKey, 'ALPHA');
+  assert.equal(alphaRow.auditPack.totals.totalProofs, 1);
+  assert.equal(alphaRow.auditPack.issues.length, 1);
+  assert.equal(alphaRow.auditPack.issues[0].issueKey, 'ALPHA-1');
+
+  // 3. getGuidelineImpact returns real Jira summary and does not return "Blocked" next to gateAllowed: true.
+  const impact = await handler.getGuidelineImpact({ payload: { projectKey: 'BETA' }, context: {} });
+  assert.equal(impact.affected.length, 1);
+  assert.equal(impact.affected[0].summary, 'Spring Promo Banner');
+  assert.equal(impact.affected[0].gateAllowed, true);
+  assert.equal(impact.affected[0].status, 'Needs re-audit');
+
+  // 4. getCampaignContext tries requestTeamworkGraph, checks res.ok before json(), and returns CampaignContext fields.
+  const campDegraded = await handler.getCampaignContext({ payload: { issueKey: 'ALPHA-1' }, context: { cloudId: 'cloud-1' } });
+  assert.equal(twgMethodCalled, 'requestTeamworkGraph');
+  assert.equal(campDegraded.status, 'degraded');
+  assert.equal(campDegraded.twgStatus, 'degraded');
+  assert.equal(campDegraded.epic.key, 'ALPHA-100');
+  assert.deepEqual(campDegraded.reviewers, ['Jordan Legal']);
+  assert.match(campDegraded.reason, /503/);
 });
