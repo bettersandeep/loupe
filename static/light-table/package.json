@@ -9,21 +9,22 @@
     "build:playground": "vite build --config vite.playground.config.ts"
   },
   "dependencies": {
-    "@forge/bridge": "^4.5.0",
-    "@mantine/core": "^9.9.0",
+    "@forge/bridge": "7.5.1",
+    "@mantine/core": "9.9.1",
+    "@mantine/hooks": "9.9.1",
     "@tesseract.js-data/eng": "1.0.0",
-    "@mantine/hooks": "^9.9.0",
-    "lucide-react": "^1.88.0",
-    "pdfjs-dist": "^6.5.438",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
+    "lucide-react": "1.93.0",
+    "pdfjs-dist": "6.5.438",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "tesseract.js": "7.0.0"
   },
   "devDependencies": {
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.3.4",
-    "typescript": "^5.7.2",
-    "vite": "^6.0.0"
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2",
+    "vite": "8.4.4"
   }
 }
