@@ -438,9 +438,8 @@ test('manifest.yml declares Confluence macro (prooflock-proof-card) and function
   assert.match(macroBlock, /function:\s*resolver/);
   assert.match(macroBlock, /title:\s*PROOFLOCK Proof Card/);
 
-  // Inbound webtrigger stays; it is not egress.
-  const webtriggerBlock = getYamlBlock(manifest, '  webtrigger:');
-  assert.match(webtriggerBlock, /key:\s*prooflock-ingest-hook/);
+  // Runs on Atlassian eligibility forbids webtrigger modules (can egress data via HTTP response).
+  assert.equal(/^\s+webtrigger:/m.test(manifest), false, 'webtrigger must be absent for Runs on Atlassian eligibility');
   assert.equal(manifest.includes('@forge/llm'), false);
 });
 

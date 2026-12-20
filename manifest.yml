@@ -87,10 +87,6 @@ modules:
       events:
         - avi:jira:updated:issue
 
-  webtrigger:
-    - key: prooflock-ingest-hook
-      function: ingestHookFn
-
   rovo:agent:
     - key: prooflock-auditor
       name: ProofLock Auditor
@@ -265,8 +261,6 @@ modules:
       handler: rovo.getGuidelineImpactTool
     - key: verifyChainFn
       handler: rovo.verifyAuditChainTool
-    - key: ingestHookFn
-      handler: ingest.handler
     - key: publishGateFn
       handler: index.validatePublishGate
     - key: jqlBlockedFn
