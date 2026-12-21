@@ -201,7 +201,7 @@ export default function ProofModals({
           <div className="modal-stack">
             <img
               src={certPreview.dataUri}
-              alt={`ProofLock certificate for ${certPreview.issueKey}`}
+              alt={`Loupe certificate for ${certPreview.issueKey}`}
               className="cert-preview"
             />
             <dl className="cert-meta">

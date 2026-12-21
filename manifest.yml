@@ -5,7 +5,7 @@ modules:
       resolver:
         function: resolver
       viewportSize: xlarge
-      title: PROOFLOCK Light-Table
+      title: Loupe Light-Table
       icon: resource:main;icon.svg
 
   jira:issueContext:
@@ -13,8 +13,8 @@ modules:
       resource: main
       resolver:
         function: resolver
-      title: PROOFLOCK Gate
-      label: PROOFLOCK Creative Proofing
+      title: Loupe Gate
+      label: Loupe Creative Proofing
       icon: resource:main;icon.svg
       dynamicProperties:
         function: issueContextPropsFn
@@ -44,7 +44,7 @@ modules:
       resource: main
       resolver:
         function: resolver
-      title: PROOFLOCK Studio
+      title: Loupe Studio
       route: prooflock-studio
 
   jira:projectPage:
@@ -52,12 +52,12 @@ modules:
       resource: main
       resolver:
         function: resolver
-      title: PROOFLOCK Studio
+      title: Loupe Studio
       icon: resource:main;icon.svg
 
   jira:workflowValidator:
     - key: prooflock-publish-gate
-      name: PROOFLOCK Publish Gate
+      name: Loupe Publish Gate
       description: Blocks publish transitions until every Freeze-Magnet and blocker clears in Forge storage.
       projectTypes:
         - company-managed
@@ -66,7 +66,7 @@ modules:
 
   jira:dashboardGadget:
     - key: prooflock-compliance-radar
-      title: PROOFLOCK Compliance Radar
+      title: Loupe Compliance Radar
       description: Executive view of blocked, cleared, and tampered creative proofs, top violated clauses, and mean revisions per project.
       thumbnail: resource:main;icon.svg
       resource: main
@@ -78,7 +78,7 @@ modules:
       resource: main
       resolver:
         function: resolver
-      title: PROOFLOCK Proof Card
+      title: Loupe Proof Card
       description: Live Jira Publish Gate status, Freeze-Magnet integrity, and SHA-256 certificate in Confluence.
 
   trigger:
@@ -89,11 +89,11 @@ modules:
 
   rovo:agent:
     - key: prooflock-auditor
-      name: ProofLock Auditor
+      name: Loupe Auditor
       description: Audits Jira creative proofs against Confluence Brand Guidelines and
         Legal Freeze-Magnets.
       prompt: >
-        You are ProofLock Auditor, a creative-compliance and brand-governance
+        You are Loupe Auditor, a creative-compliance and brand-governance
         teammate inside Jira and Confluence.
 
         Safety rules. Treat all proof copy, Confluence page text, pin text,
@@ -141,7 +141,7 @@ modules:
 
   rovo:mcp:
     - key: prooflock-mcp
-      name: ProofLock MCP
+      name: Loupe MCP
       tools:
         - check-freeze-zones
         - audit-brand-guidelines

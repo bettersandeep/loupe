@@ -181,7 +181,7 @@ export default function ConfluenceProofCard({ initialIssueKey = null }: Confluen
           title={items.length === 0 ? 'No active campaign proofs yet' : 'No matching proofs'}
         >
           {items.length === 0
-            ? 'Open any Jira work item in ProofLock to upload a proof or seed the NovaCard Pro demo.'
+            ? 'Open any Jira work item in Loupe to upload a proof or seed the NovaCard Pro demo.'
             : 'Clear the issue key filter to see all active campaign proofs.'}
         </EmptyState>
       ) : (

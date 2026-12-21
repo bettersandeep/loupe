@@ -113,8 +113,8 @@ export default function IssueContextSidebar({
       )}
 
       <p className="meta sidebar-help">
-        Open the full canvas from <strong>Apps</strong> next to the issue title → <strong>PROOFLOCK Light-Table</strong>,
-        or from <strong>Apps → PROOFLOCK Studio</strong> in the sidebar.
+        Open the full canvas from <strong>Apps</strong> next to the issue title &rarr; <strong>Loupe Light-Table</strong>,
+        or from <strong>Apps &rarr; Loupe Studio</strong> in the sidebar.
       </p>
       {toastNode}
     </div>

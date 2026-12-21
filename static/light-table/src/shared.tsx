@@ -178,7 +178,7 @@ export function TeamworkGraphDegradedBadge({ reason }: { reason?: string | null 
       className="twg-badge"
       title={
         reason ||
-        'Teamwork Graph did not answer, so ProofLock read the campaign data from the Jira and Confluence REST APIs.'
+        'Teamwork Graph did not answer, so Loupe read the campaign data from the Jira and Confluence REST APIs.'
       }
     >
       <Info size={11} strokeWidth={2} />
@@ -209,19 +209,21 @@ export function LinkedIssueBadge({
   );
 }
 
-/** Bespoke ProofLock mark: two interlocking crop-frame clamps locking a center registration pixel. */
+/**
+ * Loupe mark: the ring of a printer's loupe over a print registration crosshair.
+ * Same geometry as public/icon.svg, drawn in currentColor so it follows the theme.
+ */
 export function BrandMark({ compact = false }: { compact?: boolean }) {
   const px = compact ? 18 : 20;
   return (
     <span className="brand">
       <span className="brand-mark" aria-hidden>
         <svg width={px} height={px} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M3 13V4.5A1.5 1.5 0 0 1 4.5 3H15v3.5H6.5V13H3Z" fill="currentColor" />
-          <path d="M21 11v8.5a1.5 1.5 0 0 1-1.5 1.5H9v-3.5h8.5V11H21Z" fill="currentColor" />
-          <rect x="9.5" y="9.5" width="5" height="5" rx="0.75" className="brand-mark-seal" />
+          <path d="M12 2.5V21.5M2.5 12H21.5" stroke="currentColor" strokeWidth="1.25" />
+          <circle cx="12" cy="12" r="6.25" stroke="currentColor" strokeWidth="2" />
         </svg>
       </span>
-      <span className="brand-name">ProofLock</span>
+      <span className="brand-name">Loupe</span>
     </span>
   );
 }

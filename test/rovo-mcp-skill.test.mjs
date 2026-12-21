@@ -436,7 +436,7 @@ test('manifest.yml declares Confluence macro (prooflock-proof-card) and function
   assert.match(macroBlock, /key:\s*prooflock-proof-card/);
   assert.match(macroBlock, /resource:\s*main/);
   assert.match(macroBlock, /function:\s*resolver/);
-  assert.match(macroBlock, /title:\s*PROOFLOCK Proof Card/);
+  assert.match(macroBlock, /title:\s*Loupe Proof Card/);
 
   // Runs on Atlassian eligibility forbids webtrigger modules (can egress data via HTTP response).
   assert.equal(/^\s+webtrigger:/m.test(manifest), false, 'webtrigger must be absent for Runs on Atlassian eligibility');

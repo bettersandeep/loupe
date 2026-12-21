@@ -1,6 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-label="PROOFLOCK">
-  <rect x="2" y="2" width="20" height="20" rx="4" fill="#0C66E4"/>
-  <rect x="7" y="11" width="10" height="7" rx="1.5" fill="#FFFFFF"/>
-  <path d="M9 11V8.5a3 3 0 0 1 6 0V11" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>
-  <circle cx="12" cy="14.5" r="1.2" fill="#0C66E4"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-label="Loupe">
+  <rect x="1" y="1" width="22" height="22" rx="3" fill="#1A3FCC"/>
+  <path d="M12 3.5V20.5M3.5 12H20.5" stroke="#FFFFFF" stroke-width="1" stroke-linecap="butt"/>
+  <circle cx="12" cy="12" r="5.75" fill="none" stroke="#FFFFFF" stroke-width="1.75"/>
 </svg>

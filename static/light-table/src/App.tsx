@@ -1948,7 +1948,7 @@ export default function App() {
             : prev
         );
       }
-      showToast(`Attached the ProofLock certificate to ${targetIssueKey}.`, 'success');
+      showToast(`Attached the Loupe certificate to ${targetIssueKey}.`, 'success');
       setCertPreview(null);
     } catch (err: unknown) {
       showToast(`Attach failed: ${formatError(err)}`, 'error');
@@ -2098,7 +2098,7 @@ export default function App() {
         const errMsg =
           res?.error ||
           state.record?.gate?.summary ||
-          `Transition to "${tr.toName || tr.name}" blocked by the ProofLock Publish Gate.`;
+          `Transition to "${tr.toName || tr.name}" blocked by the Loupe Publish Gate.`;
         setGateBlockBanner(errMsg);
         showToast(errMsg, 'error');
       }
@@ -2639,7 +2639,7 @@ export default function App() {
       keyTag: `pin:${pin.id}`,
       payload: { pinId: pin.id },
       summary: `Fix proof feedback: ${pin.title}`,
-      description: `Spawned from PROOFLOCK spatial pin on ${state.issueKey}.\n\nSeverity: ${pin.severity.toUpperCase()}\nAuthor: ${pin.author}\nNotes: ${pin.text}`,
+      description: `Created from a Loupe review pin on ${state.issueKey}.\n\nSeverity: ${pin.severity.toUpperCase()}\nAuthor: ${pin.author}\nNotes: ${pin.text}`,
       successNoun: 'linked task',
       errorPrefix: 'Create task failed'
     });
@@ -2651,7 +2651,7 @@ export default function App() {
       keyTag: `zone:${zone.id}`,
       payload: { freezeZoneId: zone.id },
       summary: `Fix Lock Box violation: ${zone.label}`,
-      description: `PROOFLOCK detected ${Number(zone.driftPct ?? 0).toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Lock Box "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`,
+      description: `Loupe detected ${Number(zone.driftPct ?? 0).toFixed(2)}% pixel drift (max tolerance ${zone.tolerancePct}%) inside Lock Box "${zone.label}" (Owner: ${zone.owner}) on ${state.issueKey}.\n\nRestore approved baseline pixels and upload a compliant version to clear the Publish Gate.`,
       successNoun: 'linked fix ticket',
       errorPrefix: 'Create fix ticket failed'
     });
@@ -2760,7 +2760,7 @@ export default function App() {
             </Button>
           }
         >
-          {loadError || `Unable to load PROOFLOCK data for ${selectedIssueKey}.`}
+          {loadError || `Unable to load Loupe data for ${selectedIssueKey}.`}
         </EmptyState>
         {toastNode}
       </div>
