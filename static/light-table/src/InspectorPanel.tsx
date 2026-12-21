@@ -273,7 +273,12 @@ export default function InspectorPanel({
 
       <section className="inspector-section">
         <h3 className="section-title">
-          <span>Campaign Context (Teamwork Graph)</span>
+          <span className="section-heading">
+            Campaign context
+            <span className="tag-neutral section-tag" title="Data from Atlassian Teamwork Graph">
+              TWG
+            </span>
+          </span>
           {record?.issueKey && (
             <Button
               size="compact-xs"

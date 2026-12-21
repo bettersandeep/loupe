@@ -844,7 +844,29 @@ body,
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+/* Header buttons keep their full label; on a very narrow inspector they wrap to their own line, right aligned. */
+.section-title > button,
+.section-title > .section-actions {
+  flex-shrink: 0;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.section-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.section-tag {
+  font-size: 10px;
+  letter-spacing: 0.04em;
 }
 
 .count {
@@ -2314,14 +2336,23 @@ body,
 }
 
 .context-epic {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 6px;
   max-width: 100%;
   min-width: 0;
 }
 
+/* .card sets overflow-wrap: anywhere, so a shrinkable key collapses to one character per line. Keep it whole. */
+.context-epic > .linked-key,
+.context-epic > .lozenge,
+.context-epic > .tag-neutral {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .context-epic-summary {
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -210,8 +210,9 @@ export function LinkedIssueBadge({
 }
 
 /**
- * Loupe mark: the ring of a printer's loupe over a print registration crosshair.
- * Same geometry as public/icon.svg, drawn in currentColor so it follows the theme.
+ * Loupe mark: an optical loupe (lens ring + 45 degree handle at bottom right)
+ * with a small corner crop mark inside the lens as the focus glint.
+ * Same shapes as public/icon.svg (without the tile), drawn in currentColor so it follows the theme.
  */
 export function BrandMark({ compact = false }: { compact?: boolean }) {
   const px = compact ? 18 : 20;
@@ -219,8 +220,15 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
     <span className="brand">
       <span className="brand-mark" aria-hidden>
         <svg width={px} height={px} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M12 2.5V21.5M2.5 12H21.5" stroke="currentColor" strokeWidth="1.25" />
-          <circle cx="12" cy="12" r="6.25" stroke="currentColor" strokeWidth="2" />
+          <circle cx="10" cy="10" r="6.5" stroke="currentColor" strokeWidth="2.25" />
+          <path d="M15 15L20.5 20.5" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+          <path
+            d="M7.25 10.25V7.25H10.25"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </svg>
       </span>
       <span className="brand-name">Loupe</span>
