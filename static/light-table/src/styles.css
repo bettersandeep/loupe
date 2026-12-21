@@ -30,7 +30,10 @@
   --violet: #9f8fef;
   --violet-solid: #6e5dc6;
   --violet-bg: rgba(159, 143, 239, 0.1);
-  --mono: "Atlassian Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* One sans stack for all UI text. Mono is only for data: issue keys, dimensions, ratios, hashes, code. */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
+  --font-mono: "Atlassian Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --mono: var(--font-mono);
   --neutral-bg: rgba(255, 255, 255, 0.07);
   --surface-selected: #252c33;
   --dot-grid: rgba(255, 255, 255, 0.045);
@@ -81,6 +84,16 @@
   --brand-seal: #c9372c;
 }
 
+/*
+ * Point Mantine's font tokens at our stack, so Buttons, SegmentedControls, Menus, and inputs match.
+ * `html:root` is more specific than the `:root` block that MantineProvider injects at runtime.
+ */
+html:root {
+  --mantine-font-family: var(--font-sans);
+  --mantine-font-family-headings: var(--font-sans);
+  --mantine-font-family-monospace: var(--font-mono);
+}
+
 * {
   box-sizing: border-box;
 }
@@ -93,6 +106,7 @@ body,
   width: 100%;
   background: var(--surface);
   color: var(--text);
+  font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.45;
   overflow-x: hidden;
@@ -208,7 +222,7 @@ body,
   padding: 0 6px;
   border-radius: 3px;
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.02em;
   white-space: nowrap;
@@ -245,7 +259,7 @@ body,
   padding: 0 8px;
   border-radius: 4px;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
   border: 1px solid transparent;
 }
@@ -267,6 +281,60 @@ body,
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+}
+
+/*
+ * Toolbar control system. Every toolbar Button, the Move trigger, and both SegmentedControls share
+ * one geometry: 28px tall, 4px radius, 12px text at weight 500.
+ * Mantine sets its size tokens as inline CSS variables, so we set the real properties here.
+ * Our rules are unlayered and Mantine's are in `@layer mantine`, so ours win.
+ */
+.tb-btn {
+  height: 28px;
+  min-height: 28px;
+  padding-inline: 10px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* SegmentedControl: 2px track padding + 24px segments = 28px total height. */
+.tb-seg {
+  padding: 2px;
+  border-radius: 4px;
+}
+
+.tb-seg-label {
+  display: flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.tb-seg-indicator {
+  border-radius: 3px;
+}
+
+/*
+ * Inspector ghost actions (Guideline impact, Templates, Draw, Pin, Verify chain, Paste copy to audit, ...).
+ * Calm secondary text at rest. Hover brightens the text and adds a faint surface fill.
+ */
+.ghost-btn {
+  height: 24px;
+  min-height: 24px;
+  padding-inline: 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-subtle);
+  background: transparent;
+}
+
+.ghost-btn:hover:not(:disabled):not([data-disabled]) {
+  color: var(--text-strong);
+  background: var(--neutral-bg);
 }
 
 .gate-banner {
@@ -673,7 +741,7 @@ body,
   align-items: center;
   justify-content: center;
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   color: #fff;
   border: 2px solid #fff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
@@ -833,9 +901,10 @@ body,
   min-width: 0;
 }
 
+/* One section label style for every inspector heading. min-height matches the 24px ghost buttons. */
 .section-title {
   margin: 0 0 8px;
-  min-height: 22px;
+  min-height: 24px;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -986,7 +1055,7 @@ body,
   align-items: center;
   justify-content: center;
   font-size: 10px;
-  font-weight: 650;
+  font-weight: 600;
   color: #fff;
   flex-shrink: 0;
 }
@@ -1084,8 +1153,8 @@ body,
 }
 
 .audit-action {
-  font-family: var(--mono);
   font-size: 11px;
+  font-weight: 500;
   color: var(--text-strong);
 }
 
@@ -1862,6 +1931,13 @@ body,
   color: var(--amber);
 }
 
+/* Calm inline status: the image has no text layer, so Brand audit runs OCR locally first. */
+.ocr-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .paste-audit-wrap {
   margin-top: 4px;
 }
@@ -1936,13 +2012,12 @@ body,
 
 .tamper-banner-title {
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: 0.03em;
 }
 
 .tamper-banner-detail {
   margin-top: 2px;
-  font-family: var(--mono);
   font-size: 11px;
   color: var(--text);
 }

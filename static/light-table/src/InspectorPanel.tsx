@@ -8,7 +8,6 @@ import {
   CircleCheck,
   Copy,
   Download,
-  Eye,
   Layers,
   Lock,
   Plus,
@@ -239,6 +238,7 @@ export default function InspectorPanel({
                 size="compact-xs"
                 variant="subtle"
                 color="gray"
+                className="ghost-btn"
                 leftSection={commandCopied ? <Check size={12} strokeWidth={2} /> : <Copy size={12} strokeWidth={2} />}
                 onClick={() => void copyVerifyCommand()}
               >
@@ -249,6 +249,7 @@ export default function InspectorPanel({
                   size="compact-xs"
                   variant="subtle"
                   color="gray"
+                  className="ghost-btn"
                   leftSection={<Download size={12} strokeWidth={2} />}
                   onClick={onDownloadVerificationBundle}
                 >
@@ -260,6 +261,7 @@ export default function InspectorPanel({
                   size="compact-xs"
                   variant="subtle"
                   color="gray"
+                  className="ghost-btn"
                   leftSection={<Download size={12} strokeWidth={2} />}
                   onClick={onDownloadProofImage}
                 >
@@ -284,6 +286,7 @@ export default function InspectorPanel({
               size="compact-xs"
               variant="subtle"
               color="gray"
+              className="ghost-btn"
               leftSection={<BookOpen size={12} strokeWidth={2} />}
               onClick={() => setImpactOpen(true)}
             >
@@ -341,10 +344,7 @@ export default function InspectorPanel({
       {(visualPreflight || ocrReady || (!hasCopyLayer && onAuditPastedCopy)) && (
         <section className="inspector-section">
           <h3 className="section-title">
-            <span>
-              <Eye size={11} strokeWidth={2} style={{ verticalAlign: -1, marginRight: 5 }} />
-              Visual preflight
-            </span>
+            <span>Visual preflight</span>
             {visualPreflight && (
               <span className="num preflight-dims">
                 {visualPreflight.width} x {visualPreflight.height} px
@@ -375,14 +375,12 @@ export default function InspectorPanel({
             </div>
           )}
           {ocrReady && (
-            <div style={{ marginTop: 8 }}>
-              <span
-                className="tag-neutral"
-                title="This image has no text layer. Brand audit reads its text in your browser with bundled WASM OCR. No external requests."
-              >
-                Zero-egress WASM OCR ready
-              </span>
-            </div>
+            <p
+              className="ocr-note"
+              title="This image has no text layer. Brand audit reads its text in your browser with bundled WASM OCR. No external requests."
+            >
+              Local WASM OCR ready
+            </p>
           )}
           {!hasCopyLayer && onAuditPastedCopy && (
             <div className="paste-audit-wrap">
@@ -390,6 +388,7 @@ export default function InspectorPanel({
                 size="compact-xs"
                 variant="subtle"
                 color="gray"
+                className="ghost-btn"
                 leftSection={
                   pasteOpen ? (
                     <ChevronDown size={12} strokeWidth={2} />
@@ -446,6 +445,7 @@ export default function InspectorPanel({
                     size="compact-xs"
                     variant="subtle"
                     color="gray"
+                    className="ghost-btn"
                     loading={templateBusy}
                     leftSection={<Layers size={12} strokeWidth={2} />}
                     rightSection={<ChevronDown size={12} strokeWidth={2} />}
@@ -498,6 +498,7 @@ export default function InspectorPanel({
               size="compact-xs"
               variant="subtle"
               color="gray"
+              className="ghost-btn"
               leftSection={<Plus size={12} strokeWidth={2} />}
               onClick={() => onSetTool('lockbox')}
             >
@@ -635,6 +636,7 @@ export default function InspectorPanel({
             size="compact-xs"
             variant="subtle"
             color="gray"
+            className="ghost-btn"
             leftSection={<Plus size={12} strokeWidth={2} />}
             onClick={() => onSetTool('pin')}
           >
@@ -784,6 +786,7 @@ export default function InspectorPanel({
                         size="compact-xs"
                         variant="subtle"
                         color="gray"
+                        className="ghost-btn"
                         loading={isCreating}
                         disabled={creatingTaskFor !== null && !isCreating}
                         onClick={(e) => {
@@ -798,6 +801,7 @@ export default function InspectorPanel({
                       size="compact-xs"
                       variant="subtle"
                       color="gray"
+                      className="ghost-btn"
                       onClick={(e) => {
                         e.stopPropagation();
                         onFocusPin(p.id);
@@ -843,6 +847,7 @@ export default function InspectorPanel({
                   size="compact-xs"
                   variant="subtle"
                   color="gray"
+                  className="ghost-btn"
                   loading={verifyingChain}
                   onClick={onVerifyAuditChain}
                 >

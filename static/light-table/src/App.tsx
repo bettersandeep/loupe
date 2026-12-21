@@ -32,6 +32,7 @@ import {
   MousePointer2,
   Plug,
   Plus,
+  ScanText,
   ShieldAlert,
   Sparkles,
   SquareDashed,
@@ -182,6 +183,16 @@ const COMPARE_DATA = [
     )
   }
 ];
+
+/**
+ * Class hooks for both SegmentedControls (canvas tool and compare mode).
+ * styles.css gives them the same 28px height, 4px radius, and 12px/500 text as the toolbar buttons.
+ */
+const SEGMENTED_CLASSNAMES = {
+  root: 'tb-seg',
+  label: 'tb-seg-label',
+  indicator: 'tb-seg-indicator'
+};
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -2851,9 +2862,10 @@ export default function App() {
                 <Menu position="bottom-start" shadow="md" width={220}>
                   <Menu.Target>
                     <Button
-                      size="compact-xs"
+                      size="xs"
                       variant="subtle"
                       color="gray"
+                      className="tb-btn"
                       loading={transitioning}
                       disabled={Boolean(busyMsg)}
                       rightSection={<ChevronDown size={12} strokeWidth={2} />}
@@ -2893,6 +2905,7 @@ export default function App() {
               value={tool}
               onChange={(v) => setTool(v as ToolMode)}
               data={TOOL_DATA}
+              classNames={SEGMENTED_CLASSNAMES}
               aria-label="Canvas tool"
             />
           )}
@@ -2900,9 +2913,9 @@ export default function App() {
           {attachments.length > 0 && (
             <Button
               size="xs"
-              variant="light"
-              color="violet"
-              leftSection={<Sparkles {...ICON} />}
+              variant="default"
+              className="tb-btn"
+              leftSection={<ScanText {...ICON} />}
               onClick={handleRunBrandAudit}
               disabled={Boolean(busyMsg)}
             >
@@ -2915,6 +2928,7 @@ export default function App() {
             <Button
               size="xs"
               variant="default"
+              className="tb-btn"
               leftSection={<Upload {...ICON} />}
               onClick={handleUploadV3Fix}
               disabled={Boolean(busyMsg)}
@@ -2937,6 +2951,7 @@ export default function App() {
                 <Button
                   size="xs"
                   variant={gate?.allowed && !selfApprovalBlocked ? 'filled' : 'default'}
+                  className="tb-btn"
                   leftSection={<Award {...ICON} />}
                   onClick={handleExportCertificate}
                   disabled={Boolean(busyMsg) || !gate?.allowed || selfApprovalBlocked}
@@ -2951,6 +2966,7 @@ export default function App() {
               <Button
                 size="xs"
                 variant="default"
+                className="tb-btn"
                 leftSection={<Download {...ICON} />}
                 onClick={handleDownloadVerificationBundle}
               >
@@ -2962,6 +2978,7 @@ export default function App() {
             <Button
               size="xs"
               variant="default"
+              className="tb-btn"
               leftSection={<Upload {...ICON} />}
               onClick={() => fileInputRef.current?.click()}
               disabled={Boolean(busyMsg) || !state?.issueKey}
@@ -2972,6 +2989,7 @@ export default function App() {
           <Button
             size="xs"
             variant="default"
+            className="tb-btn"
             leftSection={<Plug {...ICON} />}
             onClick={() => setConnectOpen(true)}
             disabled={!state?.issueKey}
@@ -3041,6 +3059,7 @@ export default function App() {
                   value={compareMode}
                   onChange={(v) => setCompareMode(v as CompareMode)}
                   data={COMPARE_DATA}
+                  classNames={SEGMENTED_CLASSNAMES}
                   aria-label="Compare mode"
                 />
                 {compareMode === 'split' && (
