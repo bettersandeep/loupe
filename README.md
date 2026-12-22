@@ -13,7 +13,10 @@ Loupe has zero egress.
 `manifest.yml` has no `permissions.external` section, so the app makes no outbound calls, and it is eligible for Runs on Atlassian.
 
 Judges: start with [JUDGES.md](JUDGES.md).
+User guide: [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 Legal and support: [PRIVACY.md](PRIVACY.md), [TERMS.md](TERMS.md), [SUPPORT.md](SUPPORT.md).
+
+![Loupe Light-Table in Jira showing Split diff, Lock Boxes, WCAG AA contrast check, and zero-egress WASM OCR](docs/screenshots/loupe-light-table.png)
 
 ## Numbers
 
