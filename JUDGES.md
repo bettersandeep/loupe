@@ -20,7 +20,7 @@ Older screens call it a Freeze-Magnet. It is the same thing.
 | Runs on Atlassian | 0 external hosts in `manifest.yml` (confirm "Eligible" in the Developer Console) |
 | Automated tests | 137 of 137 pass (`npm test`) |
 | Benchmark | 30 cases, see [benchmarks/RESULTS.md](benchmarks/RESULTS.md) |
-| Source | https://github.com/bettersandeep/prooflock |
+| Source | https://github.com/bettersandeep/loupe |
 
 ## Benchmark in one table
 
@@ -176,4 +176,3 @@ CI (`.github/workflows/ci.yml`) runs the same tests, the Custom UI build, and a 
 PNG files with no text layer are read by WASM OCR in the browser.
 No image leaves the browser, so the app keeps zero egress.
 The paraphrase check is a fixed list of rules, not a language model.
-Slack, Microsoft Teams, and Google Chat alerts come from your own Jira Automation rules, not from Loupe.

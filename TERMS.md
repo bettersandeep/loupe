@@ -73,4 +73,4 @@ The laws of India govern these terms.
 ## 12. Contact
 
 Email: support@bettersandeep.com
-Issues: https://github.com/bettersandeep/prooflock/issues
+Issues: https://github.com/bettersandeep/loupe/issues

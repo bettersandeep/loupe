@@ -3,7 +3,7 @@
 ## Contact
 
 Email: support@bettersandeep.com
-Bugs and feature requests: https://github.com/bettersandeep/prooflock/issues
+Bugs and feature requests: https://github.com/bettersandeep/loupe/issues
 Security issues: email only, not public issues.
 
 ## Response times
@@ -23,7 +23,7 @@ Browsers: current versions of Chrome, Firefox, Safari, and Edge.
 
 ## Report a bug
 
-1. Open https://github.com/bettersandeep/prooflock/issues and click New issue.
+1. Open https://github.com/bettersandeep/loupe/issues and click New issue.
 2. Name the Jira or Confluence page where the problem occurs.
 3. List the steps to reproduce it.
 4. Say what you expected and what you saw.
@@ -53,13 +53,6 @@ Figma: see [figma-plugin/README.md](figma-plugin/README.md).
 Photoshop UXP: see [adobe-uxp-plugin/README.md](adobe-uxp-plugin/README.md).
 Both plugins need the web trigger URL, the issue key, and the ingest token from Connect tools.
 
-### Rotate an ingest token
+### Zero external egress
 
-1. Open the Light-Table on the issue.
-2. Click Connect tools and rotate the token.
-3. Put the new token in each plugin, automation, and script.
-
-### Slack, Microsoft Teams, and Google Chat alerts
-
-Loupe makes no outbound calls.
-Use the Jira Automation recipe in Connect tools to send alerts from Jira.
+Loupe runs 100% inside Atlassian Cloud (`Runs on Atlassian` eligible) and makes no outbound network calls.

@@ -20,9 +20,7 @@ We do not use customer data to train AI models.
 Backend functions run on Atlassian Forge (Node.js 24, arm64).
 The user interface is Forge Custom UI. It runs in the user's browser inside Jira or Confluence.
 Pixel diff, PDF rendering, OCR, and certificate image generation run in the browser.
-Alerts to Slack, Microsoft Teams, or Google Chat are optional.
-You set them up in your own Jira Automation rules.
-Loupe does not send these alerts.
+Loupe makes zero outbound network calls and declares no `permissions.external` hosts or external web triggers.
 
 ## Data we store
 
@@ -64,19 +62,11 @@ Loupe asks for 7 scopes.
 
 Interactive resolvers run as the user and check Jira permissions.
 
-## Inbound uploads
+## Zero external egress
 
-The Figma plugin, the Photoshop UXP plugin, and scripts can send proofs to one Forge web trigger (`prooflock-ingest-hook`).
-Each request must include a random 192-bit token for one issue.
-The token goes in the `Authorization: Bearer` header, in the `X-ProofLock-Token` header, or in the JSON body.
-Before the token check, the app reads only the token and the issue key.
-It compares SHA-256 digests of the two tokens in constant time.
-The app decodes and validates the file only after the token is correct.
-A request with a wrong token gets HTTP 401 and changes no data.
-Tokens do not expire.
-A new token replaces the old one at once.
-Only a user with the Jira "Create attachments" permission can get or replace a token.
-The web trigger accepts files of 3 MB or less and checks the file type from its first bytes.
+Loupe runs 100% inside Atlassian Cloud (`Runs on Atlassian` eligible).
+It has no external servers, no outbound fetch permissions, and no inbound web triggers.
+All proof uploads flow through authenticated Jira attachments inside your Atlassian tenant.
 
 ## Security
 
@@ -108,4 +98,4 @@ We put changes to this policy in this file and update the date at the top.
 ## Contact
 
 Email: privacy@bettersandeep.com
-Issues: https://github.com/bettersandeep/prooflock/issues
+Issues: https://github.com/bettersandeep/loupe/issues

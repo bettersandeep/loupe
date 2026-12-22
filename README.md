@@ -49,8 +49,7 @@ Tests: 137 of 137 pass.
 - Campaign context: reads the parent epic, linked work items, and linked Confluence pages through Atlassian Teamwork Graph, and falls back to Jira and Confluence REST when the graph has no answer.
 - 6 MCP tools with audit: each Rovo or MCP tool call on a work item writes an `MCP_TOOL_INVOKED` entry to the audit chain. Refused calls are logged too.
 - Confluence macro: the Loupe Proof Card (`prooflock-proof-card`) shows live gate status, Lock Box results, and the SHA-256 stamp on a Confluence page.
-- Design tool plugins: Figma Desktop and Adobe Photoshop UXP plugins send artboards and text layers to a Jira issue.
-- Chat alerts: Slack, Microsoft Teams, and Google Chat alerts come from a Jira Automation recipe, not from the app.
+- Zero external egress: all OCR, PDF rendering, pixel diffing, and certificate signing run inside Atlassian Forge and the user's browser (`Runs on Atlassian` eligible).
 
 ## Architecture
 
@@ -153,11 +152,9 @@ The full judge guide is in [JUDGES.md](JUDGES.md).
 
 ## Security
 
-All computation and storage stay in Atlassian Forge and the browser.
-The only inbound endpoint is the Forge web trigger `prooflock-ingest-hook`.
-Each call needs a 192-bit token for one issue.
-The token is stored with `kvs.setSecret()` and checked in constant time before the app reads the payload.
-Only a user with the Jira "Create attachments" permission can get or rotate a token.
+All computation and storage stay in Atlassian Forge and the user's browser.
+`manifest.yml` declares zero `permissions.external` hosts, zero remotes, and zero external web triggers, keeping Loupe 100% eligible for `Runs on Atlassian`.
+Every audit log entry is SHA-256 hash-chained, and exported approval certificates are Ed25519-signed and verifiable offline.
 
 ## License
 
