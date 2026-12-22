@@ -1480,6 +1480,32 @@ export default function App() {
     }
   };
 
+  const handleSeedSuite = async () => {
+    const projectKey = contextInfo?.projectKey || resolvedProjectKey || undefined;
+    setBusyMsg('Creating 3 multi-version campaign tickets (v1, v2, v3)…');
+    try {
+      const res = (await invoke('seedCampaignSuite', { projectKey })) as {
+        ok?: boolean;
+        createdKeys?: string[];
+      };
+      const keys = res?.createdKeys || [];
+      const queueRes = (await invoke('listProjectProofs', { projectKey })) as {
+        items?: ProjectProofItem[];
+      };
+      setProjectItems(queueRes?.items || []);
+      showToast(
+        keys.length > 0
+          ? `Created ${keys.length} multi-version tickets: ${keys.join(', ')}.`
+          : 'Created 3 multi-version demo tickets.',
+        'success'
+      );
+    } catch (err: unknown) {
+      showToast(`Seed suite failed: ${formatError(err)}`, 'error');
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
   const handleUploadV3Fix = async () => {
     if (!state) return;
     const issueKey = state.issueKey;
@@ -2742,6 +2768,7 @@ export default function App() {
         busyMsg={busyMsg}
         projectItems={projectItems}
         onSeedDemo={() => void handleSeedDemo()}
+        onSeedSuite={() => void handleSeedSuite()}
         onOpenIssue={(issueKey) => {
           setSelectedIssueKey(issueKey);
           void loadIssueState(issueKey);

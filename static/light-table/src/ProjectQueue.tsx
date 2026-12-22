@@ -11,6 +11,7 @@ interface ProjectQueueProps {
   busyMsg: string | null;
   projectItems: ProjectProofItem[];
   onSeedDemo: () => void;
+  onSeedSuite?: () => void;
   onOpenIssue: (issueKey: string) => void;
   toastNode: ReactNode;
 }
@@ -23,6 +24,7 @@ export default function ProjectQueue({
   busyMsg,
   projectItems,
   onSeedDemo,
+  onSeedSuite,
   onOpenIssue,
   toastNode
 }: ProjectQueueProps) {
@@ -39,6 +41,11 @@ export default function ProjectQueue({
           )}
         </div>
         <div className="topbar-right">
+          {onSeedSuite && (
+            <Button size="xs" variant="default" onClick={onSeedSuite} loading={Boolean(busyMsg)}>
+              Seed 3 demo tickets
+            </Button>
+          )}
           <Button size="xs" onClick={onSeedDemo} loading={Boolean(busyMsg)} leftSection={<Plus {...ICON} />}>
             Create demo proof
           </Button>

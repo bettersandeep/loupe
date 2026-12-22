@@ -1136,6 +1136,256 @@ resolver.define('seedGoldenDemo', async (req) => {
   };
 });
 
+resolver.define('seedCampaignSuite', async (req) => {
+  const rawProjectKey = req.payload?.projectKey || req.context?.extension?.project?.key;
+  const projectKey = rawProjectKey ? normalizeProjectKey(rawProjectKey) : '';
+  if (!projectKey) {
+    throw new Error('Open Loupe Studio inside a Jira project to seed the 3-ticket demo suite.');
+  }
+
+  const metaRes = await api.asUser().requestJira(
+    route`/rest/api/3/issue/createmeta/${projectKey}/issuetypes`
+  );
+  let issueTypeId = null;
+  if (metaRes.ok) {
+    const meta = await metaRes.json();
+    const types = meta.issueTypes || meta.values || [];
+    const task =
+      types.find((t) => /task|story/i.test(t.name) && !t.subtask) ||
+      types.find((t) => !t.subtask) ||
+      types[0];
+    issueTypeId = task?.id || null;
+  }
+
+  const { DEMO_BANNERS, DEMO_COPY_LAYERS } = await import('./demoAssets');
+  const now = new Date().toISOString();
+
+  const specs = [
+    {
+      summary: 'NovaCard Pro Q1 Launch Banner - Legal & Brand Creative Proof',
+      files: ['novacard_banner_v1.png', 'novacard_banner_v2_agency.png'],
+      activeIndex: 1,
+      approved: false,
+      zones: [
+        {
+          id: 'fz-fdic-disclaimer',
+          label: 'FDIC & APR Legal Disclaimer',
+          owner: 'Legal Compliance',
+          xPct: 4.3,
+          yPct: 84.4,
+          wPct: 91.4,
+          hPct: 11.4,
+          tolerancePct: 1.5,
+          driftPct: 0,
+          violated: false
+        },
+        {
+          id: 'fz-price-badge',
+          label: 'Approved $59/mo Price Badge',
+          owner: 'Finance & Pricing',
+          xPct: 5.2,
+          yPct: 55.2,
+          wPct: 21.8,
+          hPct: 14.6,
+          tolerancePct: 1.5,
+          driftPct: 0,
+          violated: false
+        }
+      ],
+      pin: {
+        id: 'pin-suite-1',
+        xPct: 40,
+        yPct: 62,
+        severity: 'info',
+        author: 'Maya (Brand Lead)',
+        title: 'Larger CTA looks sharper',
+        text: 'Check that the footer disclaimer and $59/mo badge did not shift in v2.'
+      }
+    },
+    {
+      summary: 'CardioClear 20mg Patient Brochure - FDA Boxed Warning Proof',
+      files: [
+        'cardioclear_brochure_v1.png',
+        'cardioclear_brochure_v2_tampered.png',
+        'cardioclear_brochure_v3_fixed.png'
+      ],
+      activeIndex: 1,
+      approved: false,
+      zones: [
+        {
+          id: 'fz-fda-boxed-warning',
+          label: 'FDA Boxed Warning',
+          owner: 'Medical & Regulatory Affairs',
+          xPct: 4.2,
+          yPct: 81.5,
+          wPct: 91.6,
+          hPct: 13.5,
+          tolerancePct: 1.5,
+          driftPct: 0,
+          violated: false
+        },
+        {
+          id: 'fz-dosage-card',
+          label: 'Approved 20 mg Dosage',
+          owner: 'Clinical Safety',
+          xPct: 56.5,
+          yPct: 28.0,
+          wPct: 39.0,
+          hPct: 37.0,
+          tolerancePct: 1.5,
+          driftPct: 0,
+          violated: false
+        }
+      ],
+      pin: {
+        id: 'pin-suite-2',
+        xPct: 72,
+        yPct: 47,
+        severity: 'blocker',
+        author: 'Dr. Priya Nair (Medical Review)',
+        title: 'Dosage altered to 40 mg in v2',
+        text: 'v2 changed maintenance dose to 40 mg and truncated the FDA Boxed Warning. Switch active version to v3 to inspect the corrected fix.'
+      }
+    },
+    {
+      summary: 'NovaCard Enterprise Pricing Card - v1 to v3 Approved Release',
+      files: [
+        'enterprise_pricing_v1.png',
+        'enterprise_pricing_v2_shift.png',
+        'enterprise_pricing_v3_approved.png'
+      ],
+      activeIndex: 2,
+      approved: true,
+      zones: [
+        {
+          id: 'fz-ent-price',
+          label: 'Enterprise $149/seat/mo Price',
+          owner: 'Finance & Pricing',
+          xPct: 55.5,
+          yPct: 26.0,
+          wPct: 40.0,
+          hPct: 39.0,
+          tolerancePct: 1.5,
+          driftPct: 0,
+          violated: false
+        },
+        {
+          id: 'fz-ent-footnote',
+          label: 'Annual Billing & FDIC Footnote',
+          owner: 'Legal Compliance',
+          xPct: 4.5,
+          yPct: 84.0,
+          wPct: 91.0,
+          hPct: 11.5,
+          tolerancePct: 1.5,
+          driftPct: 0,
+          violated: false
+        }
+      ],
+      pin: {
+        id: 'pin-suite-3',
+        xPct: 24,
+        yPct: 68,
+        severity: 'info',
+        author: 'Alex Chen (Design Ops)',
+        title: '1px button polish cleared Lock Boxes',
+        text: 'v2 adjusted CTA alignment by 1px with zero Lock Box drift; v3 headline update approved for release.'
+      }
+    }
+  ];
+
+  try {
+    await ensureConfluenceBrandGuide();
+  } catch (err) {
+    console.warn('seedCampaignSuite: Confluence Brand Guide skipped:', err?.message);
+  }
+
+  const createdKeys = [];
+  for (const spec of specs) {
+    const createRes = await api.asUser().requestJira(route`/rest/api/3/issue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fields: {
+          project: { key: projectKey },
+          summary: spec.summary,
+          ...(issueTypeId ? { issuetype: { id: issueTypeId } } : { issuetype: { name: 'Task' } })
+        }
+      })
+    });
+    if (!createRes.ok) {
+      const errTxt = await createRes.text().catch(() => '');
+      throw new Error(`Could not create demo Jira issue (${createRes.status}): ${errTxt}`);
+    }
+    const created = await createRes.json();
+    const issueKey = created.key;
+    createdKeys.push(issueKey);
+
+    const uploadedIds = [];
+    for (const filename of spec.files) {
+      const att = await uploadJiraAttachment(
+        issueKey,
+        filename,
+        'image/png',
+        Buffer.from(DEMO_BANNERS[filename], 'base64')
+      );
+      const attId = String(att.id);
+      uploadedIds.push(attId);
+      if (DEMO_COPY_LAYERS[filename]?.blocks) {
+        await saveCopyLayer(issueKey, attId, DEMO_COPY_LAYERS[filename].blocks);
+      }
+    }
+
+    const baselineId = uploadedIds[0];
+    const activeId = uploadedIds[spec.activeIndex] || uploadedIds[uploadedIds.length - 1];
+    const record = await loadProofRecord(issueKey);
+    record.baselineAttachmentId = baselineId;
+    record.activeAttachmentId = activeId;
+    record.uploadedByAccountId = req.context?.accountId || null;
+    record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, uploadedIds);
+    record.pendingVerification = !spec.approved;
+    record.freezeZones = spec.zones.map((z) => ({ ...z, baselineAttachmentId: baselineId }));
+    record.pins = [
+      {
+        ...spec.pin,
+        attachmentId: activeId,
+        authorType: 'human',
+        resolved: spec.approved,
+        createdAt: now
+      }
+    ];
+
+    let seededAudit = appendHashedAuditEntry([], {
+      at: now,
+      actor: 'Loupe Demo Seeder',
+      action: 'SEEDED_DEMO',
+      detail: `Uploaded ${spec.files.length} artwork versions (${spec.files.join(', ')}) and locked ${spec.zones.length} Lock Boxes.`
+    });
+    if (spec.approved) {
+      record.approvedAt = now;
+      record.approvedBy = 'Legal Compliance Reviewer';
+      record.approvedByAccountId = 'demo-legal-reviewer';
+      record.approvedAttachmentId = activeId;
+      record.approvalDigest = computeRecordDigest(record);
+      seededAudit = appendHashedAuditEntry(seededAudit, {
+        at: now,
+        actor: 'Legal Compliance Reviewer',
+        action: 'APPROVED_PROOF',
+        detail: `Signed off ${spec.files[spec.activeIndex]} with 0 Lock Box drift and verified SHA-256 certificate.`
+      });
+    } else {
+      clearApprovalFields(record);
+    }
+    record.auditLog = seededAudit;
+    record.tamperDrill = null;
+    record.tamperFrozen = false;
+    record.auditGenesisHash = null;
+    await saveProofRecord(issueKey, record);
+  }
+
+  return { ok: true, createdKeys };
+});
+
 resolver.define('uploadFixedV3', async (req) => {
   const issueKey = requireIssueKey(req);
   await assertIssuePermission(issueKey, 'EDIT_ISSUES');
