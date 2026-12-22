@@ -1362,16 +1362,20 @@ resolver.define('seedCampaignSuite', async (req) => {
       detail: `Uploaded ${spec.files.length} artwork versions (${spec.files.join(', ')}) and locked ${spec.zones.length} Lock Boxes.`
     });
     if (spec.approved) {
+      const { createHash } = await import('node:crypto');
+      const liveSha256 = createHash('sha256')
+        .update(Buffer.from(DEMO_BANNERS[spec.files[spec.activeIndex]], 'base64'))
+        .digest('hex');
       record.approvedAt = now;
       record.approvedBy = 'Legal Compliance Reviewer';
       record.approvedByAccountId = 'demo-legal-reviewer';
       record.approvedAttachmentId = activeId;
-      record.approvalDigest = computeRecordDigest(record);
+      record.approvedSha256 = liveSha256;
       seededAudit = appendHashedAuditEntry(seededAudit, {
         at: now,
         actor: 'Legal Compliance Reviewer',
         action: 'APPROVED_PROOF',
-        detail: `Signed off ${spec.files[spec.activeIndex]} with 0 Lock Box drift and verified SHA-256 certificate.`
+        detail: `Signed off ${spec.files[spec.activeIndex]} with 0 Lock Box drift and verified SHA-256 certificate (${liveSha256.slice(0, 12)}).`
       });
     } else {
       clearApprovalFields(record);

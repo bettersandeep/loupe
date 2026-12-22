@@ -1220,7 +1220,19 @@ body,
 }
 
 .queue-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 16px;
+  flex-wrap: wrap;
   margin-bottom: 16px;
+}
+
+.queue-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .queue-title {

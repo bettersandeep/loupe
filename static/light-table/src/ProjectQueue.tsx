@@ -40,16 +40,6 @@ export default function ProjectQueue({
             </>
           )}
         </div>
-        <div className="topbar-right">
-          {onSeedSuite && (
-            <Button size="xs" variant="default" onClick={onSeedSuite} loading={Boolean(busyMsg)}>
-              Seed 3 demo tickets
-            </Button>
-          )}
-          <Button size="xs" onClick={onSeedDemo} loading={Boolean(busyMsg)} leftSection={<Plus {...ICON} />}>
-            Create demo proof
-          </Button>
-        </div>
       </header>
 
       {loading ? (
@@ -57,10 +47,22 @@ export default function ProjectQueue({
       ) : projectItems.length > 0 ? (
         <main className="queue">
           <div className="queue-head">
-            <h1 className="queue-title">Creative proof queue</h1>
-            <p className="queue-sub">
-              Open a work item to compare versions, inspect legal Lock Boxes, and run a Rovo brand audit.
-            </p>
+            <div>
+              <h1 className="queue-title">Creative proof queue</h1>
+              <p className="queue-sub">
+                Open a work item to compare versions, inspect legal Lock Boxes, and run a Rovo brand audit.
+              </p>
+            </div>
+            <div className="queue-head-actions">
+              {onSeedSuite && (
+                <Button size="xs" variant="default" onClick={onSeedSuite} loading={Boolean(busyMsg)}>
+                  Seed 3 demo tickets
+                </Button>
+              )}
+              <Button size="xs" onClick={onSeedDemo} loading={Boolean(busyMsg)} leftSection={<Plus {...ICON} />}>
+                Create demo proof
+              </Button>
+            </div>
           </div>
           <div className="queue-list" role="list">
             {projectItems.map((item) => (
