@@ -363,7 +363,7 @@ test('src/rovo.js handles invalid issueKey, enforces Jira permissions, and cover
   assert.equal(approveOk.ok, true);
   assert.equal(approveOk.publishAllowed, true);
   assert.ok(approveOk.approvedAt);
-  assert.equal(kvsMap.get('proof:MKT-11').approvedBy, 'ProofLock Rovo Auditor');
+  assert.equal(kvsMap.get('proof:MKT-11').approvedBy, 'Loupe Rovo Auditor');
 
   // Pending verification path: zones not yet evaluated against activeAttachmentId report PENDING_VERIFICATION.
   kvsMap.set('proof:MKT-12', {
@@ -504,12 +504,12 @@ test('every Rovo/MCP tool call is written to the SHA-256 audit chain with source
 
   await rovo.checkFreezeZones({ issueKey: 'MCP-1' }, { accountId: 'acct-a' });
   assert.equal(toolEntries().length, 1);
-  assert.equal(toolEntries()[0].actor, 'ProofLock Rovo Auditor (on behalf of acct-a)');
+  assert.equal(toolEntries()[0].actor, 'Loupe Rovo Auditor (on behalf of acct-a)');
   assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=check-freeze-zones outcome=ok');
 
   await rovo.auditBrandGuidelines({ issueKey: 'MCP-1' }, { principal: { accountId: 'acct-b' } });
   assert.equal(toolEntries()[0].detail, 'source=rovo-mcp tool=audit-brand-guidelines outcome=ok');
-  assert.equal(toolEntries()[0].actor, 'ProofLock Rovo Auditor (on behalf of acct-b)');
+  assert.equal(toolEntries()[0].actor, 'Loupe Rovo Auditor (on behalf of acct-b)');
 
   // Unauthorized calls must NOT write to the audit chain (prevents audit-log eviction DoS).
   perms = { BROWSE_PROJECTS: true, EDIT_ISSUES: false };

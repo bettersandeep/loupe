@@ -28,21 +28,21 @@ Loupe stores data only in Forge Key-Value Storage (`@forge/kvs`) and in Jira and
 
 | Storage key or location | Contents |
 | :--- | :--- |
-| `proof:<issueKey>` | Lock Box (Freeze-Magnet) coordinates, pixel drift results, review pins and comments, the SHA-256 hash-chained audit log, the uploader account ID, and approval data. |
-| `copy:<issueKey>:<attachmentId>` | Text and text positions from a proof file (PDF text layer, OCR result, Figma or Photoshop text layers). |
+| `proof:<issueKey>` | Lock Box coordinates, pixel drift results, review pins and comments, the SHA-256 hash-chained audit log, the uploader account ID, and approval data. |
+| `copy:<issueKey>:<attachmentId>` | Text and text positions from a proof file (PDF text layer or in-browser WASM OCR result). |
 | `project_index:<projectKey>` | A list of proofs in a project for the project queue and the Confluence macro. |
+| `lockbox_templates:<projectKey>` | Reusable project Lock Box templates and creator display name. |
 | `sod_policy:<projectKey>` | The Separation of Duties setting for a project. |
-| `ingest_token:<issueKey>` | The ingest token for one issue, stored with `kvs.setSecret()`. |
-| `ingest_config:<issueKey>` | The account ID of the user who created the ingest token, and the time. Ingested proofs are attributed to this account for Separation of Duties. |
+| `certificate_signing_key` | Tenant Ed25519 signing key pair stored with `kvs.setSecret()` for offline-verifiable approval certificates. |
 | `upload_chunk:<issueKey>:<uploadId>:<chunkIndex>` | Temporary base64 parts of a proof file or certificate image that is too large for one request. The app deletes all parts of an upload when it joins them, and also when the upload fails. Parts of an upload that the browser abandons before the last request stay until the app is uninstalled. |
-| Jira issue property `prooflock` | The current Publish Gate result, used by the workflow validator. |
+| Jira issue property `prooflock` | Cached gate status label read by `jira:issueContext` (`getIssueContextProperties`) to render the collapsed sidebar badge. The workflow validator reads Forge KVS directly and never trusts this property. |
 | Jira attachments | Proof files and exported approval certificates. |
 | Confluence pages | The optional Brand Guidelines page that the demo can create. |
 
 ## Personal data
 
 Loupe stores Atlassian account IDs and display names in review pins and audit entries.
-It also stores the account ID of the uploader, the approver, and the ingest token creator.
+It also stores the account ID of the uploader and approver.
 It uses account IDs to enforce Separation of Duties.
 Loupe does not store email addresses, passwords, phone numbers, or payment data.
 

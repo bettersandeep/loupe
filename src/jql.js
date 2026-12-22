@@ -97,7 +97,7 @@ async function answerProofJqlFunction(args, functionName, recordMatches) {
     return { jql: buildIssueKeyClause(visibleKeys, operator) };
   } catch (err) {
     console.error(`${functionName}() failed:`, err?.message || err);
-    return { error: `${functionName}() could not read the PROOFLOCK gate state. Try again.` };
+    return { error: `${functionName}() could not read the Loupe gate state. Try again.` };
   }
 }
 
@@ -125,16 +125,16 @@ export async function getIssueContextProperties(payload) {
     payload?.extension?.issue?.key || payload?.context?.extension?.issue?.key
   );
   if (!issueKey) {
-    return { label: 'PROOFLOCK Creative Proofing' };
+    return { label: 'Loupe Creative Proofing' };
   }
   const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}/properties/prooflock`);
   if (!res.ok) {
-    return { label: 'PROOFLOCK Creative Proofing' };
+    return { label: 'Loupe Creative Proofing' };
   }
   const value = (await res.json())?.value || {};
   const badge = value.statusLabel ? value : syncIssuePropertyLabel(value);
   return {
-    label: 'PROOFLOCK Creative Proofing',
+    label: 'Loupe Creative Proofing',
     status: {
       type: 'lozenge',
       value: { label: badge.statusLabel, type: badge.statusType }

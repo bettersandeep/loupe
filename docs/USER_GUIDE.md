@@ -13,8 +13,8 @@ It runs 100% inside Atlassian Cloud (`Runs on Atlassian` eligible) with zero ext
 
 ## 1. Open Loupe Studio & Seed Demo Tickets
 
-1. In Jira Cloud, open **Apps -> Loupe Studio** (or open any Jira issue and click **Loupe**).
-2. Click **Seed 3 demo tickets** in the Creative proof queue header to create three multi-version tickets (`NovaCard Pro`, `CardioClear 20mg`, and `NovaCard Enterprise`).
+1. In Jira Cloud, open **Apps -> Loupe Studio** (or open any Jira issue and open **Loupe Light-Table** or the **Loupe Gate** sidebar card).
+2. On an empty project, click **Launch the NovaCard Pro demo**. Once tickets exist in the queue, click **Seed 3 demo tickets** in the Creative proof queue header to add three multi-version tickets (`NovaCard Pro`, `CardioClear 20mg`, and `NovaCard Enterprise`).
 3. Click **Open** on any ticket to launch the Light-Table.
 
 ## 2. Compare Artwork Versions
@@ -32,7 +32,7 @@ It runs 100% inside Atlassian Cloud (`Runs on Atlassian` eligible) with zero ext
 
 ## 4. Drop Spatial Review Pins
 
-1. Press `P` (or click **Pin**) and click directly on the artwork to drop a comment pin (`Info` or `Compliance Blocker`).
+1. Press `P` (or click **Pin**) and click directly on the artwork to drop a comment pin (`Info`, `Change`, or `Blocker`).
 2. Open blocker pins keep the Publish Gate blocked until resolved.
 
 ## 5. Run Brand Audit & In-Browser OCR
@@ -68,4 +68,4 @@ node scripts/verify-certificate.mjs <certificate.json> <proof.png>
 
 1. In Atlassian Administration, go to **Apps -> Connected apps** and enable **Loupe MCP** (`prooflock-mcp`).
 2. In Rovo Chat, ask **Loupe Auditor**: `"Is this campaign ready to publish?"`
-3. External MCP clients (Claude Code, Cursor, Codex) can invoke all 6 tools (`check-freeze-zones`, `audit-brand-guidelines`, `approve-and-comment-proof`, `get-proof-audit-trail`, `list-blocked-proofs`, `check-guideline-impact`). Every call is recorded in the SHA-256 audit chain.
+3. External MCP clients (Claude Code, Cursor, Codex) can invoke all 6 tools (`check-freeze-zones`, `audit-brand-guidelines`, `approve-proof-cert`, `list-open-proofs`, `get-guideline-impact`, `verify-audit-chain`). Every call is recorded in the SHA-256 audit chain.

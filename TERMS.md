@@ -29,15 +29,8 @@ Your legal and compliance teams make the final approval of each creative.
 
 Do not use Loupe to break the law or to store content that you have no right to store.
 Do not try to get access to data of other tenants.
-Do not try to bypass the web trigger token check.
 
-## 5. Ingest tokens
-
-Each issue has its own ingest token for the Figma plugin, the Photoshop UXP plugin, and scripts.
-Keep these tokens secret.
-If a token leaks, rotate it in Connect tools.
-
-## 6. Your data
+## 5. Your data
 
 You own your content.
 We process it only to run the app.

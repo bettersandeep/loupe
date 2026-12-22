@@ -63,18 +63,16 @@ static/light-table/        Custom UI (React 19 + Mantine 9, Vite)  -> builds to 
   pdfEngine.ts             pdfjs-dist: PDF page -> PNG + positioned text layer (lazy-loaded)
   InspectorPanel.tsx       Audit chain badge, Tamper Drill, Separation of Duties switch
   ConfluenceProofCard.tsx  Confluence proof card macro
-  ConnectToolsModal.tsx    Figma / Photoshop / curl setup and the Jira Automation recipe
   ErrorBoundary.tsx        Fallback card instead of a blank iframe
         |
         | @forge/bridge invoke()
         v
 src/                       Forge functions (Node.js 24)
   index.js                 UI resolvers, issue-updated trigger, Publish Gate validator, Tamper Drill
-  storage.js               Forge KVS records + "prooflock" issue property (gate result), Separation of Duties
+  storage.js               Forge KVS records + "prooflock" issue property (sidebar badge), Separation of Duties
   jql.js                   prooflockBlocked() / prooflockTampered() JQL functions, sidebar badge
   rovo.js                  Loupe Auditor and the 6 MCP tools with audit logging
   twg.js                   Campaign context: Teamwork Graph with Jira and Confluence REST fallback
-  ingest.js                Token-checked inbound uploads (Figma, Photoshop, CLI)
   proofHelpers.js          Pure helpers shared by the above (unit-tested)
         |
         v
@@ -84,7 +82,6 @@ scripts/verify-certificate.mjs   Offline certificate check (Ed25519, audit chain
 ```
 
 Modules: `jira:issuePanel`, `jira:issueContext`, `jira:jqlFunction`, `jira:globalPage`, `jira:projectPage`, `jira:workflowValidator`, `jira:dashboardGadget`, `macro`, `trigger`, `rovo:agent`, `rovo:mcp`, `rovo:skill`, and `action` (see `manifest.yml`).
-Design tool plugins: `figma-plugin/` (Figma Desktop) and `adobe-uxp-plugin/` (Adobe Photoshop UXP).
 The Light-Table follows the Jira light or dark theme.
 
 Internal names still use `prooflock` (module keys, storage keys, JQL functions, the issue property).
@@ -118,17 +115,6 @@ forge deploy --non-interactive -e development
 forge install --non-interactive --site <your-site>.atlassian.net --product jira --environment development
 forge install --non-interactive --site <your-site>.atlassian.net --product confluence --environment development
 ```
-
-## Figma plugin setup
-
-1. In Figma Desktop, open Plugins -> Development -> Import plugin from manifest, and select `figma-plugin/manifest.json`.
-2. In Jira, open the Loupe Light-Table on the target work item and click Connect tools.
-3. Copy the web trigger URL, the issue key, and the ingest token for that issue into the plugin.
-4. Select a Frame, Component, or Group and click Send Selected Frame to Jira.
-
-The plugin sends a PNG and every visible text layer with its position, so the brand audit works on the first push.
-Details: [figma-plugin/README.md](figma-plugin/README.md).
-Photoshop UXP setup: [adobe-uxp-plugin/README.md](adobe-uxp-plugin/README.md).
 
 ## Two-minute tour
 

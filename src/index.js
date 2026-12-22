@@ -1206,8 +1206,7 @@ resolver.define('seedCampaignSuite', async (req) => {
       summary: 'CardioClear 20mg Patient Brochure - FDA Boxed Warning Proof',
       files: [
         'cardioclear_brochure_v1.png',
-        'cardioclear_brochure_v2_tampered.png',
-        'cardioclear_brochure_v3_fixed.png'
+        'cardioclear_brochure_v2_tampered.png'
       ],
       activeIndex: 1,
       approved: false,
@@ -1244,7 +1243,7 @@ resolver.define('seedCampaignSuite', async (req) => {
         severity: 'blocker',
         author: 'Dr. Priya Nair (Medical Review)',
         title: 'Dosage altered to 40 mg in v2',
-        text: 'v2 changed maintenance dose to 40 mg and truncated the FDA Boxed Warning. Switch active version to v3 to inspect the corrected fix.'
+        text: 'v2 changed the approved 20 mg maintenance dose to 40 mg and truncated the FDA Boxed Warning. Upload a corrected v3 proof to unblock.'
       }
     },
     {
@@ -1344,7 +1343,11 @@ resolver.define('seedCampaignSuite', async (req) => {
     record.uploadedByAccountId = req.context?.accountId || null;
     record.ingestedAttachmentIds = trackIngestedAttachmentIds(record.ingestedAttachmentIds, uploadedIds);
     record.pendingVerification = !spec.approved;
-    record.freezeZones = spec.zones.map((z) => ({ ...z, baselineAttachmentId: baselineId }));
+    record.freezeZones = spec.zones.map((z) => ({
+      ...z,
+      baselineAttachmentId: baselineId,
+      ...(spec.approved ? { evaluatedAttachmentId: activeId } : {})
+    }));
     record.pins = [
       {
         ...spec.pin,
@@ -1361,29 +1364,26 @@ resolver.define('seedCampaignSuite', async (req) => {
       action: 'SEEDED_DEMO',
       detail: `Uploaded ${spec.files.length} artwork versions (${spec.files.join(', ')}) and locked ${spec.zones.length} Lock Boxes.`
     });
+    record.auditLog = seededAudit;
+    record.tamperDrill = null;
+    record.tamperFrozen = false;
+    record.auditGenesisHash = null;
     if (spec.approved) {
       const { createHash } = await import('node:crypto');
       const liveSha256 = createHash('sha256')
         .update(Buffer.from(DEMO_BANNERS[spec.files[spec.activeIndex]], 'base64'))
         .digest('hex');
-      record.approvedAt = now;
-      record.approvedBy = 'Legal Compliance Reviewer';
-      record.approvedByAccountId = 'demo-legal-reviewer';
-      record.approvedAttachmentId = activeId;
-      record.approvedSha256 = liveSha256;
-      seededAudit = appendHashedAuditEntry(seededAudit, {
-        at: now,
+      await stampApproval(issueKey, record, {
+        approvedBy: 'Legal Compliance Reviewer',
+        approvedByAccountId: 'demo-legal-reviewer',
+        liveSha256,
         actor: 'Legal Compliance Reviewer',
         action: 'APPROVED_PROOF',
-        detail: `Signed off ${spec.files[spec.activeIndex]} with 0 Lock Box drift and verified SHA-256 certificate (${liveSha256.slice(0, 12)}).`
+        detail: `Signed off ${spec.files[spec.activeIndex]} with 0 Lock Box drift and Ed25519 certificate (${liveSha256.slice(0, 12)}).`
       });
     } else {
       clearApprovalFields(record);
     }
-    record.auditLog = seededAudit;
-    record.tamperDrill = null;
-    record.tamperFrozen = false;
-    record.auditGenesisHash = null;
     await saveProofRecord(issueKey, record);
   }
 
@@ -1701,7 +1701,9 @@ resolver.define('listProjectProofs', async (req) => {
         const key = iss.key;
         const pKey = iss.fields?.project?.key || key.split('-')[0];
         if (!defaultProjectKey) defaultProjectKey = pKey;
-        const imgCount = (iss.fields?.attachment || []).filter(isProofAttachment).length;
+        const imgCount = (iss.fields?.attachment || []).filter(
+          (a) => isProofAttachment(a) && !/^PROOFLOCK_CERTIFICATE_/i.test(a.filename || '')
+        ).length;
         const idxItem = indexed[key] || null;
         return {
           issueKey: key,
@@ -1999,7 +2001,7 @@ export async function onIssueUpdated(event) {
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
     actor: 'Jira Trigger',
     action: 'NEW_ATTACHMENT_DETECTED',
-    detail: `New attachment (${externalProofs.map((e) => e.name).join(', ')}) locked Publish Gate until Freeze-Magnets verify.`
+    detail: `New attachment (${externalProofs.map((e) => e.name).join(', ')}) locked Publish Gate until Lock Boxes verify.`
   });
   await saveProofRecord(issueKey, record, { useApp: true });
 }
@@ -2010,7 +2012,7 @@ export async function validatePublishGate(event) {
     if (!issueKey) {
       return {
         result: false,
-        errorMessage: 'PROOFLOCK could not identify the work item.'
+        errorMessage: 'Loupe could not identify the work item.'
       };
     }
 
@@ -2025,7 +2027,7 @@ export async function validatePublishGate(event) {
     if (blocker) {
       return {
         result: false,
-        errorMessage: `PROOFLOCK Blocked: ${blocker}`
+        errorMessage: `Loupe Blocked: ${blocker}`
       };
     }
     return { result: true };
@@ -2033,7 +2035,7 @@ export async function validatePublishGate(event) {
     console.error('validatePublishGate failed closed:', err?.message || err);
     return {
       result: false,
-      errorMessage: 'PROOFLOCK could not verify the proof gate right now. Try again.'
+      errorMessage: 'Loupe could not verify the proof gate right now. Try again.'
     };
   }
 }

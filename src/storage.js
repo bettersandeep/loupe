@@ -457,7 +457,7 @@ export function computeGate(record, { strictSod = false, currentSha256 = null } 
     tamperFrozen,
     summary: allowed
       ? (record.freezeZones || []).length > 0
-        ? `Cleared: all ${record.freezeZones.length} Legal Freeze-Magnet(s) verified and 0 blocker pins open.`
+        ? `Cleared: all ${record.freezeZones.length} Lock Box(es) verified and 0 blocker pins open.`
         : 'Cleared: no active blocks.'
       : `Blocked: ${reasons.join('; ')}.`
   };
@@ -850,7 +850,7 @@ export async function auditAndPinBrandViolations(issueKey) {
       xPct: f.xPct,
       yPct: f.yPct,
       severity: f.severity,
-      author: 'ProofLock Rovo Auditor',
+      author: 'Loupe Rovo Auditor',
       authorType: 'rovo',
       title: f.ruleName,
       text,
@@ -861,7 +861,7 @@ export async function auditAndPinBrandViolations(issueKey) {
 
   record.pins = [...keptPins, ...newPins];
   record.auditLog = appendHashedAuditEntry(record.auditLog, {
-    actor: 'ProofLock Rovo Auditor',
+    actor: 'Loupe Rovo Auditor',
     action: 'BRAND_AUDIT',
     detail: `Checked against ${guideline.source}: ${findings.length} finding(s).`
   });

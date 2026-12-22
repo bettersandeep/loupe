@@ -2426,7 +2426,7 @@ test('validatePublishGate: enforces Forge KVS gate, newer attachment check, audi
   });
   const blockedViolated = await validatePublishGate({ issue: { key: 'MKT-200' } });
   assert.equal(blockedViolated.result, false);
-  assert.match(blockedViolated.errorMessage, /PROOFLOCK Blocked:.*FDIC Footer/);
+  assert.match(blockedViolated.errorMessage, /Loupe Blocked:.*FDIC Footer/);
 
   // Pending KVS record blocks
   kvsMap.set('proof:MKT-201', {
@@ -3806,7 +3806,7 @@ test('Wave 5: prooflockBlocked() and prooflockTampered() JQL functions return on
 
   // Jira failure is a clean { error }, never a throw.
   projectSearchStatus = 500;
-  assert.match((await prooflockBlockedJql(clause('in'))).error, /could not read the PROOFLOCK gate state/);
+  assert.match((await prooflockBlockedJql(clause('in'))).error, /could not read the Loupe gate state/);
 });
 
 test('Wave 5: manifest wires dynamicProperties and both JQL functions to src/jql.js and stays zero-egress', () => {

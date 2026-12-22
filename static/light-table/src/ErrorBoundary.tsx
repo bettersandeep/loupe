@@ -28,7 +28,7 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     // Keeps the full stack in the browser console for support and debugging.
-    console.error('PROOFLOCK Light-Table crashed:', error, info.componentStack);
+    console.error('Loupe Light-Table crashed:', error, info.componentStack);
   }
 
   render() {
@@ -43,7 +43,7 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
               <ThemeIcon color="red" variant="light" size="lg" radius="md">
                 <TriangleAlert size={18} />
               </ThemeIcon>
-              <Title order={4}>PROOFLOCK could not load the Light-Table</Title>
+              <Title order={4}>Loupe could not load the Light-Table</Title>
             </Group>
             <Text size="sm" c="dimmed">
               An unexpected error stopped the view. Your proofs, pins, and Lock Boxes are safe in Jira. Try recovering in place or reload the frame.

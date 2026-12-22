@@ -354,7 +354,7 @@ export function buildAdfDescription(lines) {
     content:
       content.length > 0
         ? content
-        : [{ type: 'paragraph', content: [{ type: 'text', text: 'Created from PROOFLOCK Studio.' }] }]
+        : [{ type: 'paragraph', content: [{ type: 'text', text: 'Created from Loupe Studio.' }] }]
   };
 }
 
@@ -1026,7 +1026,7 @@ export function buildApprovalCommentAdf({ issueKey, approvedBy, approvedAt, sha2
       {
         type: 'heading',
         attrs: { level: 3 },
-        content: [{ type: 'text', text: `PROOFLOCK approval certificate for ${issueKey}` }]
+        content: [{ type: 'text', text: `Loupe approval certificate for ${issueKey}` }]
       },
       {
         type: 'paragraph',

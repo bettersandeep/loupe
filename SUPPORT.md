@@ -28,7 +28,7 @@ Browsers: current versions of Chrome, Firefox, Safari, and Edge.
 3. List the steps to reproduce it.
 4. Say what you expected and what you saw.
 5. Attach a screenshot.
-6. Do not attach ingest tokens or confidential creatives.
+6. Do not attach confidential creatives or customer data.
 
 ## Troubleshooting
 
@@ -44,14 +44,7 @@ The validator blocks the transition while a Lock Box fails, a blocker pin is ope
 
 The brand audit reads rules from a Confluence Brand Guidelines page.
 The NovaCard demo creates this page for you.
-For your own rules, open Connect tools in the Light-Table to see the page format.
-If no page is found, the audit uses neutral built-in rules.
-
-### Figma and Photoshop plugins
-
-Figma: see [figma-plugin/README.md](figma-plugin/README.md).
-Photoshop UXP: see [adobe-uxp-plugin/README.md](adobe-uxp-plugin/README.md).
-Both plugins need the web trigger URL, the issue key, and the ingest token from Connect tools.
+If no Confluence Brand Guidelines page is found, the audit uses built-in compliance rules.
 
 ### Zero external egress
 

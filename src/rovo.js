@@ -23,7 +23,7 @@ import {
 
 const MISSING_KEY = { ok: false, error: 'Missing or invalid issueKey. Provide a Jira issue key such as MKT-1.' };
 const MISSING_PROJECT_KEY = { ok: false, error: 'Missing or invalid projectKey. Provide a Jira project key such as MKT.' };
-const ROVO_ACTOR = 'ProofLock Rovo Auditor';
+const ROVO_ACTOR = 'Loupe Rovo Auditor';
 const TOOL_KEYS = {
   checkFreezeZones: 'check-freeze-zones',
   auditBrandGuidelines: 'audit-brand-guidelines',
@@ -208,7 +208,7 @@ export const approveProofCertificate = safeAction('approveProofCertificate', 'ED
       ok: false,
       issueKey,
       publishAllowed: false,
-      error: `No proof found on ${issueKey} yet. Open PROOFLOCK on the issue to upload a proof or seed the demo first.`
+      error: `No proof found on ${issueKey} yet. Open Loupe on the issue to upload a proof or seed the demo first.`
     };
   }
   // record.gate already includes the audit chain check. The explicit check keeps the refusal message precise.
@@ -256,7 +256,7 @@ export const approveProofCertificate = safeAction('approveProofCertificate', 'ED
     liveSha256,
     actor: approverAccountId ? `${ROVO_ACTOR} (on behalf of ${approverAccountId})` : ROVO_ACTOR,
     action: 'APPROVED_CERTIFICATE',
-    detail: `Verified ${record.freezeZones.length} Freeze-Magnet(s) and 0 blocker pins${liveSha256 ? ` (SHA-256: ${liveSha256})` : ''}. Publish gate unlocked.`
+    detail: `Verified ${record.freezeZones.length} Lock Box(es) and 0 blocker pins${liveSha256 ? ` (SHA-256: ${liveSha256})` : ''}. Publish gate unlocked.`
   });
 
   await saveProofRecord(issueKey, record, { useApp: false });

@@ -3013,16 +3013,6 @@ export default function App() {
               Upload proof
             </Button>
           )}
-          <Button
-            size="xs"
-            variant="default"
-            className="tb-btn"
-            leftSection={<Plug {...ICON} />}
-            onClick={() => setConnectOpen(true)}
-            disabled={!state?.issueKey}
-          >
-            Connect tools
-          </Button>
         </div>
       </header>
 
@@ -3066,15 +3056,11 @@ export default function App() {
               >
                 {confirmSeedOverwrite ? 'Confirm overwrite & seed' : 'Seed the NovaCard Pro demo'}
               </Button>
-              <Button variant="default" leftSection={<Plug {...ICON} />} onClick={() => setConnectOpen(true)}>
-                Connect tools
-              </Button>
             </div>
           }
         >
-          Supports PNG, JPG, WebP, multi-page PDF (Google Docs / Word / Canva exports), and live Figma frames. Attach a
-          proof to this work item, push a frame from Figma, or seed the demo: a v1 baseline, a v2 agency edit with a
-          shrunken disclaimer, and two legal Lock Boxes.
+          Supports PNG, JPG, WebP, and multi-page PDF proofs. Attach a proof to this work item, upload directly above,
+          or seed the demo: a v1 baseline, a v2 agency edit with a shrunken disclaimer, and two Lock Boxes.
         </EmptyState>
       ) : (
         <div className="workspace">

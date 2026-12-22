@@ -425,7 +425,7 @@ export function renderCertificatePng(
     const footerMaxWidth = Math.max(0, W - 48);
     ctx.fillStyle = '#10b981';
     ctx.font = 'bold 18px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.fillText(`PROOFLOCK VERIFIED CERTIFICATE  •  ${issueKey}`, 24, H + 30, footerMaxWidth);
+    ctx.fillText(`LOUPE VERIFIED CERTIFICATE  •  ${issueKey}`, 24, H + 30, footerMaxWidth);
 
     const verifiedCount = zones.filter((z) => !z.violated).length;
     ctx.fillStyle = '#94a3b8';

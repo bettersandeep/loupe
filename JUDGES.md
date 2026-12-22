@@ -154,10 +154,10 @@ CI (`.github/workflows/ci.yml`) runs the same tests, the Custom UI build, and a 
 
 | Suite | Tests |
 | :--- | ---: |
-| `test/prooflock.test.mjs` (backend, two-phase gate, audit chain, Separation of Duties, certificate, radar, Lock Box templates, guideline impact, Teamwork Graph fallback, JQL functions, sidebar badge) | 69 |
+| `test/prooflock.test.mjs` (backend, two-phase gate, audit chain, Separation of Duties, certificate, radar, Lock Box templates, guideline impact, Teamwork Graph fallback, JQL functions, sidebar badge) | 74 |
 | `test/adobe-uxp-plugin.test.mjs` | 20 |
 | `test/figma-plugin.test.mjs` | 14 |
-| `static/light-table/test/engines.test.mjs` (pixel diff, 2px alignment) | 12 |
+| `static/light-table/test/engines.test.mjs` (pixel diff, 2px alignment, PDF, OCR, MCP playground) | 19 |
 | `test/rovo-mcp-skill.test.mjs` (Rovo agent, 6 MCP tool contracts, skill, zero-egress manifest) | 9 |
 | `test/pdf-multipage.test.mjs` | 1 |
 | Total | 137 |
